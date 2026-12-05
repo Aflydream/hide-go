@@ -4,6 +4,28 @@
 
 All notable changes to Hide-Go are documented in this file.
 
+## [0.5.0] - 2026-12-05
+
+### Added
+- Direct-mode provider switch sync and configuration drift detection (`HarnessConfigDrift`) for CC Switch and Magpie, with a one-click reconnect banner and direct drift callout in the console
+- Structural SQLite and WAL privacy-filter inspection for peer gateways, peer self-probe forwarding, and downstream redaction placeholder detection
+- WebSocket upgrade support on reverse-proxy routes alongside `CONNECT` and MITM tunnels
+- Structure-preserving placeholders for database/authenticated URLs (preserving custom ports, Redis numeric DB indexes, generic HTTP route segments, and standard driver query options such as `sslmode`, `pool_size`, and `retryWrites`) and RFC 7519 base64url JWT placeholders preserving standard `alg` headers
+- Restoration aliases for capitalized/uppercased internal domains, capitalized emails, and Git Bash/MSYS2 Windows paths, plus expanded `FileEditsOnly` coverage for `NotebookEdit` (`new_source`), `replace_string_in_file` (`oldString`/`newString`), `apply_diff`, `multi_edit`, and `fs_write`
+- IPv6 local loopback port attribution and process identity verification in the process monitor
+
+### Changed
+- Skip non-secret code literals (`OPENAI_API_KEY`, format/SQL placeholders, schema types, regex patterns, HTTP auth header names, UI validation messages, numeric bound keys), canonical RFC 1918 / RFC 6598 base CIDRs, and RFC 2606 example/noreply emails in scanning and guard-model scoring
+- Expand All-Hide preservation for Rust, TypeScript/JS/React/Node, Python, Go, and POSIX/SQL standard library APIs, Rust macro attributes (`#[derive(...)]`, `#[serde(...)]`, `#[allow(...)]`), regex and date format strings, standard HTTP headers, and linter/typechecker comment directives
+- Exclude restoration-only vault aliases from `reseal` and `remask_secrets` so signed reasoning blocks reseal to canonical primary tokens
+- Raise `DatabaseUrl` and strong-prefix `ApiKey` span priority in the guard model so nested custom keyword matches do not displace enclosing credential URLs
+
+### Fixed
+- Honor `protect_secrets_and_keys` during vaulted secret remasking, skip decoy chaff on short Protobuf indexing metadata, and enforce tool-call secret policies and frame limits on Protobuf/gRPC/ConnectRPC streams
+- Fix SSE truncation validation, cross-chunk boundaries, scope isolation for Braille ciphers and vault caches, reasoning block coverage, and key-prefix alignment
+- Harden installer path checks, bootstrap token persistence, DLL loading, WebSocket header limits, update checksum verification, Windows registry reads, config rollback, CA initialization serialization, and user proxy environment preservation
+- Fix concurrent config save races and refresh console config state after harness upstream updates
+
 ## [0.4.1] - 2026-11-28
 
 ### Changed

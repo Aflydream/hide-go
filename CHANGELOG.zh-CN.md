@@ -4,6 +4,28 @@
 
 本文件记录 Hide-Go 各版本的主要变更。
 
+## [0.5.0] - 2026-12-05
+
+### 新增
+- 支持 CC Switch 与 Magpie 直连模式供应商切换同步及配置漂移检测（`HarnessConfigDrift`），控制台提供一键重连横幅与直连漂移提示
+- 支持结构化读取同机代理的 SQLite / WAL 隐私过滤配置，转发对端自探活请求并识别下游脱敏占位符
+- 反向代理路由支持 WebSocket 协议升级（覆盖直连与 MITM 隧道之外的本地反代路径）
+- 结构保真的数据库与认证 URL 占位符（保留自定义端口、Redis 数字库索引、通用 HTTP 路由段及 `sslmode`、`pool_size`、`retryWrites` 等标准连接查询参数），以及符合 RFC 7519 的 base64url JWT 占位符（保留标准 `alg` 算法头）
+- 为非敏感内网域名与邮箱注册大小写还原别名，为 Windows 工作区路径补充 Git Bash/MSYS2 风格别名，并扩展 `FileEditsOnly` 对 `NotebookEdit`（`new_source`）、`replace_string_in_file`（`oldString`/`newString`）、`apply_diff`、`multi_edit` 与 `fs_write` 的支持
+- 进程监视器新增 IPv6 本地回环端口归属查询与进程身份校验
+
+### 变更
+- 扫描器与本地守护模型跳过非敏感代码字面量（环境变量名引用、格式/SQL 占位符、Schema 类型名、正则字面量、标准认证请求头名、UI 校验提示文案与数值上限键）、RFC 1918 / RFC 6598 基准 CIDR 定义及 RFC 2606 示例与 noreply 邮箱
+- 扩展 All-Hide 对 Rust、TypeScript/JS/React/Node、Python、Go 及 POSIX/SQL 标准库 API、Rust 宏属性（`#[derive(...)]`、`#[serde(...)]`、`#[allow(...)]`）、正则与日期时间格式串、标准 HTTP 请求头及编译器/Linter 注释指令的保留覆盖
+- `reseal` 与 `remask_secrets` 排除仅用于还原的别名条目，确保带签名推理块始终回封为规范主占位符
+- 提升守护模型中 `DatabaseUrl` 与强前缀 `ApiKey` 的重叠优先级，防止内嵌自定义关键词匹配覆盖外层连接串凭据
+
+### 修复
+- 已知密钥重脱敏遵循 `protect_secrets_and_keys` 开关，跳过短 Protobuf 索引元数据的诱饵替换，并在 Protobuf/gRPC/ConnectRPC 流上执行工具调用密钥策略与帧上限检查
+- 修复 SSE 截断校验、跨分片边界处理、盲文密文与密钥库缓存作用域隔离、推理块覆盖及密钥前缀对齐问题
+- 加固安装路径校验、引导令牌持久化、DLL 加载安全、WebSocket 请求头上限、更新包校验和验证、Windows 注册表读取、配置回滚、CA 初始化串行化与用户代理环境变量保留
+- 修复并发保存配置竞态，并在客户端上游更新后同步刷新控制台配置状态
+
 ## [0.4.1] - 2026-11-28
 
 ### 变更
