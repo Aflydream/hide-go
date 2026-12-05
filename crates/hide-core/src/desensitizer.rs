@@ -275,7 +275,7 @@ impl SemanticDesensitizer {
             None => scan_spans_with_scanner(text, dctx.config, dctx.scanner),
         };
         let matcher = dctx.current_matcher();
-        let has_remask = matcher.has_remaskable_secrets();
+        let has_remask = dctx.config.protect_secrets_and_keys && matcher.has_remaskable_secrets();
         if spans.is_empty() && !has_remask {
             return text.to_string();
         }
@@ -309,7 +309,7 @@ impl SemanticDesensitizer {
         };
 
         let matcher = dctx.current_matcher();
-        if !matcher.has_remaskable_secrets() {
+        if !dctx.config.protect_secrets_and_keys || !matcher.has_remaskable_secrets() {
             if did_replace_spans {
                 dctx.mutated = true;
             }
@@ -1135,5 +1135,18 @@ mod tests {
             "placeholder path must not double-mask: {:?}",
             rescan.findings
         );
+    }
+
+    #[test]
+    fn protect_secrets_and_keys_false_skips_remasking_vaulted_secrets() {
+        let vault = PrivacyVault::new();
+        vault.insert_explicit("sk-real-key-9876543210", "sk-masked-token-112233", "ApiKey");
+
+        let mut cfg = HideConfig::default();
+        cfg.protect_secrets_and_keys = false;
+        let payload = r#"{"text":"secret value sk-real-key-9876543210"}"#;
+        let res = SemanticDesensitizer::process_with_scope(payload, &cfg, &vault, None);
+        assert_eq!(res.transformed_payload, payload);
+        assert!(res.findings.is_empty());
     }
 }
