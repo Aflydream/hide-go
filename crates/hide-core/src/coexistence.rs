@@ -1,10 +1,9 @@
 //! Structural coexistence & redaction-conflict detection for local proxy companions.
 //!
-//! Distinguishes harmless/compatible local API relays (e.g. local model switchers or
+//! Distinguishes compatible local API relays (e.g. local model switchers or
 //! chained loopback gateways) from conflicting local privacy/redaction proxies that
 //! actively mutate outbound payloads simultaneously with Hide-Go. Detection relies on
-//! structural config inspection and live payload/header redaction signatures rather than
-//! static brand lists.
+//! structural config inspection and live payload/header redaction signatures.
 
 use crate::config::{HarnessKind, HideConfig, PrivacyMode};
 use crate::harness::HarnessProfile;
@@ -168,11 +167,21 @@ pub fn config_text_enables_redaction(raw: &str) -> bool {
         return false;
     }
     if let Ok(val) = serde_json::from_str::<Value>(raw) {
-        if json_enables_redaction(&val, 0) {
-            return true;
-        }
+        return json_enables_redaction(&val, 0);
     }
-    REDACTION_CONFIG_TRUE_RE.is_match(raw)
+    let stripped: String = raw
+        .lines()
+        .map(|line| {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with('#') || trimmed.starts_with("//") {
+                ""
+            } else {
+                line
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    REDACTION_CONFIG_TRUE_RE.is_match(&stripped)
 }
 
 fn json_enables_redaction(val: &Value, depth: usize) -> bool {
@@ -378,17 +387,20 @@ pub fn inspect_coexistence(
                     }),
             ),
             (HarnessKind::Codex, codex_url),
-            (
-                HarnessKind::Pi,
-                std::fs::read_to_string(home.join(".pi").join("agent").join("models.json"))
+            (HarnessKind::Pi, {
+                let pi_dir = std::env::var_os("PI_CODING_AGENT_DIR")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| home.join(".pi").join("agent"));
+                std::fs::read_to_string(pi_dir.join("models.json"))
                     .ok()
                     .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
                     .and_then(|v| {
                         v.pointer("/providers/anthropic/baseUrl")
                             .and_then(Value::as_str)
                             .map(str::to_string)
-                    }),
-            ),
+                    })
+            }),
         ];
         for (kind, url_opt) in checks {
             let Some(url) = url_opt else { continue };
@@ -428,6 +440,12 @@ pub fn inspect_coexistence(
             let cfg_files = candidate_peer_config_files(proc_entry, home_dir.as_deref());
             let mut active_redact_file: Option<PathBuf> = None;
             for path in cfg_files {
+                let Ok(meta) = std::fs::metadata(&path) else {
+                    continue;
+                };
+                if !meta.is_file() || meta.len() > 256 * 1024 {
+                    continue;
+                }
                 if let Ok(raw) = std::fs::read_to_string(&path) {
                     if config_text_enables_redaction(&raw) {
                         active_redact_file = Some(path);
@@ -466,7 +484,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn detects_external_redaction_placeholders_and_headers_without_brand_lists() {
+    fn detects_external_redaction_placeholders_and_headers() {
         let mut headers = HeaderMap::new();
         headers.insert("x-privacy-proxy", "active".parse().unwrap());
         assert!(detect_external_redaction_in_request(&headers, None, |_| false).is_some());

@@ -584,19 +584,51 @@ fn capture_os_process_snapshot() -> ProcessSnapshot {
     }
 }
 
+/// Capture an uncached live OS process snapshot (used before destructive actions like stop-peer).
+pub fn fresh_process_snapshot() -> ProcessSnapshot {
+    capture_os_process_snapshot()
+}
+
 /// Terminate a verified user-owned local peer process cleanly (used only when the user
 /// explicitly chooses "Stop conflicting proxy" inside the conflict resolution modal).
 pub fn terminate_local_process(pid: u32) -> Result<(), String> {
+    terminate_verified_local_process(pid, None, None)
+}
+
+/// Terminate a local process only after re-verifying executable path and start time on the live
+/// process handle to prevent PID-reuse races.
+pub fn terminate_verified_local_process(
+    pid: u32,
+    expected_exe_path: Option<&str>,
+    expected_started_epoch_secs: Option<u64>,
+) -> Result<(), String> {
     if pid <= 4 || pid == std::process::id() {
         return Err("refusing to terminate protected or self process".to_string());
     }
     #[cfg(windows)]
     {
-        win32::terminate_pid(pid)
+        win32::terminate_pid_verified(pid, expected_exe_path, expected_started_epoch_secs)
     }
     #[cfg(unix)]
     {
-        let status = std::process::Command::new("kill")
+        let _ = expected_started_epoch_secs;
+        #[cfg(target_os = "linux")]
+        if let Some(expected_exe) = expected_exe_path {
+            let live_exe = std::fs::read_link(format!("/proc/{pid}/exe"))
+                .ok()
+                .map(|p| p.to_string_lossy().into_owned());
+            if live_exe.as_deref() != Some(expected_exe) {
+                return Err(format!("process {pid} identity changed; refusing to signal"));
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = expected_exe_path;
+        let kill_bin = if std::path::Path::new("/bin/kill").is_file() {
+            "/bin/kill"
+        } else {
+            "kill"
+        };
+        let status = std::process::Command::new(kill_bin)
             .args(["-TERM", &pid.to_string()])
             .status()
             .map_err(|e| format!("failed to signal process {pid}: {e}"))?;
@@ -621,6 +653,7 @@ mod win32 {
     const MAX_PATH: usize = 260;
 
     const AF_INET: u32 = 2;
+    const AF_INET6: u32 = 23;
     const TCP_TABLE_OWNER_PID_LISTENER: u32 = 3;
     const TCP_TABLE_OWNER_PID_CONNECTIONS: u32 = 4;
     const ERROR_INSUFFICIENT_BUFFER: u32 = 122;
@@ -656,6 +689,19 @@ mod win32 {
         local_port: u32,
         remote_addr: u32,
         remote_port: u32,
+        owning_pid: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct MibTcp6RowOwnerPid {
+        local_addr: [u8; 16],
+        local_scope_id: u32,
+        local_port: u32,
+        remote_addr: [u8; 16],
+        remote_scope_id: u32,
+        remote_port: u32,
+        state: u32,
         owning_pid: u32,
     }
 
@@ -785,35 +831,60 @@ mod win32 {
         out
     }
 
-    fn fetch_ipv4_tcp_rows(table_class: u32) -> Vec<MibTcpRowOwnerPid> {
+    fn fetch_tcp_table_bytes(af: u32, table_class: u32) -> Option<Vec<u8>> {
         let mut size: u32 = 0;
-        let first = unsafe { GetExtendedTcpTable(std::ptr::null_mut(), &mut size, 0, AF_INET, table_class, 0) };
+        let first = unsafe { GetExtendedTcpTable(std::ptr::null_mut(), &mut size, 0, af, table_class, 0) };
         if first != ERROR_INSUFFICIENT_BUFFER || size < 4 {
-            return Vec::new();
+            return None;
         }
-        let mut buf = vec![0u8; size as usize + 64];
-        let mut actual_size = buf.len() as u32;
-        let rc = unsafe {
-            GetExtendedTcpTable(
-                buf.as_mut_ptr() as *mut c_void,
-                &mut actual_size,
-                0,
-                AF_INET,
-                table_class,
-                0,
-            )
+        for _ in 0..4 {
+            let mut buf = vec![0u8; size as usize + 256];
+            let mut actual_size = buf.len() as u32;
+            let rc = unsafe {
+                GetExtendedTcpTable(buf.as_mut_ptr() as *mut c_void, &mut actual_size, 0, af, table_class, 0)
+            };
+            if rc == NO_ERROR && (actual_size as usize) >= 4 {
+                buf.truncate(actual_size as usize);
+                return Some(buf);
+            }
+            if rc == ERROR_INSUFFICIENT_BUFFER && actual_size > size {
+                size = actual_size;
+                continue;
+            }
+            return None;
+        }
+        None
+    }
+
+    fn fetch_ipv4_tcp_rows(table_class: u32) -> Vec<MibTcpRowOwnerPid> {
+        let Some(buf) = fetch_tcp_table_bytes(AF_INET, table_class) else {
+            return Vec::new();
         };
-        if rc != NO_ERROR || (actual_size as usize) < 4 {
-            return Vec::new();
-        }
         let count = u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
         let row_size = std::mem::size_of::<MibTcpRowOwnerPid>();
-        let max_rows = (actual_size as usize).saturating_sub(4) / row_size;
+        let max_rows = buf.len().saturating_sub(4) / row_size;
         let n = count.min(max_rows);
         let mut rows = Vec::with_capacity(n);
         for i in 0..n {
             let offset = 4 + i * row_size;
             let row = unsafe { std::ptr::read_unaligned(buf.as_ptr().add(offset) as *const MibTcpRowOwnerPid) };
+            rows.push(row);
+        }
+        rows
+    }
+
+    fn fetch_ipv6_tcp_rows(table_class: u32) -> Vec<MibTcp6RowOwnerPid> {
+        let Some(buf) = fetch_tcp_table_bytes(AF_INET6, table_class) else {
+            return Vec::new();
+        };
+        let count = u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+        let row_size = std::mem::size_of::<MibTcp6RowOwnerPid>();
+        let max_rows = buf.len().saturating_sub(4) / row_size;
+        let n = count.min(max_rows);
+        let mut rows = Vec::with_capacity(n);
+        for i in 0..n {
+            let offset = 4 + i * row_size;
+            let row = unsafe { std::ptr::read_unaligned(buf.as_ptr().add(offset) as *const MibTcp6RowOwnerPid) };
             rows.push(row);
         }
         rows
@@ -830,26 +901,46 @@ mod win32 {
         octets == [127, 0, 0, 1] || octets == [0, 0, 0, 0]
     }
 
+    #[inline]
+    fn is_ipv6_loopback_or_any(octets: &[u8; 16]) -> bool {
+        *octets == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+            || *octets == [0u8; 16]
+            || *octets == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1]
+    }
+
     pub fn lookup_tcp_owner_pid(peer_addr: SocketAddr, server_port: u16) -> Option<u32> {
-        let IpAddr::V4(v4) = peer_addr.ip() else {
-            return None;
-        };
-        let target_ip = u32::from_ne_bytes(v4.octets());
         let client_port = peer_addr.port();
-        for row in fetch_ipv4_tcp_rows(TCP_TABLE_OWNER_PID_CONNECTIONS) {
-            if row.local_addr == target_ip
-                && net_port_to_host(row.local_port) == client_port
-                && net_port_to_host(row.remote_port) == server_port
-                && row.owning_pid > 4
-            {
-                return Some(row.owning_pid);
+        match peer_addr.ip() {
+            IpAddr::V4(v4) => {
+                let target_ip = u32::from_ne_bytes(v4.octets());
+                for row in fetch_ipv4_tcp_rows(TCP_TABLE_OWNER_PID_CONNECTIONS) {
+                    if row.local_addr == target_ip
+                        && net_port_to_host(row.local_port) == client_port
+                        && net_port_to_host(row.remote_port) == server_port
+                        && row.owning_pid > 4
+                    {
+                        return Some(row.owning_pid);
+                    }
+                }
+            }
+            IpAddr::V6(v6) => {
+                let target_octets = v6.octets();
+                for row in fetch_ipv6_tcp_rows(TCP_TABLE_OWNER_PID_CONNECTIONS) {
+                    if row.local_addr == target_octets
+                        && net_port_to_host(row.local_port) == client_port
+                        && net_port_to_host(row.remote_port) == server_port
+                        && row.owning_pid > 4
+                    {
+                        return Some(row.owning_pid);
+                    }
+                }
             }
         }
         None
     }
 
     pub fn list_loopback_tcp_listeners() -> Vec<LocalListener> {
-        fetch_ipv4_tcp_rows(TCP_TABLE_OWNER_PID_LISTENER)
+        let mut out: Vec<LocalListener> = fetch_ipv4_tcp_rows(TCP_TABLE_OWNER_PID_LISTENER)
             .into_iter()
             .filter(|r| is_ipv4_loopback_or_any(r.local_addr) && r.owning_pid > 4)
             .map(|r| LocalListener {
@@ -857,15 +948,68 @@ mod win32 {
                 pid: r.owning_pid,
             })
             .filter(|l| l.port > 0)
-            .collect()
+            .collect();
+        for r in fetch_ipv6_tcp_rows(TCP_TABLE_OWNER_PID_LISTENER) {
+            if is_ipv6_loopback_or_any(&r.local_addr) && r.owning_pid > 4 {
+                let port = net_port_to_host(r.local_port);
+                if port > 0 && !out.iter().any(|l| l.port == port && l.pid == r.owning_pid) {
+                    out.push(LocalListener {
+                        port,
+                        pid: r.owning_pid,
+                    });
+                }
+            }
+        }
+        out
     }
 
-    pub fn terminate_pid(pid: u32) -> Result<(), String> {
-        let Some(handle) = SafeHandle::new(unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) }) else {
+    pub fn terminate_pid_verified(
+        pid: u32,
+        expected_exe_path: Option<&str>,
+        expected_started_epoch_secs: Option<u64>,
+    ) -> Result<(), String> {
+        let Some(handle) =
+            SafeHandle::new(unsafe { OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) })
+        else {
             return Err(format!(
                 "unable to open process {pid} (insufficient permissions or already exited)"
             ));
         };
+        if expected_exe_path.is_some() || expected_started_epoch_secs.is_some() {
+            if let Some(expected_exe) = expected_exe_path {
+                let mut buf = [0u16; 1024];
+                let mut len = buf.len() as u32;
+                let live_exe = if unsafe { QueryFullProcessImageNameW(handle.0, 0, buf.as_mut_ptr(), &mut len) } != 0
+                    && len > 0
+                    && (len as usize) <= buf.len()
+                {
+                    Some(String::from_utf16_lossy(&buf[..len as usize]))
+                } else {
+                    None
+                };
+                if !live_exe
+                    .as_deref()
+                    .is_some_and(|p| p.eq_ignore_ascii_case(expected_exe))
+                {
+                    return Err(format!("process {pid} executable changed; refusing to terminate"));
+                }
+            }
+            if let Some(expected_started) = expected_started_epoch_secs {
+                let mut created = FILETIME::default();
+                let mut exit = FILETIME::default();
+                let mut kernel = FILETIME::default();
+                let mut user = FILETIME::default();
+                let live_started =
+                    if unsafe { GetProcessTimes(handle.0, &mut created, &mut exit, &mut kernel, &mut user) } != 0 {
+                        filetime_to_epoch_secs(&created)
+                    } else {
+                        None
+                    };
+                if live_started != Some(expected_started) {
+                    return Err(format!("process {pid} start time changed; refusing to terminate"));
+                }
+            }
+        }
         if unsafe { TerminateProcess(handle.0, 0) } != 0 {
             Ok(())
         } else {
@@ -915,8 +1059,8 @@ mod linux {
         out
     }
 
-    fn parse_proc_net_tcp() -> Vec<(u32, u16, u32, u16, u8, u64)> {
-        let Ok(raw) = fs::read_to_string("/proc/net/tcp") else {
+    fn parse_proc_net_tcp_file(path: &str) -> Vec<(String, u16, u16, u8, u64)> {
+        let Ok(raw) = fs::read_to_string(path) else {
             return Vec::new();
         };
         let mut rows = Vec::new();
@@ -928,81 +1072,69 @@ mod linux {
             let Some((la, lp)) = cols[1].split_once(':') else {
                 continue;
             };
-            let Some((ra, rp)) = cols[2].split_once(':') else {
+            let Some((_, rp)) = cols[2].split_once(':') else {
                 continue;
             };
-            let (Ok(la), Ok(lp), Ok(ra), Ok(rp), Ok(st), Ok(inode)) = (
-                u32::from_str_radix(la, 16),
+            let (Ok(lp), Ok(rp), Ok(st), Ok(inode)) = (
                 u16::from_str_radix(lp, 16),
-                u32::from_str_radix(ra, 16),
                 u16::from_str_radix(rp, 16),
                 u8::from_str_radix(cols[3], 16),
                 cols[9].parse::<u64>(),
             ) else {
                 continue;
             };
-            rows.push((la, lp, ra, rp, st, inode));
+            rows.push((la.to_ascii_uppercase(), lp, rp, st, inode));
         }
         rows
     }
 
-    fn map_inodes_to_pids(target_inodes: &std::collections::HashSet<u64>) -> HashMap<u64, u32> {
-        let mut map = HashMap::new();
-        if target_inodes.is_empty() {
-            return map;
-        }
-        let Ok(entries) = fs::read_dir("/proc") else {
-            return map;
-        };
-        for ent in entries.flatten() {
-            let Ok(pid) = ent.file_name().to_string_lossy().parse::<u32>() else {
-                continue;
-            };
-            let Ok(fds) = fs::read_dir(ent.path().join("fd")) else {
-                continue;
-            };
-            for fd in fds.flatten() {
-                let Ok(target) = fs::read_link(fd.path()) else {
-                    continue;
-                };
-                let s = target.to_string_lossy();
-                let Some(inner) = s.strip_prefix("socket:[").and_then(|r| r.strip_suffix(']')) else {
-                    continue;
-                };
-                let Ok(inode) = inner.parse::<u64>() else {
-                    continue;
-                };
-                if target_inodes.contains(&inode) {
-                    map.insert(inode, pid);
-                }
-            }
-        }
-        map
+    fn is_proc_loopback_or_any(hex_addr: &str) -> bool {
+        matches!(
+            hex_addr,
+            "0100007F"
+                | "00000000"
+                | "00000000000000000000000001000000"
+                | "00000000000000000000000000000000"
+                | "0000000000000000FFFF00000100007F"
+        )
     }
 
     pub fn lookup_tcp_owner_pid(peer_addr: SocketAddr, server_port: u16) -> Option<u32> {
         let client_port = peer_addr.port();
-        let rows = parse_proc_net_tcp();
+        let file = match peer_addr {
+            SocketAddr::V4(_) => "/proc/net/tcp",
+            SocketAddr::V6(_) => "/proc/net/tcp6",
+        };
+        let rows = parse_proc_net_tcp_file(file);
         let inode = rows
             .into_iter()
-            .find(|&(_, lp, _, rp, st, inode)| st == 0x01 && lp == client_port && rp == server_port && inode > 0)
-            .map(|r| r.5)?;
+            .find(|(_, lp, rp, st, inode)| *st == 0x01 && *lp == client_port && *rp == server_port && *inode > 0)
+            .map(|r| r.4)?;
         let mut set = std::collections::HashSet::new();
         set.insert(inode);
         map_inodes_to_pids(&set).remove(&inode)
     }
 
     pub fn list_loopback_tcp_listeners() -> Vec<LocalListener> {
-        let rows: Vec<(u16, u64)> = parse_proc_net_tcp()
-            .into_iter()
-            .filter(|&(la, lp, _, _, st, inode)| st == 0x0A && lp > 0 && inode > 0 && (la == 0x0100_007F || la == 0))
-            .map(|(_, lp, _, _, _, inode)| (lp, inode))
-            .collect();
+        let mut rows: Vec<(u16, u64)> = Vec::new();
+        for path in ["/proc/net/tcp", "/proc/net/tcp6"] {
+            for (la, lp, _, st, inode) in parse_proc_net_tcp_file(path) {
+                if st == 0x0A && lp > 0 && inode > 0 && is_proc_loopback_or_any(&la) {
+                    rows.push((lp, inode));
+                }
+            }
+        }
         let set: std::collections::HashSet<u64> = rows.iter().map(|r| r.1).collect();
         let owners = map_inodes_to_pids(&set);
-        rows.into_iter()
-            .filter_map(|(port, inode)| owners.get(&inode).map(|&pid| LocalListener { port, pid }))
-            .collect()
+        let mut out: Vec<LocalListener> = Vec::new();
+        for (port, inode) in rows {
+            if let Some(&pid) = owners.get(&inode) {
+                if !out.iter().any(|l| l.port == port && l.pid == pid) {
+                    out.push(LocalListener { port, pid });
+                }
+            }
+        }
+        out
     }
 }
 
