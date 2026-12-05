@@ -5,7 +5,7 @@ import { api } from '../lib/api';
 import { Badge, Button, Callout, CopyButton, Segmented, Skeleton, Switch, cx, inputClass, useToast } from '../components/ui';
 import { formatCount, getPurposeLabel, getPurposeTone, proxyBase } from '../lib/format';
 import { localizeHarnessIntegrationNote, localizeHarnessTargets, translate, useI18n, type Locale } from '../lib/i18n';
-import type { CaStatus, HarnessKind, HarnessProfile, MitmHostsResponse, PeerRelayInfo, RunningHarnessNotice } from '../types';
+import type { CaStatus, HarnessConfigDrift, HarnessKind, HarnessProfile, MitmHostsResponse, PeerRelayInfo, RunningHarnessNotice } from '../types';
 import { useSimulate } from './SimulateDialog';
 
 type Shell = 'bash' | 'powershell';
@@ -350,6 +350,7 @@ function ToolDetail({
   liveCount,
   runningNotice,
   peerRelays,
+  configDrift,
   shell,
   caStatus,
   caBusy,
@@ -362,6 +363,7 @@ function ToolDetail({
   liveCount: number;
   runningNotice: RunningHarnessNotice | null;
   peerRelays: PeerRelayInfo[];
+  configDrift: HarnessConfigDrift | null;
   shell: Shell;
   caStatus: CaStatus | null;
   caBusy: boolean;
@@ -488,6 +490,27 @@ function ToolDetail({
               }
             >
               {t('integrations.relayDriftBody')}
+            </Callout>
+          </div>
+        )}
+        {!overwrittenRelay && configDrift && (
+          <div className="mt-4">
+            <Callout
+              tone="warn"
+              title={
+                configDrift.currentTarget
+                  ? t('integrations.directDriftTitle', { target: configDrift.currentTarget })
+                  : t('integrations.directDriftOfficialTitle')
+              }
+              action={
+                profile.autoConnectMode !== 'manual' ? (
+                  <Button size="sm" variant="primary" disabled={connecting} onClick={handleConnect}>
+                    {t('integrations.directDriftReconnectBtn')}
+                  </Button>
+                ) : undefined
+              }
+            >
+              {t('integrations.directDriftBody')}
             </Callout>
           </div>
         )}
@@ -711,7 +734,7 @@ function ToolDetail({
 }
 
 export function Integrations() {
-  const { harnesses, refreshHarnesses, runtimeHealth, refreshRuntimeHealth, config, saveConfig, saving, logs, params, navigate } = useStore();
+  const { harnesses, refreshHarnesses, runtimeHealth, refreshRuntimeHealth, config, refreshConfig, saveConfig, saving, logs, params, navigate } = useStore();
   const { t } = useI18n();
   const toast = useToast();
   const [shell, setShell] = useState<Shell>(() => (/win/i.test(navigator.platform) ? 'powershell' : 'bash'));
@@ -740,8 +763,8 @@ export function Integrations() {
   }, [refreshCaStatus]);
 
   const refreshAll = useCallback(async () => {
-    await Promise.all([refreshHarnesses(), refreshCaStatus(), refreshRuntimeHealth()]);
-  }, [refreshHarnesses, refreshCaStatus, refreshRuntimeHealth]);
+    await Promise.all([refreshHarnesses(), refreshCaStatus(), refreshRuntimeHealth(), refreshConfig()]);
+  }, [refreshHarnesses, refreshCaStatus, refreshRuntimeHealth, refreshConfig]);
 
   const runningByKind = useMemo(() => {
     const map = new Map<HarnessKind, RunningHarnessNotice>();
@@ -1026,6 +1049,7 @@ export function Integrations() {
           liveCount={liveCounts.get(selected.kind) ?? 0}
           runningNotice={runningByKind.get(selected.kind) ?? null}
           peerRelays={runtimeHealth?.peerRelays ?? []}
+          configDrift={(runtimeHealth?.configDrifts ?? []).find((d) => d.kind === selected.kind) ?? null}
           shell={shell}
           caStatus={caStatus}
           caBusy={caBusy}
