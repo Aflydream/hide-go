@@ -17,6 +17,7 @@ import { useToast } from './components/ui';
 
 interface Store {
   config: HideConfig | null;
+  refreshConfig: () => Promise<HideConfig | null>;
   saveConfig: (next: HideConfig, successMessage?: string) => Promise<boolean>;
   saving: boolean;
   status: GatewayStatus | null;
@@ -221,6 +222,17 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     }
   }, [config, checkForUpdates]);
 
+  const refreshConfig = useCallback(async () => {
+    try {
+      const nextCfg = await api.config();
+      confirmedConfigRef.current = nextCfg;
+      setConfig(nextCfg);
+      return nextCfg;
+    } catch {
+      return null;
+    }
+  }, []);
+
   const saveConfig = useCallback(
     async (next: HideConfig, successMessage?: string) => {
       const seq = ++saveSeq.current;
@@ -253,6 +265,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const value = useMemo<Store>(
     () => ({
       config,
+      refreshConfig,
       saveConfig,
       saving,
       status: status.data,
@@ -283,7 +296,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       simulatorOpen,
       closeSimulator,
     }),
-    [config, saveConfig, saving, status.data, status.error, logs.data, logs.loading, logs.refresh, harnesses.data, harnesses.refresh, vault.data, vault.loading, vault.refresh, runtimeHealth.data, runtimeHealth.refresh, resolveConflict, updateInfo, updateError, checkingUpdates, checkForUpdates, downloadingUpdate, downloadedUpdate, downloadUpdateError, downloadUpdate, route, params, navigate, openSimulator, simulatorOpen, closeSimulator],
+    [config, refreshConfig, saveConfig, saving, status.data, status.error, logs.data, logs.loading, logs.refresh, harnesses.data, harnesses.refresh, vault.data, vault.loading, vault.refresh, runtimeHealth.data, runtimeHealth.refresh, resolveConflict, updateInfo, updateError, checkingUpdates, checkForUpdates, downloadingUpdate, downloadedUpdate, downloadUpdateError, downloadUpdate, route, params, navigate, openSimulator, simulatorOpen, closeSimulator],
   );
 
   return <StoreContext.Provider value={value}>{children}</StoreContext.Provider>;
