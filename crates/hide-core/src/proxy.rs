@@ -2698,11 +2698,12 @@ async fn api_runtime_health(State(state): State<GatewayState>) -> Response {
         let profiles = st.get_harness_profiles();
         let snap = st.runtime_monitor.snapshot();
         let running_harnesses = st.runtime_monitor.inspect_running_harnesses(&profiles);
-        let (peer_relays, conflicts) = inspect_coexistence(&cfg, &profiles, &snap, &st.coexistence);
+        let report = inspect_coexistence(&cfg, &profiles, &snap, &st.coexistence);
         RuntimeHealthResponse {
             running_harnesses,
-            peer_relays,
-            conflicts,
+            peer_relays: report.peer_relays,
+            conflicts: report.conflicts,
+            config_drifts: report.config_drifts,
         }
     })
     .await
@@ -2765,8 +2766,8 @@ async fn api_resolve_conflict(State(state): State<GatewayState>, Json(req): Json
                 let cfg = st.get_config();
                 let profiles = st.get_harness_profiles();
                 let snap = fresh_process_snapshot();
-                let (_, conflicts) = inspect_coexistence(&cfg, &profiles, &snap, &st.coexistence);
-                let Some(alert) = conflicts.into_iter().find(|c| c.id == target_id) else {
+                let report = inspect_coexistence(&cfg, &profiles, &snap, &st.coexistence);
+                let Some(alert) = report.conflicts.into_iter().find(|c| c.id == target_id) else {
                     return Err("conflict is no longer active".to_string());
                 };
                 let Some(pid) = alert.pid.filter(|_| alert.can_stop_peer) else {
