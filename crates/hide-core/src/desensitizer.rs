@@ -3,8 +3,8 @@ use crate::protocol::{
     is_api_schema_container_key, is_content_entry_key, is_opaque_block, is_structural_key, is_tool_call_object,
 };
 use crate::scanner::{
-    decode_inline_unicode, is_placeholder_or_template_secret, is_placeholder_token, is_sensitive_secret_key,
-    resolve_overlaps, scan_spans_with_scanner, source_span, CompiledScanner, Span,
+    decode_inline_unicode, is_non_secret_quoted_literal, is_numeric_metadata_key, is_placeholder_token,
+    is_sensitive_secret_key, resolve_overlaps, scan_spans_with_scanner, source_span, CompiledScanner, Span,
 };
 use crate::vault::{
     is_bare_ident_token, is_word_char, mask_preview, reserialize_like, Matcher, PrivacyVault, MAX_JSON_DEPTH,
@@ -193,13 +193,13 @@ impl SemanticDesensitizer {
                             if sensitive_field
                                 && !raw.trim().is_empty()
                                 && !is_placeholder_token(raw)
-                                && !is_placeholder_or_template_secret(raw)
+                                && !is_non_secret_quoted_literal(raw)
                                 && !dctx.vault.contains_token_in_scope(raw, dctx.scope)
                                 && (!orig_key.eq_ignore_ascii_case("token") || raw.trim().len() >= 6) =>
                         {
                             Some(raw.clone())
                         }
-                        Value::Number(_) if sensitive_field && !orig_key.eq_ignore_ascii_case("token") => {
+                        Value::Number(_) if sensitive_field && !is_numeric_metadata_key(&orig_key) => {
                             Some(value.to_string())
                         }
                         _ => None,
@@ -416,6 +416,9 @@ impl SemanticDesensitizer {
         if kind == FindingKind::ProjectPath {
             alias_inserted =
                 register_windows_path_restore_aliases(vault, scope, raw_val, &replacement_token, &category_key);
+        } else if matches!(kind, FindingKind::InternalDomain | FindingKind::EmailOrPii) {
+            alias_inserted =
+                register_non_secret_case_aliases(vault, scope, kind, raw_val, &replacement_token, &category_key);
         }
         if inserted_new || alias_inserted {
             dctx.invalidate_matcher();
@@ -456,26 +459,7 @@ impl SemanticDesensitizer {
         match kind {
             FindingKind::ApiKey => format_api_key_token(raw_val, digest),
             FindingKind::PrivateKey => format!("key_ref_{}", encode_from_digest(digest, 20, BASE62, b"pk")),
-            FindingKind::DatabaseUrl => {
-                let scheme = raw_val.split("://").next().unwrap_or("postgres");
-                let port = match scheme.to_ascii_lowercase().as_str() {
-                    "mysql" | "mariadb" => 3306,
-                    "mongodb" | "mongodb+srv" => 27017,
-                    "redis" | "rediss" => 6379,
-                    "amqp" | "amqps" => 5672,
-                    "mssql" | "sqlserver" => 1433,
-                    "clickhouse" => 8123,
-                    "http" => 80,
-                    "https" => 443,
-                    _ => 5432,
-                };
-                let user_tag = encode_from_digest(digest, 6, LOWER_ALNUM, b"du");
-                let pass_tag = encode_from_digest(digest, 14, BASE62, b"dp");
-                let host_tag = encode_from_digest(digest, 6, LOWER_ALNUM, b"dh");
-                let db_tag = encode_from_digest(digest, 5, LOWER_ALNUM, b"dn");
-                let role = HOST_ROLES[(digest[0] as usize) % HOST_ROLES.len()];
-                format!("{scheme}://svc_{user_tag}:{pass_tag}@{role}-{host_tag}.db.example:{port}/app_{db_tag}")
-            }
+            FindingKind::DatabaseUrl => format_database_url_token(raw_val, digest),
             FindingKind::InternalIp => {
                 let mut raw_u64 = [0u8; 8];
                 raw_u64.copy_from_slice(&digest[..8]);
@@ -599,7 +583,287 @@ fn register_windows_path_restore_aliases(
             }
         }
     }
+    let lower_drive = drive.to_ascii_lowercase();
+    let posix_tok = format!("/{lower_drive}{tok_slash}");
+    let posix_real = format!("/{lower_drive}{raw_slash}");
+    if posix_tok != token && vault.register_restore_alias_scoped(scope, &posix_tok, &posix_real, category) {
+        inserted = true;
+    }
     inserted
+}
+
+/// Register capitalization variants for non-secret domain and email placeholders so sentence-case
+/// or uppercase formatting in prose still restores cleanly.
+fn register_non_secret_case_aliases(
+    vault: &PrivacyVault,
+    scope: Option<&str>,
+    kind: FindingKind,
+    raw_val: &str,
+    token: &str,
+    category: &str,
+) -> bool {
+    let mut inserted = false;
+    let capitalize_first = |s: &str| -> Option<String> {
+        let mut chars = s.chars();
+        let first = chars.next()?;
+        if !first.is_ascii_lowercase() {
+            return None;
+        }
+        let mut out = String::with_capacity(s.len());
+        out.push(first.to_ascii_uppercase());
+        out.push_str(chars.as_str());
+        Some(out)
+    };
+    match kind {
+        FindingKind::InternalDomain => {
+            if let Some(cap) = capitalize_first(token) {
+                if vault.register_restore_alias_scoped(scope, &cap, raw_val, category) {
+                    inserted = true;
+                }
+            }
+            let upper = token.to_ascii_uppercase();
+            if upper != token && vault.register_restore_alias_scoped(scope, &upper, raw_val, category) {
+                inserted = true;
+            }
+        }
+        FindingKind::EmailOrPii if token.contains('@') => {
+            if let Some(cap) = capitalize_first(token) {
+                if vault.register_restore_alias_scoped(scope, &cap, raw_val, category) {
+                    inserted = true;
+                }
+            }
+        }
+        _ => {}
+    }
+    inserted
+}
+
+const SAFE_URL_QUERY_KEYS: &[&str] = &[
+    "sslmode",
+    "ssl",
+    "tls",
+    "charset",
+    "encoding",
+    "parsetime",
+    "loc",
+    "timeout",
+    "connect_timeout",
+    "socket_timeout",
+    "read_timeout",
+    "write_timeout",
+    "statement_timeout",
+    "pool_size",
+    "max_connections",
+    "min_connections",
+    "max_pool_size",
+    "min_pool_size",
+    "max_idle_conns",
+    "max_open_conns",
+    "retrywrites",
+    "retryreads",
+    "w",
+    "j",
+    "readpreference",
+    "directconnection",
+    "compressors",
+    "heartbeat",
+    "protocol",
+    "db",
+    "format",
+    "page",
+    "limit",
+    "offset",
+    "sort",
+    "order",
+    "version",
+    "v",
+    "retry",
+    "retries",
+    "mode",
+    "type",
+    "channel_binding",
+    "prefer_simple_protocol",
+    "binary_parameters",
+    "keepalives",
+    "keepalives_idle",
+];
+
+const SAFE_HTTP_PATH_SEGMENTS: &[&str] = &[
+    "api", "v1", "v2", "v3", "v4", "webhooks", "webhook", "hooks", "hook", "events", "health", "healthz", "ready",
+    "readyz", "status", "metrics", "graphql", "rpc", "rest", "auth", "oauth", "oauth2", "token", "callback", "upload",
+    "download", "files", "blobs", "objects", "items", "records", "query", "search", "stream", "ws", "sse",
+];
+
+fn is_safe_query_scalar(val: &str) -> bool {
+    if val.is_empty() || val.len() > 24 {
+        return false;
+    }
+    if !val
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+'))
+    {
+        return false;
+    }
+    // Reject values that look like IPv4 addresses or high-entropy secrets.
+    if val.bytes().filter(|&b| b == b'.').count() == 3 && val.split('.').all(|p| p.parse::<u8>().is_ok()) {
+        return false;
+    }
+    if val.len() >= 16 && crate::classifier::shannon_entropy_bits(val.as_bytes()) >= 3.5 {
+        return false;
+    }
+    true
+}
+
+/// Format a synthetic database or authenticated service URL while preserving scheme, credential
+/// presence, custom port (or omission for `mongodb+srv`), Redis numeric DB index, generic HTTP
+/// route structure, and safe connection query options.
+fn format_database_url_token(raw_val: &str, digest: &[u8; 32]) -> String {
+    let (scheme, rest) = match raw_val.split_once("://") {
+        Some((s, r)) => (s, r),
+        None => ("postgres", raw_val),
+    };
+    let scheme_lower = scheme.to_ascii_lowercase();
+    let is_http = matches!(scheme_lower.as_str(), "http" | "https");
+    let is_redis = matches!(scheme_lower.as_str(), "redis" | "rediss");
+
+    let (before_frag, has_frag) = match rest.split_once('#') {
+        Some((head, _)) => (head, true),
+        None => (rest, false),
+    };
+    let (before_query, query_opt) = match before_frag.split_once('?') {
+        Some((head, q)) => (head, Some(q)),
+        None => (before_frag, None),
+    };
+    let (authority, path_opt) = match before_query.find('/') {
+        Some(idx) => (&before_query[..idx], Some(&before_query[idx..])),
+        None => (before_query, None),
+    };
+
+    let (userinfo_opt, hostport) = match authority.rfind('@') {
+        Some(at) => (Some(&authority[..at]), &authority[at + 1..]),
+        None => (None, authority),
+    };
+
+    let port_opt = if let Some(after_bracket) = hostport.strip_prefix('[') {
+        after_bracket
+            .split_once("]:")
+            .map(|(_, p)| p)
+            .filter(|p| !p.is_empty() && p.len() <= 5 && p.bytes().all(|b| b.is_ascii_digit()))
+    } else {
+        hostport
+            .rsplit_once(':')
+            .map(|(_, p)| p)
+            .filter(|p| !p.is_empty() && p.len() <= 5 && p.bytes().all(|b| b.is_ascii_digit()))
+    };
+
+    let user_tag = encode_from_digest(digest, 6, LOWER_ALNUM, b"du");
+    let pass_tag = encode_from_digest(digest, 14, BASE62, b"dp");
+    let host_tag = encode_from_digest(digest, 6, LOWER_ALNUM, b"dh");
+    let db_tag = encode_from_digest(digest, 5, LOWER_ALNUM, b"dn");
+    let role = HOST_ROLES[(digest[0] as usize) % HOST_ROLES.len()];
+    let domain_suffix = if is_http { "service.example" } else { "db.example" };
+
+    let mut out = String::with_capacity(raw_val.len() + 24);
+    out.push_str(scheme);
+    out.push_str("://");
+    if let Some(ui) = userinfo_opt {
+        if ui.starts_with(':') {
+            out.push(':');
+            out.push_str(&pass_tag);
+        } else if ui.contains(':') {
+            out.push_str("svc_");
+            out.push_str(&user_tag);
+            out.push(':');
+            out.push_str(&pass_tag);
+        } else {
+            out.push_str("svc_");
+            out.push_str(&user_tag);
+        }
+        out.push('@');
+    }
+    out.push_str(role);
+    out.push('-');
+    out.push_str(&host_tag);
+    out.push('.');
+    out.push_str(domain_suffix);
+    if let Some(port) = port_opt {
+        out.push(':');
+        out.push_str(port);
+    }
+
+    if let Some(path) = path_opt {
+        if path == "/" {
+            out.push('/');
+        } else if is_redis {
+            let trimmed = path.trim_start_matches('/');
+            if !trimmed.is_empty() && trimmed.len() <= 3 && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+                out.push('/');
+                out.push_str(trimmed);
+            } else {
+                out.push_str("/0");
+            }
+        } else if is_http {
+            for (seg_idx, seg) in path.trim_start_matches('/').split('/').enumerate() {
+                out.push('/');
+                if seg.is_empty() {
+                    continue;
+                }
+                let lower = seg.to_ascii_lowercase();
+                if SAFE_HTTP_PATH_SEGMENTS.contains(&lower.as_str()) {
+                    out.push_str(seg);
+                } else {
+                    let tag_key = [b'p', b's', (seg_idx & 0xFF) as u8];
+                    let seg_tag = encode_from_digest(digest, 6, LOWER_ALNUM, &tag_key);
+                    out.push_str("seg_");
+                    out.push_str(&seg_tag);
+                }
+            }
+        } else {
+            out.push_str("/app_");
+            out.push_str(&db_tag);
+        }
+    }
+
+    if let Some(query) = query_opt {
+        if !query.is_empty() {
+            out.push('?');
+            for (q_idx, pair) in query.split('&').enumerate() {
+                if q_idx > 0 {
+                    out.push('&');
+                }
+                if let Some((k, v)) = pair.split_once('=') {
+                    let k_lower = k.to_ascii_lowercase();
+                    let benign_key = !k.is_empty()
+                        && k.len() <= 28
+                        && k.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'));
+                    if SAFE_URL_QUERY_KEYS.contains(&k_lower.as_str()) && is_safe_query_scalar(v) {
+                        out.push_str(k);
+                        out.push('=');
+                        out.push_str(v);
+                    } else {
+                        if benign_key {
+                            out.push_str(k);
+                        } else {
+                            out.push_str(&format!("param_{q_idx}"));
+                        }
+                        out.push_str("=val_");
+                        let tag_key = [b'q', b'v', (q_idx & 0xFF) as u8];
+                        out.push_str(&encode_from_digest(digest, 8, LOWER_ALNUM, &tag_key));
+                    }
+                } else {
+                    out.push_str(&format!("flag_{q_idx}"));
+                }
+            }
+        }
+    }
+
+    if has_frag {
+        out.push_str("#ref_");
+        out.push_str(&encode_from_digest(digest, 6, LOWER_ALNUM, b"fr"));
+    }
+
+    out
 }
 
 fn format_email_or_pii_token(raw_val: &str, digest: &[u8; 32]) -> String {
@@ -776,11 +1040,7 @@ fn format_api_key_token(raw_val: &str, digest: &[u8; 32]) -> String {
     } else if raw_val.starts_with("xai-") {
         format!("xai-{}", encode_from_digest(digest, 28, BASE62, b"xa"))
     } else if raw_val.starts_with("eyJ") {
-        format!(
-            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ{}In0.{}",
-            encode_from_digest(digest, 16, BASE62, b"jw1"),
-            encode_from_digest(digest, 24, BASE62, b"jw2")
-        )
+        format_jwt_token(raw_val, digest)
     } else if raw_val.starts_with("https://hooks.slack.com/") {
         format!(
             "https://hooks.slack.com/services/T{}/B{}/{}",
@@ -796,6 +1056,111 @@ fn format_api_key_token(raw_val: &str, digest: &[u8; 32]) -> String {
     } else {
         format!("tok_{}", encode_from_digest(digest, 24, BASE62, b"ak"))
     }
+}
+
+const BASE64URL: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+fn base64url_encode(input: &[u8]) -> String {
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    let (chunks, rem) = input.as_chunks::<3>();
+    for &[a, b, c] in chunks {
+        let n = ((a as u32) << 16) | ((b as u32) << 8) | (c as u32);
+        out.push(BASE64URL[((n >> 18) & 0x3F) as usize] as char);
+        out.push(BASE64URL[((n >> 12) & 0x3F) as usize] as char);
+        out.push(BASE64URL[((n >> 6) & 0x3F) as usize] as char);
+        out.push(BASE64URL[(n & 0x3F) as usize] as char);
+    }
+    match rem {
+        [a] => {
+            let n = (*a as u32) << 16;
+            out.push(BASE64URL[((n >> 18) & 0x3F) as usize] as char);
+            out.push(BASE64URL[((n >> 12) & 0x3F) as usize] as char);
+        }
+        [a, b] => {
+            let n = ((*a as u32) << 16) | ((*b as u32) << 8);
+            out.push(BASE64URL[((n >> 18) & 0x3F) as usize] as char);
+            out.push(BASE64URL[((n >> 12) & 0x3F) as usize] as char);
+            out.push(BASE64URL[((n >> 6) & 0x3F) as usize] as char);
+        }
+        _ => {}
+    }
+    out
+}
+
+fn base64url_decode_short(input: &str) -> Option<Vec<u8>> {
+    if input.is_empty() || input.len() > 256 {
+        return None;
+    }
+    let mut vals = Vec::with_capacity(input.len());
+    for b in input.bytes() {
+        let v = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'-' | b'+' => 62,
+            b'_' | b'/' => 63,
+            b'=' => continue,
+            _ => return None,
+        };
+        vals.push(v);
+    }
+    let mut out = Vec::with_capacity((vals.len() * 3) / 4);
+    let mut i = 0usize;
+    while i + 1 < vals.len() {
+        let a = vals[i] as u32;
+        let b = vals[i + 1] as u32;
+        out.push(((a << 2) | (b >> 4)) as u8);
+        if i + 2 < vals.len() {
+            let c = vals[i + 2] as u32;
+            out.push((((b & 0x0F) << 4) | (c >> 2)) as u8);
+            if i + 3 < vals.len() {
+                let d = vals[i + 3] as u32;
+                out.push((((c & 0x03) << 6) | d) as u8);
+            }
+        }
+        i += 4;
+    }
+    Some(out)
+}
+
+/// Emit a syntactically valid RFC 7519 JWT with valid base64url JSON header and payload,
+/// preserving standard JWA algorithm identifiers (e.g. `RS256`, `ES256`, `HS256`) when present.
+fn format_jwt_token(raw_val: &str, digest: &[u8; 32]) -> String {
+    let alg = raw_val
+        .split('.')
+        .next()
+        .and_then(base64url_decode_short)
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .and_then(|v| v.get("alg").and_then(Value::as_str).map(str::to_owned))
+        .filter(|a| {
+            matches!(
+                a.as_str(),
+                "HS256"
+                    | "HS384"
+                    | "HS512"
+                    | "RS256"
+                    | "RS384"
+                    | "RS512"
+                    | "ES256"
+                    | "ES384"
+                    | "ES512"
+                    | "PS256"
+                    | "PS384"
+                    | "PS512"
+                    | "EdDSA"
+            )
+        })
+        .unwrap_or_else(|| "HS256".to_string());
+    let header_json = format!(r#"{{"alg":"{alg}","typ":"JWT"}}"#);
+    let sub_tag = encode_from_digest(digest, 12, LOWER_ALNUM, b"jw1");
+    let payload_json = format!(r#"{{"sub":"usr_{sub_tag}"}}"#);
+    let sig = encode_from_digest(digest, 43, BASE64URL, b"jw2");
+    format!(
+        "{}.{}.{}",
+        base64url_encode(header_json.as_bytes()),
+        base64url_encode(payload_json.as_bytes()),
+        sig
+    )
 }
 
 fn encode_from_digest(digest: &[u8; 32], len: usize, alphabet: &[u8], domain_tag: &[u8]) -> String {
@@ -1148,5 +1513,101 @@ mod tests {
         let res = SemanticDesensitizer::process_with_scope(payload, &cfg, &vault, None);
         assert_eq!(res.transformed_payload, payload);
         assert!(res.findings.is_empty());
+    }
+
+    #[test]
+    fn database_url_and_jwt_placeholders_preserve_structure_and_roundtrip() {
+        let cfg = HideConfig::default();
+        let vault = PrivacyVault::new();
+
+        // 1. Postgres URL preserves custom port and safe query options while masking credentials/host/db/token
+        let pg = "postgres://admin:S3cr3tPass@10.0.1.5:5433/orders?sslmode=require&pool_size=20&token=rawTok99";
+        let pg_out = SemanticDesensitizer::process(pg, &cfg, &vault).transformed_payload;
+        assert!(pg_out.starts_with("postgres://svc_"), "{pg_out}");
+        assert!(pg_out.contains(".db.example:5433/app_"), "{pg_out}");
+        assert!(pg_out.contains("sslmode=require&pool_size=20&token=val_"), "{pg_out}");
+        assert!(
+            !pg_out.contains("admin")
+                && !pg_out.contains("S3cr3tPass")
+                && !pg_out.contains("orders")
+                && !pg_out.contains("rawTok99")
+        );
+        assert_eq!(vault.restore_text(&pg_out).0, pg);
+
+        // 2. mongodb+srv omits port (explicit ports are invalid for SRV) and keeps driver options
+        let mongo = "mongodb+srv://dbuser:DbPass99@cluster0.corp.internal/billing?retryWrites=true&w=majority";
+        let mongo_out = SemanticDesensitizer::process(mongo, &cfg, &vault).transformed_payload;
+        assert!(mongo_out.starts_with("mongodb+srv://svc_"), "{mongo_out}");
+        assert!(mongo_out.contains(".db.example/app_"), "{mongo_out}");
+        assert!(!mongo_out.contains(":27017"), "{mongo_out}");
+        assert!(mongo_out.contains("?retryWrites=true&w=majority"), "{mongo_out}");
+        assert_eq!(vault.restore_text(&mongo_out).0, mongo);
+
+        // 3. Credential-less Redis URL keeps numeric DB index without inventing fake userinfo
+        let redis = "redis://10.0.0.5:6379/2";
+        let redis_out = SemanticDesensitizer::process(redis, &cfg, &vault).transformed_payload;
+        assert!(!redis_out.contains('@'), "{redis_out}");
+        assert!(redis_out.ends_with(".db.example:6379/2"), "{redis_out}");
+        assert_eq!(vault.restore_text(&redis_out).0, redis);
+
+        // 4. Authenticated HTTPS URL keeps port, generic route segments, and safe query flags while masking proprietary path segments
+        let http =
+            "https://deploy_bot:SecretPass99@git.corp.internal:8443/api/v2/webhooks/acme-secret?retry=3&key=rawkey123";
+        let http_out = SemanticDesensitizer::process(http, &cfg, &vault).transformed_payload;
+        assert!(
+            http_out.contains(".service.example:8443/api/v2/webhooks/seg_"),
+            "{http_out}"
+        );
+        assert!(http_out.contains("?retry=3&key=val_"), "{http_out}");
+        assert!(!http_out.contains("acme-secret") && !http_out.contains("rawkey123"));
+        assert_eq!(vault.restore_text(&http_out).0, http);
+
+        // 5. JWT placeholder emits valid base64url JSON header (preserving alg) and payload
+        let jwt = format!(
+            "{}.{}.{}",
+            base64url_encode(br#"{"alg":"RS256","typ":"JWT"}"#),
+            base64url_encode(br#"{"sub":"alice@corp.io","org":"acme"}"#),
+            "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
+        );
+        let jwt_out = SemanticDesensitizer::process(&jwt, &cfg, &vault).transformed_payload;
+        let parts: Vec<&str> = jwt_out.split('.').collect();
+        assert_eq!(parts.len(), 3, "{jwt_out}");
+        let hdr_json: Value = serde_json::from_slice(&base64url_decode_short(parts[0]).unwrap()).unwrap();
+        let pay_json: Value = serde_json::from_slice(&base64url_decode_short(parts[1]).unwrap()).unwrap();
+        assert_eq!(hdr_json["alg"], "RS256");
+        assert_eq!(hdr_json["typ"], "JWT");
+        assert!(pay_json["sub"].as_str().unwrap().starts_with("usr_"));
+        assert!(!jwt_out.contains("alice") && !jwt_out.contains("acme"));
+        assert_eq!(vault.restore_text(&jwt_out).0, jwt);
+    }
+
+    #[test]
+    fn non_secret_case_and_posix_path_aliases_restore_without_affecting_reseal() {
+        let cfg = HideConfig::default();
+        let vault = PrivacyVault::new();
+        let input = "host=db.ops.internal email=alice@acme-ops.io path=E:\\Users\\alice\\repo\\main.rs";
+        let out = SemanticDesensitizer::process(input, &cfg, &vault).transformed_payload;
+
+        let masked_host = out.split_whitespace().next().unwrap().strip_prefix("host=").unwrap();
+        let masked_mail = out.split_whitespace().nth(1).unwrap().strip_prefix("email=").unwrap();
+        let masked_path = out.split_whitespace().nth(2).unwrap().strip_prefix("path=").unwrap();
+
+        let cap_host = format!("{}{}", masked_host[..1].to_ascii_uppercase(), &masked_host[1..]);
+        let upper_host = masked_host.to_ascii_uppercase();
+        let cap_mail = format!("{}{}", masked_mail[..1].to_ascii_uppercase(), &masked_mail[1..]);
+        let posix_path = format!("/e{}", masked_path[2..].replace("\\\\", "/").replace('\\', "/"));
+
+        let m = vault.matcher();
+        assert_eq!(m.restore(&cap_host, None, true).0, "db.ops.internal");
+        assert_eq!(m.restore(&upper_host, None, true).0, "db.ops.internal");
+        assert_eq!(m.restore(&cap_mail, None, true).0, "alice@acme-ops.io");
+        assert_eq!(m.restore(&posix_path, None, true).0, "/e/Users/alice/repo/main.rs");
+
+        // Reseal must emit the canonical lowercase primary token, never an alias
+        assert_eq!(
+            m.reseal("connect to db.ops.internal"),
+            format!("connect to {masked_host}")
+        );
+        assert_eq!(m.reseal("notify alice@acme-ops.io"), format!("notify {masked_mail}"));
     }
 }

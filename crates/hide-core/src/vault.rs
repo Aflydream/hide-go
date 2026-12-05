@@ -137,6 +137,7 @@ pub struct Pair {
     pub token: String,
     pub original: String,
     pub secret: bool,
+    pub alias: bool,
 }
 
 #[derive(Debug, Default)]
@@ -257,6 +258,7 @@ impl Matcher {
                 token: e.token.clone(),
                 original: e.original_raw.clone(),
                 secret: e.secret,
+                alias: e.alias,
             })
             .collect();
         pairs.sort_by(|a, b| b.token.len().cmp(&a.token.len()).then_with(|| a.token.cmp(&b.token)));
@@ -292,7 +294,9 @@ impl Matcher {
             }
         }
 
-        let mut by_orig: Vec<usize> = (0..pairs.len()).filter(|&i| pairs[i].original.len() >= 3).collect();
+        let mut by_orig: Vec<usize> = (0..pairs.len())
+            .filter(|&i| !pairs[i].alias && pairs[i].original.len() >= 3)
+            .collect();
         by_orig.sort_by(|&a, &b| pairs[b].original.len().cmp(&pairs[a].original.len()));
         let mut by_original_first: Box<[Vec<usize>; 256]> = Box::new(std::array::from_fn(|_| Vec::new()));
         let mut has_remaskable_secrets = false;

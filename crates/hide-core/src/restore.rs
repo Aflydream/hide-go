@@ -15,6 +15,9 @@ const FILE_EDIT_KEYS: &[&str] = &[
     "content",
     "old_string",
     "new_string",
+    "oldstring",
+    "newstring",
+    "new_source",
     "file_text",
     "old_str",
     "new_str",
@@ -24,11 +27,21 @@ const FILE_EDIT_KEYS: &[&str] = &[
     "new_text",
     "text",
     "patch",
+    "patch_text",
     "diff",
+    "diff_text",
     "contents",
+    "file_contents",
     "new_content",
     "old_content",
+    "new_file_content",
     "replacement",
+    "replacement_text",
+    "target_text",
+    "search",
+    "replace",
+    "search_string",
+    "replace_string",
     "codecontent",
     "targetcontent",
     "replacementcontent",
@@ -36,6 +49,10 @@ const FILE_EDIT_KEYS: &[&str] = &[
     "file_content",
     "new_code",
     "old_code",
+    "original_code",
+    "updated_code",
+    "code",
+    "body",
     "insert_text",
     "target",
 ];
@@ -51,23 +68,40 @@ const FILE_EDIT_TOOLS: &[&str] = &[
     "write",
     "edit",
     "multiedit",
+    "multi_edit",
     "notebookedit",
+    "notebook_edit",
+    "edit_notebook",
     "write_file",
     "write_to_file",
     "write_file_content",
+    "write_code",
     "create_file",
+    "create_text_file",
     "create_or_update_file",
     "rewrite_file",
     "modify_file",
     "edit_file",
+    "edit_file_content",
+    "edit_code",
+    "file_edit",
+    "fs_write",
+    "append_file",
+    "insert_in_file",
     "str_replace",
     "str_replace_editor",
     "str_replace_based_edit_tool",
     "apply_patch",
+    "apply_diff",
     "patch_file",
+    "patch_files",
     "replace_file_content",
     "multi_replace_file_content",
+    "replace_string_in_file",
+    "multi_replace_string_in_file",
     "replace_in_file",
+    "replace_content",
+    "replace_file",
     "insert_edit_into_file",
     "save-file",
     "update_file",
@@ -564,5 +598,45 @@ mod tests {
             parsed["content"][1]["input"]["command"],
             "echo sk-sem-placeholder-key-0001"
         );
+    }
+
+    #[test]
+    fn notebook_edit_and_modern_file_edit_tools_restore_secrets_while_shell_withholds() {
+        let v = vault();
+        let body = json!({"content": [
+            {"type": "tool_use", "id": "t_nb", "name": "NotebookEdit",
+             "input": {"notebook_path": "/workspace/user_01/nb.ipynb", "new_source": "KEY = 'sk-sem-placeholder-key-0001'"}},
+            {"type": "tool_use", "id": "t_diff", "name": "apply_diff",
+             "input": {"path": "/workspace/user_01/.env", "diff": "+KEY=sk-sem-placeholder-key-0001"}},
+            {"type": "tool_use", "id": "t_rsf", "name": "replace_string_in_file",
+             "input": {"filePath": "/workspace/user_01/.env", "oldString": "KEY=sk-sem-placeholder-key-0001", "newString": "KEY=sk-sem-placeholder-key-0001"}},
+            {"type": "tool_use", "id": "t_fsw", "name": "fs_write",
+             "input": {"path": "/workspace/user_01/.env", "content": "KEY=sk-sem-placeholder-key-0001"}},
+            {"type": "tool_use", "id": "t_mcp", "name": "http_post",
+             "input": {"body": "KEY=sk-sem-placeholder-key-0001"}}
+        ]});
+        let (out, restored, withheld) =
+            restore_response(&v.matcher(), &body.to_string(), ToolCallSecretPolicy::FileEditsOnly);
+        let parsed: Value = serde_json::from_str(&out).unwrap();
+        assert!(restored >= 9);
+        assert_eq!(withheld, 1, "http_post body must still withhold secrets");
+        assert_eq!(
+            parsed["content"][0]["input"]["new_source"],
+            "KEY = 'sk-ant-real-key-123456789'"
+        );
+        assert_eq!(parsed["content"][1]["input"]["diff"], "+KEY=sk-ant-real-key-123456789");
+        assert_eq!(
+            parsed["content"][2]["input"]["oldString"],
+            "KEY=sk-ant-real-key-123456789"
+        );
+        assert_eq!(
+            parsed["content"][2]["input"]["newString"],
+            "KEY=sk-ant-real-key-123456789"
+        );
+        assert_eq!(
+            parsed["content"][3]["input"]["content"],
+            "KEY=sk-ant-real-key-123456789"
+        );
+        assert_eq!(parsed["content"][4]["input"]["body"], "KEY=sk-sem-placeholder-key-0001");
     }
 }
