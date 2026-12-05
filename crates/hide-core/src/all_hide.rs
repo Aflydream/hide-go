@@ -324,6 +324,312 @@ static RESERVED_KEYWORDS: Lazy<HashSet<&'static str>> = Lazy::new(|| {
         "once_cell",
         "StatusCode",
         "HeaderMap",
+        // Rust stdlib types, traits, atomics, and core methods
+        "OnceLock",
+        "LazyLock",
+        "AtomicBool",
+        "AtomicUsize",
+        "AtomicU64",
+        "AtomicU32",
+        "AtomicI64",
+        "AtomicI32",
+        "PhantomData",
+        "NonZeroUsize",
+        "IpAddr",
+        "Ipv4Addr",
+        "Ipv6Addr",
+        "SocketAddr",
+        "TcpStream",
+        "TcpListener",
+        "UdpSocket",
+        "BufReader",
+        "BufWriter",
+        "BufRead",
+        "PartialEq",
+        "PartialOrd",
+        "TryFrom",
+        "TryInto",
+        "AsRef",
+        "AsMut",
+        "DerefMut",
+        "IntoIterator",
+        "ExactSizeIterator",
+        "DoubleEndedIterator",
+        "FromStr",
+        "ToString",
+        "ToOwned",
+        "SystemTime",
+        "UNIX_EPOCH",
+        "ErrorKind",
+        "ExitCode",
+        "Command",
+        "push_back",
+        "pop_back",
+        "push_front",
+        "pop_front",
+        "unwrap_err",
+        "expect_err",
+        "map_or",
+        "map_or_else",
+        "as_deref",
+        "as_deref_mut",
+        "as_mut_slice",
+        "as_ptr",
+        "from_le_bytes",
+        "to_le_bytes",
+        "from_be_bytes",
+        "to_be_bytes",
+        "checked_add",
+        "checked_sub",
+        "checked_mul",
+        "checked_div",
+        "wrapping_add",
+        "wrapping_sub",
+        "saturating_div",
+        "split_at",
+        "split_off",
+        "retain_mut",
+        "dedup_by",
+        "sort_by",
+        "sort_by_key",
+        "sort_unstable",
+        "sort_unstable_by",
+        "sort_unstable_by_key",
+        "binary_search",
+        "binary_search_by",
+        "partition_point",
+        "find_map",
+        "filter_map",
+        "flat_map",
+        "try_fold",
+        "try_for_each",
+        "take_while",
+        "skip_while",
+        "from_iter",
+        "into_boxed_slice",
+        "into_bytes",
+        "into_inner",
+        "get_mut",
+        "get_or_insert",
+        "get_or_insert_with",
+        "try_lock",
+        "try_read",
+        "try_write",
+        "read_exact",
+        "write_all",
+        "read_line",
+        "read_dir",
+        "is_file",
+        "is_dir",
+        "file_name",
+        "file_stem",
+        "with_extension",
+        "to_str",
+        "to_string_lossy",
+        "as_os_str",
+        "as_path",
+        "current_dir",
+        "temp_dir",
+        "var_os",
+        "set_var",
+        "remove_var",
+        "spawn_blocking",
+        "to_string_pretty",
+        "from_slice",
+        "from_reader",
+        "to_writer",
+        "to_vec_pretty",
+        "as_object",
+        "as_object_mut",
+        "as_array",
+        "as_array_mut",
+        "as_bool",
+        "as_i64",
+        "as_u64",
+        "as_f64",
+        "is_object",
+        "is_array",
+        "is_string",
+        "is_null",
+        "is_boolean",
+        "is_number",
+        "pointer_mut",
+        // TypeScript / JavaScript / React / DOM / Node APIs
+        "useLayoutEffect",
+        "useImperativeHandle",
+        "useTransition",
+        "useDeferredValue",
+        "useId",
+        "useSyncExternalStore",
+        "createContext",
+        "forwardRef",
+        "StrictMode",
+        "ErrorBoundary",
+        "ReactNode",
+        "ReactElement",
+        "CSSProperties",
+        "ChangeEvent",
+        "FormEvent",
+        "MouseEvent",
+        "KeyboardEvent",
+        "FocusEvent",
+        "PointerEvent",
+        "HTMLElement",
+        "HTMLInputElement",
+        "HTMLButtonElement",
+        "HTMLDivElement",
+        "HTMLFormElement",
+        "EventTarget",
+        "ResizeObserver",
+        "IntersectionObserver",
+        "MutationObserver",
+        "AbortSignal",
+        "ReadableStream",
+        "WritableStream",
+        "TransformStream",
+        "TextEncoder",
+        "TextDecoder",
+        "ArrayBuffer",
+        "DataView",
+        "Float32Array",
+        "Float64Array",
+        "Int32Array",
+        "Uint16Array",
+        "Uint32Array",
+        "BigInt64Array",
+        "WeakMap",
+        "WeakSet",
+        "ReadonlyArray",
+        "NonNullable",
+        "ReturnType",
+        "InstanceType",
+        "EventEmitter",
+        "ChildProcess",
+        "WebSocket",
+        "XMLHttpRequest",
+        "hasOwnProperty",
+        "defineProperty",
+        "getOwnPropertyNames",
+        "fromEntries",
+        "isFinite",
+        "isSafeInteger",
+        "toFixed",
+        "toPrecision",
+        "toISOString",
+        "toLocaleString",
+        "getTime",
+        "setAttribute",
+        "getAttribute",
+        "removeAttribute",
+        "classList",
+        "appendChild",
+        "removeChild",
+        "insertBefore",
+        "replaceChild",
+        "createDocumentFragment",
+        "getComputedStyle",
+        "requestAnimationFrame",
+        "cancelAnimationFrame",
+        "matchMedia",
+        "nextTick",
+        "exitCode",
+        // Python standard library types, exceptions, and dunders
+        "__new__",
+        "__del__",
+        "__repr__",
+        "__str__",
+        "__eq__",
+        "__ne__",
+        "__lt__",
+        "__le__",
+        "__gt__",
+        "__ge__",
+        "__hash__",
+        "__bool__",
+        "__len__",
+        "__iter__",
+        "__next__",
+        "__getitem__",
+        "__setitem__",
+        "__delitem__",
+        "__contains__",
+        "__call__",
+        "__enter__",
+        "__exit__",
+        "__aenter__",
+        "__aexit__",
+        "__aiter__",
+        "__anext__",
+        "__await__",
+        "__dict__",
+        "__class__",
+        "__slots__",
+        "__file__",
+        "__doc__",
+        "__all__",
+        "__version__",
+        "TypeError",
+        "ValueError",
+        "KeyError",
+        "IndexError",
+        "AttributeError",
+        "RuntimeError",
+        "NotImplementedError",
+        "StopIteration",
+        "FileNotFoundError",
+        "PermissionError",
+        "TimeoutError",
+        "ConnectionError",
+        "OSError",
+        "IOError",
+        "ZeroDivisionError",
+        "AssertionError",
+        "ImportError",
+        "ModuleNotFoundError",
+        "MemoryError",
+        "OverflowError",
+        "UnicodeDecodeError",
+        "UnicodeEncodeError",
+        "BaseException",
+        "NamedTuple",
+        "TypedDict",
+        "TypeVar",
+        "ClassVar",
+        "MutableMapping",
+        "AsyncIterator",
+        "OrderedDict",
+        "ThreadPoolExecutor",
+        "ProcessPoolExecutor",
+        "StringIO",
+        "BytesIO",
+        "TemporaryDirectory",
+        "NamedTemporaryFile",
+        "ArgumentParser",
+        "add_argument",
+        "parse_args",
+        "read_text",
+        "write_text",
+        "read_bytes",
+        "write_bytes",
+        // Common POSIX / SQL / HTTP protocol constants
+        "PRIMARY_KEY",
+        "FOREIGN_KEY",
+        "NOT_NULL",
+        "ORDER_BY",
+        "GROUP_BY",
+        "INNER_JOIN",
+        "LEFT_JOIN",
+        "RIGHT_JOIN",
+        "CROSS_JOIN",
+        "CONTENT_TYPE",
+        "USER_AGENT",
+        "CACHE_CONTROL",
+        "UTF_8",
+        "ISO_8859_1",
+        "ECONNREFUSED",
+        "ECONNRESET",
+        "ETIMEDOUT",
+        "EADDRINUSE",
     ]
     .into_iter()
     .collect()
@@ -334,6 +640,14 @@ const STDLIB_QUALIFIERS: &[&str] = &[
     "std::",
     "core::",
     "alloc::",
+    "io::",
+    "fs::",
+    "net::",
+    "env::",
+    "sync::",
+    "path::",
+    "time::",
+    "clippy::",
     "serde::",
     "serde_json::",
     "tokio::",
@@ -362,6 +676,35 @@ const STDLIB_QUALIFIERS: &[&str] = &[
     "strconv.",
     "filepath.",
     "time.",
+    "context.",
+    "sync.",
+    "io.",
+    "bytes.",
+    "errors.",
+    "log.",
+    "json.",
+    "sql.",
+    "net.",
+    "url.",
+    "bufio.",
+    "regexp.",
+    "sort.",
+    "math.",
+    "crypto.",
+    "reflect.",
+    "testing.",
+    "typing.",
+    "pathlib.",
+    "asyncio.",
+    "itertools.",
+    "functools.",
+    "collections.",
+    "subprocess.",
+    "datetime.",
+    "re.",
+    "logging.",
+    "unittest.",
+    "pytest.",
 ];
 
 /// Engineering suffixes preserved on PascalCase cover symbols so architectural roles stay clear.
@@ -907,14 +1250,33 @@ const PRESERVED_LITERALS: &[&str] = &[
     "multipart/form-data",
     "application/x-www-form-urlencoded",
     "Content-Type",
+    "Content-Length",
+    "Content-Encoding",
+    "Transfer-Encoding",
     "Authorization",
     "Accept",
+    "Accept-Encoding",
+    "Accept-Language",
     "User-Agent",
     "Cache-Control",
+    "X-Requested-With",
+    "X-Forwarded-For",
+    "X-Forwarded-Proto",
+    "X-Real-IP",
+    "Access-Control-Allow-Origin",
+    "Access-Control-Allow-Methods",
+    "Access-Control-Allow-Headers",
+    "Strict-Transport-Security",
+    "Content-Security-Policy",
     "no-cache",
     "no-store",
     "Bearer",
     "Basic",
+    "camelCase",
+    "snake_case",
+    "PascalCase",
+    "SCREAMING_SNAKE_CASE",
+    "kebab-case",
     "true",
     "false",
     "null",
@@ -1368,7 +1730,7 @@ impl AllHideEngine {
                     continue;
                 }
                 let seg = &text[seg_s..seg_e];
-                if !seg.chars().any(|c| c.is_alphanumeric()) {
+                if !seg.chars().any(|c| c.is_alphanumeric()) || is_pragma_or_directive_comment(seg) {
                     continue;
                 }
                 let comment_prefix = if seg.starts_with("//") {
@@ -1745,6 +2107,37 @@ fn should_preserve_quoted_literal(text: &str, quote_start: usize, inner: &str, p
     {
         return true;
     }
+    // Regex pattern literals (e.g. `^[A-Za-z0-9_-]{3,32}$`, `\b\d{4}-\d{2}-\d{2}\b`).
+    if !has_ws
+        && trimmed.len() >= 4
+        && ((trimmed.starts_with('^')
+            && trimmed.ends_with('$')
+            && (trimmed.contains('[')
+                || trimmed.contains('(')
+                || trimmed.contains("\\d")
+                || trimmed.contains("\\w")
+                || trimmed.contains("\\s")
+                || trimmed.contains('+')
+                || trimmed.contains('*')
+                || trimmed.contains('{')))
+            || ((trimmed.contains("\\d")
+                || trimmed.contains("\\w")
+                || trimmed.contains("\\s")
+                || trimmed.contains("\\b"))
+                && (trimmed.contains('+') || trimmed.contains('*') || trimmed.contains('{'))))
+    {
+        return true;
+    }
+    // Date/time format patterns (e.g. `%Y-%m-%d %H:%M:%S`, `YYYY-MM-DDTHH:mm:ssZ`).
+    if trimmed.len() <= 36
+        && ((trimmed.contains("%Y") && (trimmed.contains("%m") || trimmed.contains("%d")))
+            || (trimmed.contains("YYYY") && trimmed.contains("MM") && trimmed.contains("DD"))
+            || trimmed == "2006-01-02T15:04:05Z07:00"
+            || trimmed == "2006-01-02 15:04:05"
+            || trimmed == "2006-01-02")
+    {
+        return true;
+    }
     // Module import / export / require statements on the current line
     let line_start = text[..quote_start].rfind('\n').map_or(0, |i| i + 1);
     let prefix_on_line = text[line_start..quote_start].trim_start();
@@ -1824,7 +2217,8 @@ fn format_natural_comment(prefix: &str, lex: &ThemeLexicon, digest: &[u8; 32], a
     }
 }
 
-/// Check lexical surroundings to avoid corrupting XML envelope tags, stdlib qualifiers, or CLI flags.
+/// Check lexical surroundings to avoid corrupting XML envelope tags, stdlib qualifiers,
+/// Rust attribute directives, or CLI flags.
 fn is_protected_lexical_context(text: &str, start: usize, end: usize) -> bool {
     let before = &text[..start];
     let after = &text[end..];
@@ -1836,8 +2230,73 @@ fn is_protected_lexical_context(text: &str, start: usize, end: usize) -> bool {
     if before.ends_with("--") {
         return true;
     }
+    // Rust compiler/macro attribute lines (`#[derive(...)]`, `#[serde(rename_all = ...)]`, `#[allow(...)]`)
+    let line_start = before.rfind('\n').map_or(0, |i| i + 1);
+    let line_prefix = before[line_start..].trim_start();
+    if (line_prefix.starts_with("#[") || line_prefix.starts_with("#![")) && !line_prefix.contains(']') {
+        let attr_head = line_prefix
+            .trim_start_matches("#![")
+            .trim_start_matches("#[")
+            .split(['(', ']', ':'])
+            .next()
+            .unwrap_or("")
+            .trim();
+        if matches!(
+            attr_head,
+            "derive"
+                | "serde"
+                | "cfg"
+                | "cfg_attr"
+                | "allow"
+                | "deny"
+                | "warn"
+                | "expect"
+                | "repr"
+                | "tokio"
+                | "async_trait"
+                | "inline"
+                | "must_use"
+                | "non_exhaustive"
+                | "test"
+                | "doc"
+                | "clippy"
+        ) {
+            return true;
+        }
+    }
     // Direct stdlib / framework qualified member (`std::collections`, `React.useState`, `fmt.Sprintf`)
     STDLIB_QUALIFIERS.iter().any(|q| before.ends_with(q))
+}
+
+/// True when a single-line comment is a compiler, linter, or typechecker directive with no prose.
+fn is_pragma_or_directive_comment(seg: &str) -> bool {
+    let body = seg
+        .strip_prefix("//")
+        .or_else(|| seg.strip_prefix('#'))
+        .unwrap_or(seg)
+        .trim();
+    if body.len() > 80 {
+        return false;
+    }
+    let lower = body.to_ascii_lowercase();
+    lower.starts_with("@ts-ignore")
+        || lower.starts_with("@ts-expect-error")
+        || lower.starts_with("@ts-nocheck")
+        || lower.starts_with("eslint-disable")
+        || lower.starts_with("eslint-enable")
+        || lower.starts_with("prettier-ignore")
+        || lower.starts_with("rustfmt::skip")
+        || lower.starts_with("go:generate")
+        || lower.starts_with("go:embed")
+        || lower.starts_with("go:build")
+        || lower.starts_with("+build")
+        || lower.starts_with("type: ignore")
+        || lower.starts_with("noqa")
+        || lower.starts_with("pragma: no cover")
+        || lower.starts_with("fmt: off")
+        || lower.starts_with("fmt: on")
+        || lower.starts_with("pylint: disable")
+        || lower.starts_with("mypy:")
 }
 
 fn decoy_json(value: &mut Value, modules: &[(&str, &str)], n: &mut usize, depth: usize) {
@@ -2536,5 +2995,64 @@ pub fn settle_account_balance(cfg: &MarginConfig, account_balance: i64) -> Resul
         let u_o = parsed_o["messages"][1]["content"].as_str().unwrap();
         assert!(!u_o.contains("compute_risk_matrix"), "{u_o}");
         assert_eq!(vault.restore_text(u_o).0, "Refactor compute_risk_matrix()");
+    }
+
+    #[test]
+    fn all_hide_preserves_stdlib_apis_attributes_regexes_and_pragmas() {
+        let cfg = all_hide_cfg();
+        let vault = PrivacyVault::new();
+        let code = r#"#[derive(Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct MarginRule {
+    pub limit_bps: AtomicUsize,
+}
+// @ts-ignore
+// proprietary risk calculation note
+# type: ignore
+pub fn compute_margin_ratio(reader: &mut BufReader<TcpStream>, val: &mut Value) {
+    let re = "^[A-Za-z0-9_-]{3,32}$";
+    let ts_fmt = "%Y-%m-%d %H:%M:%S";
+    let msg = "margin limit breached";
+    if let Some(obj) = val.as_object_mut() {
+        let mut keys: Vec<_> = obj.keys().collect();
+        keys.sort_unstable_by_key(|k| k.len());
+    }
+}"#;
+        let out = AllHideEngine::process(code, TrafficCategory::InteractivePrompt, &cfg, &vault);
+        let masked = &out.vendor_payload;
+
+        // Standard library types/methods, attributes, regex/date literals, and directives stay intact
+        for preserved in [
+            "#[derive(Debug, PartialEq)]",
+            r#"#[serde(rename_all = "camelCase")]"#,
+            "AtomicUsize",
+            "BufReader",
+            "TcpStream",
+            "as_object_mut",
+            "sort_unstable_by_key",
+            r#""^[A-Za-z0-9_-]{3,32}$""#,
+            r#""%Y-%m-%d %H:%M:%S""#,
+            "// @ts-ignore",
+            "# type: ignore",
+        ] {
+            assert!(masked.contains(preserved), "expected `{preserved}` in:\n{masked}");
+        }
+
+        // Proprietary symbol, comment, and business string are still camouflaged
+        for hidden in [
+            "MarginRule",
+            "limit_bps",
+            "compute_margin_ratio",
+            "proprietary risk calculation note",
+            "margin limit breached",
+        ] {
+            assert!(
+                !masked.contains(hidden),
+                "expected `{hidden}` to be hidden in:\n{masked}"
+            );
+        }
+
+        // Exact lossless roundtrip
+        assert_eq!(vault.restore_text(masked).0, code);
     }
 }
