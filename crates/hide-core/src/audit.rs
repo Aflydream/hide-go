@@ -280,7 +280,8 @@ fn signals_from_classification(
     let mut signals = Vec::new();
     let f = &cls.features;
     let is_inference = cls.inference_prob >= 0.50;
-    let target = host.filter(|h| !h.is_empty()).unwrap_or(path);
+    let clean_path = path.split('?').next().unwrap_or(path);
+    let target = host.filter(|h| !h.is_empty()).unwrap_or(clean_path);
 
     let mut telemetry_hit = false;
     let mut bulk_hit = false;
@@ -318,7 +319,7 @@ fn signals_from_classification(
             kind: AuditSignalKind::TelemetryEndpoint,
             severity: AuditSeverity::Warn,
             detail: format!(
-                "Telemetry/analytics traffic ({path}, {:.0}%)",
+                "Telemetry/analytics traffic ({clean_path}, {:.0}%)",
                 cls.telemetry_prob.max(cls.confidence) * 100.0
             ),
         });
@@ -507,7 +508,19 @@ pub fn inspect_connect_tunnel_audit_with_recv(host: &str, bytes_sent: u64, bytes
         bytes_received_override: Some(bytes_received),
         repeat_count: 0,
     });
-    let risk = classify_host_risk(&norm);
+    let risk = if cls.purpose.is_telemetry_like() && cls.confidence >= 0.45 {
+        HostRiskKind::Telemetry
+    } else if matches!(
+        cls.purpose,
+        RequestPurpose::FileUpload | RequestPurpose::CodebaseIndexing
+    ) && cls.confidence >= 0.45
+    {
+        HostRiskKind::UploadStorage
+    } else if is_builtin_ai_mitm_host(&norm) {
+        HostRiskKind::AiApi
+    } else {
+        HostRiskKind::General
+    };
     let sent_label = if bytes_sent > 0 {
         format!(", sent {}", format_bytes(bytes_sent))
     } else {

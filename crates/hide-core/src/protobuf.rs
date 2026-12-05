@@ -256,7 +256,21 @@ fn should_recurse_printable_submessage(text: &str, fields: &[PbField<'_>], depth
     }
     // Single-field `0x0A <len> <text>` (field 1 LenDelim, e.g. `Part { string text = 1; }`).
     if fields.len() == 1 {
-        return fields[0].field_num == 1 && matches!(fields[0].value, PbValue::LenDelim(_));
+        if fields[0].field_num == 1 {
+            if let PbValue::LenDelim(inner) = &fields[0].value {
+                let len_byte = text.as_bytes().get(1).copied().unwrap_or(0);
+                // Plain indented or multi-line code starting with `\n `, `\n\t`, `\n\n`, `\n\r`
+                // can accidentally satisfy `0x0A <len> <inner>` when `inner.len()` equals that ASCII byte.
+                if matches!(len_byte, b' ' | b'\t' | b'\n' | b'\r')
+                    && (inner.first().is_some_and(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
+                        || inner.contains(&b'\n'))
+                {
+                    return false;
+                }
+                return true;
+            }
+        }
+        return false;
     }
     // Multi-field printable submessage: require at least one field tag in `1..=3` (control byte
     // `0x08..=0x1F`, which does not appear in ordinary prose) alongside a LenDelim field.
@@ -264,23 +278,11 @@ fn should_recurse_printable_submessage(text: &str, fields: &[PbField<'_>], depth
 }
 
 fn looks_like_secret_prefix(s: &str) -> bool {
+    if crate::scanner::has_strong_api_key_prefix(s) {
+        return true;
+    }
     let lower = s.to_ascii_lowercase();
-    lower.starts_with("sk-")
-        || lower.starts_with("ghp_")
-        || lower.starts_with("gho_")
-        || lower.starts_with("github_pat_")
-        || lower.starts_with("glpat-")
-        || lower.starts_with("xox")
-        || lower.starts_with("xai-")
-        || lower.starts_with("aiza")
-        || lower.starts_with("eyj")
-        || lower.starts_with("hf_")
-        || lower.starts_with("npm_")
-        || lower.starts_with("pypi-")
-        || lower.starts_with("gsk_")
-        || lower.starts_with("pplx-")
-        || lower.starts_with("sg.")
-        || lower.starts_with("-----begin ")
+    lower.starts_with("-----begin ")
 }
 
 /// Skip opaque cryptographic/base64 blobs (such as `thoughtSignature`, session tokens, binary
@@ -289,7 +291,7 @@ fn is_opaque_pb_string(s: &str) -> bool {
     if s.len() < 80 || looks_like_secret_prefix(s) {
         return false;
     }
-    if s.contains("://") || s.contains('/') && s.contains(' ') {
+    if s.starts_with('/') || s.contains("://") || (s.contains('/') && s.contains(' ')) {
         return false;
     }
     s.bytes()
@@ -625,17 +627,21 @@ fn transform_enveloped_outbound(
             },
         };
 
-        let final_payload = if compressed {
+        let (effective_flags, final_payload) = if compressed {
             if !frame_mutated {
-                payload.to_vec()
+                (flags, payload.to_vec())
+            } else if let Some(recompressed) = compress_frame_payload(frame_encoding, &transformed_plain) {
+                (flags, recompressed)
             } else {
-                compress_frame_payload(frame_encoding, &transformed_plain).unwrap_or_else(|| payload.to_vec())
+                // Compression failed after transforming plaintext: emit transformed uncompressed frame
+                // with the compressed bit cleared rather than reverting to un-desensitized raw bytes.
+                (flags & !0x01, transformed_plain)
             }
         } else {
-            transformed_plain
+            (flags, transformed_plain)
         };
 
-        out.push(flags);
+        out.push(effective_flags);
         out.extend_from_slice(&(final_payload.len() as u32).to_be_bytes());
         out.extend_from_slice(&final_payload);
     }
@@ -665,31 +671,50 @@ pub fn transform_protobuf_outbound(
         mutated: false,
     };
 
+    let mut fallback_after_mutation = false;
     let (vendor_body, stripped_content_encoding) = match framing {
         ProtobufFraming::Unary => {
             if let Some(enc) = content_encoding.filter(|e| !e.eq_ignore_ascii_case("identity")) {
                 if let Some(decompressed) = decompress_http_encoding(enc, raw_body, MAX_FRAME_LEN) {
                     match transform_pb_outbound_recursive(&decompressed, &mut st, 0) {
                         Some(transformed) if st.mutated => (transformed, true),
-                        _ => (raw_body.to_vec(), false),
+                        Some(_) => (raw_body.to_vec(), false),
+                        None => {
+                            fallback_after_mutation = st.mutated;
+                            st.mutated = false;
+                            (raw_body.to_vec(), false)
+                        }
                     }
                 } else {
+                    st.mutated = false;
                     (raw_body.to_vec(), false)
                 }
             } else {
-                let transformed =
-                    transform_pb_outbound_recursive(raw_body, &mut st, 0).unwrap_or_else(|| raw_body.to_vec());
-                (transformed, false)
+                match transform_pb_outbound_recursive(raw_body, &mut st, 0) {
+                    Some(transformed) => (transformed, false),
+                    None => {
+                        fallback_after_mutation = st.mutated;
+                        st.mutated = false;
+                        (raw_body.to_vec(), false)
+                    }
+                }
             }
         }
         ProtobufFraming::Grpc | ProtobufFraming::ConnectProto | ProtobufFraming::ConnectJson => {
-            let transformed = transform_enveloped_outbound(framing, raw_body, frame_encoding, &mut st)
-                .unwrap_or_else(|| raw_body.to_vec());
-            (transformed, false)
+            match transform_enveloped_outbound(framing, raw_body, frame_encoding, &mut st) {
+                Some(transformed) => (transformed, false),
+                None => {
+                    fallback_after_mutation = st.mutated;
+                    st.mutated = false;
+                    (raw_body.to_vec(), false)
+                }
+            }
         }
     };
 
-    let action_taken = if cfg.mode == PrivacyMode::AuditOnly {
+    let action_taken = if fallback_after_mutation {
+        "protobuf-frame-error".to_string()
+    } else if cfg.mode == PrivacyMode::AuditOnly {
         "protobuf-audited".to_string()
     } else if st.mutated {
         match cfg.mode {
@@ -730,7 +755,7 @@ fn trailing_token_prefix_len(matcher: &Matcher, text: &str) -> usize {
     if max_token_len <= 1 {
         return 0;
     }
-    let max_suffix = (max_token_len - 1).min(text.len());
+    let max_suffix = max_token_len.min(text.len());
     let start_bound = text.len().saturating_sub(max_suffix);
     let bytes = text.as_bytes();
     for (idx, _) in text.char_indices() {
@@ -752,11 +777,101 @@ fn trailing_token_prefix_len(matcher: &Matcher, text: &str) -> usize {
     0
 }
 
+fn is_non_edit_pb_tool_name(s: &str) -> bool {
+    let lower = s.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "bash"
+            | "shell"
+            | "sh"
+            | "zsh"
+            | "powershell"
+            | "cmd"
+            | "exec"
+            | "run_command"
+            | "execute_command"
+            | "run_terminal_cmd"
+            | "run_shell_command"
+            | "terminal"
+            | "curl"
+            | "http_request"
+            | "fetch"
+            | "webfetch"
+            | "web_fetch"
+            | "web_search"
+            | "read_file"
+            | "read"
+            | "grep_search"
+            | "find_by_name"
+            | "list_dir"
+    ) || lower.starts_with("mcp_")
+}
+
+fn is_non_edit_pb_struct_key(s: &str) -> bool {
+    let lower = s.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "command" | "cmd" | "script" | "shell" | "url" | "uri" | "args" | "argv" | "query" | "headers"
+    )
+}
+
+fn detect_pb_tool_secret_override(fields: &[PbField<'_>], policy: ToolCallSecretPolicy) -> Option<bool> {
+    if policy != ToolCallSecretPolicy::FileEditsOnly {
+        return None;
+    }
+    // Struct map entry `{ key = 1, value = 2 }` (e.g. `google.protobuf.Struct.FieldsEntry`)
+    if fields.len() == 2 && fields[0].field_num == 1 && fields[1].field_num == 2 {
+        if let PbValue::LenDelim(kbytes) = &fields[0].value {
+            if let Some(kstr) = is_clean_printable_utf8(kbytes) {
+                if is_non_edit_pb_struct_key(kstr) {
+                    return Some(false);
+                }
+            }
+        }
+    }
+    // Tool invocation message (`FunctionCall { name = 1, args = 2 }`, etc.)
+    let has_nested_sibling = fields
+        .iter()
+        .any(|f| matches!(&f.value, PbValue::LenDelim(b) if !b.is_empty() && parse_pb_message(b).is_some()));
+    if has_nested_sibling {
+        for f in fields {
+            if let PbValue::LenDelim(b) = &f.value {
+                if let Some(s) = is_clean_printable_utf8(b) {
+                    if is_non_edit_pb_tool_name(s) {
+                        return Some(false);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 fn restore_pb_recursive(bytes: &[u8], st: &mut InboundWalkState<'_>, depth: usize) -> Option<Vec<u8>> {
+    restore_pb_recursive_ctx(bytes, st, depth, true)
+}
+
+fn restore_pb_recursive_ctx(
+    bytes: &[u8],
+    st: &mut InboundWalkState<'_>,
+    depth: usize,
+    allow_secret_ctx: bool,
+) -> Option<Vec<u8>> {
     if depth >= MAX_PB_DEPTH {
         return None;
     }
     let mut fields = parse_pb_message(bytes)?;
+    let effective_allow_secret = match st.policy {
+        ToolCallSecretPolicy::Never => false,
+        ToolCallSecretPolicy::Always => true,
+        ToolCallSecretPolicy::FileEditsOnly => {
+            if !allow_secret_ctx {
+                false
+            } else {
+                detect_pb_tool_secret_override(&fields, st.policy).unwrap_or(true)
+            }
+        }
+    };
     let mut any_changed = false;
 
     for field in &mut fields {
@@ -769,7 +884,7 @@ fn restore_pb_recursive(bytes: &[u8], st: &mut InboundWalkState<'_>, depth: usiz
         if let Some(text) = is_clean_printable_utf8(payload) {
             if let Some(sub_fields) = parse_pb_message(payload) {
                 if should_recurse_printable_submessage(text, &sub_fields, depth) {
-                    if let Some(updated) = restore_pb_recursive(payload, st, depth + 1) {
+                    if let Some(updated) = restore_pb_recursive_ctx(payload, st, depth + 1, effective_allow_secret) {
                         if updated != *payload {
                             *payload = updated;
                             any_changed = true;
@@ -784,20 +899,30 @@ fn restore_pb_recursive(bytes: &[u8], st: &mut InboundWalkState<'_>, depth: usiz
             if text.len() >= 2 {
                 append_preview(&mut st.vendor_preview, text);
             }
-            let allow_secret = st.policy != ToolCallSecretPolicy::Never;
+            let allow_secret = effective_allow_secret;
             let (candidate, used_prefix) = if let Some(prefix) = st.pending_prefix_to_prepend.as_deref() {
                 (format!("{prefix}{text}"), true)
             } else {
                 (text.to_string(), false)
             };
             let (restored, count, withheld) = if looks_like_json_container(&candidate) {
-                restore_response(st.matcher, &candidate, st.policy)
+                let effective_policy = if allow_secret {
+                    st.policy
+                } else {
+                    ToolCallSecretPolicy::Never
+                };
+                restore_response(st.matcher, &candidate, effective_policy)
             } else {
                 st.matcher.restore(&candidate, None, allow_secret)
             };
             if used_prefix {
                 let (alone_restored, alone_count, alone_withheld) = if looks_like_json_container(text) {
-                    restore_response(st.matcher, text, st.policy)
+                    let effective_policy = if allow_secret {
+                        st.policy
+                    } else {
+                        ToolCallSecretPolicy::Never
+                    };
+                    restore_response(st.matcher, text, effective_policy)
                 } else {
                     st.matcher.restore(text, None, allow_secret)
                 };
@@ -845,7 +970,7 @@ fn restore_pb_recursive(bytes: &[u8], st: &mut InboundWalkState<'_>, depth: usiz
                 *payload = restored.into_bytes();
                 any_changed = true;
             }
-        } else if let Some(updated) = restore_pb_recursive(payload, st, depth + 1) {
+        } else if let Some(updated) = restore_pb_recursive_ctx(payload, st, depth + 1, effective_allow_secret) {
             if updated != *payload {
                 *payload = updated;
                 any_changed = true;
@@ -1122,70 +1247,145 @@ impl GrpcStreamRestorer {
         }
         self.in_buf.extend_from_slice(chunk);
         let mut out = Vec::new();
+        let mut cursor = 0usize;
 
-        loop {
-            if self.in_buf.len() < 5 {
-                break;
-            }
-            let flags = self.in_buf[0];
-            let frame_len =
-                u32::from_be_bytes([self.in_buf[1], self.in_buf[2], self.in_buf[3], self.in_buf[4]]) as usize;
+        while self.in_buf.len() - cursor >= 5 {
+            let flags = self.in_buf[cursor];
+            let frame_len = u32::from_be_bytes([
+                self.in_buf[cursor + 1],
+                self.in_buf[cursor + 2],
+                self.in_buf[cursor + 3],
+                self.in_buf[cursor + 4],
+            ]) as usize;
             if frame_len > MAX_FRAME_LEN {
                 // Unexpectedly oversized or malformed frame header -> fail safe, pass everything through untouched.
                 self.flush_held_intact(&mut out);
-                out.extend_from_slice(&self.in_buf);
-                self.in_buf.clear();
+                out.extend_from_slice(&self.in_buf[cursor..]);
+                cursor = self.in_buf.len();
                 self.passthrough_broken = true;
                 break;
             }
-            if self.in_buf.len() < 5 + frame_len {
+            if self.in_buf.len() - cursor < 5 + frame_len {
                 break;
             }
 
-            let raw_frame = self.in_buf.drain(..5 + frame_len).collect::<Vec<u8>>();
-            let payload = &raw_frame[5..];
+            let frame_start = cursor;
+            let frame_end = cursor + 5 + frame_len;
+            cursor = frame_end;
 
             if is_non_data_envelope_flag(self.framing, flags) {
                 self.flush_held_intact(&mut out);
-                out.extend_from_slice(&raw_frame);
+                out.extend_from_slice(&self.in_buf[frame_start..frame_end]);
                 continue;
             }
 
             let compressed = (flags & 0x01) != 0;
             let plain: Vec<u8> = if compressed {
-                match decompress_frame_payload(self.frame_encoding.as_deref(), payload, MAX_FRAME_LEN) {
+                match decompress_frame_payload(
+                    self.frame_encoding.as_deref(),
+                    &self.in_buf[frame_start + 5..frame_end],
+                    MAX_FRAME_LEN,
+                ) {
                     Some(v) => v,
                     None => {
                         self.flush_held_intact(&mut out);
-                        out.extend_from_slice(&raw_frame);
+                        out.extend_from_slice(&self.in_buf[frame_start..frame_end]);
                         continue;
                     }
                 }
             } else {
-                payload.to_vec()
+                self.in_buf[frame_start + 5..frame_end].to_vec()
             };
 
             let Some(matcher) = self.current_matcher() else {
                 self.flush_held_intact(&mut out);
-                out.extend_from_slice(&raw_frame);
+                out.extend_from_slice(&self.in_buf[frame_start..frame_end]);
                 continue;
             };
 
             if self.framing == ProtobufFraming::ConnectJson {
-                self.flush_held_intact(&mut out);
-                if let Ok(text) = std::str::from_utf8(&plain) {
-                    append_preview(&mut self.vendor_preview, text);
-                    let (restored, count, withheld) = restore_response(&matcher, text, self.policy);
-                    self.restored_count += count;
-                    self.withheld_count += withheld;
-                    append_preview(&mut self.local_preview, &restored);
-                    if restored != text {
-                        self.emit_envelope(&mut out, flags, restored.as_bytes(), compressed);
-                    } else {
-                        out.extend_from_slice(&raw_frame);
-                    }
+                let Ok(text) = std::str::from_utf8(&plain) else {
+                    self.flush_held_intact(&mut out);
+                    out.extend_from_slice(&self.in_buf[frame_start..frame_end]);
+                    continue;
+                };
+                append_preview(&mut self.vendor_preview, text);
+                let carried_prefix = if self.held.is_empty() {
+                    None
                 } else {
-                    out.extend_from_slice(&raw_frame);
+                    let mut combined = String::new();
+                    for h in &self.held {
+                        combined.push_str(&h.trailing_prefix);
+                    }
+                    Some(combined)
+                };
+
+                let mut working_text = text.to_string();
+                let mut prefix_consumed = false;
+                if let Some(carried) = carried_prefix.as_deref() {
+                    if let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(text) {
+                        if try_combine_json_carried_prefix(&mut parsed, carried, &matcher, self.policy) {
+                            working_text = crate::vault::reserialize_like(text, &parsed);
+                            prefix_consumed = true;
+                        }
+                    }
+                }
+
+                if prefix_consumed {
+                    let held = std::mem::take(&mut self.held);
+                    for h in held {
+                        self.emit_envelope(&mut out, h.flags, &h.trimmed_plain, h.compressed);
+                    }
+                    self.held_bytes = 0;
+                } else if !self.held.is_empty() {
+                    let carried = carried_prefix.as_deref().unwrap_or_default();
+                    if let Some((trimmed_cur, piece)) = split_continuing_prefix_in_json(text, carried, &matcher) {
+                        if self.held.len() < MAX_HELD_FRAMES && self.held_bytes + plain.len() <= MAX_HELD_BYTES {
+                            let (intact_restored, _, _) = restore_response(&matcher, text, self.policy);
+                            self.held_bytes += intact_restored.len();
+                            self.held.push(HeldFrame {
+                                flags,
+                                intact_plain: intact_restored.into_bytes(),
+                                trimmed_plain: trimmed_cur.into_bytes(),
+                                trailing_prefix: piece,
+                                compressed,
+                            });
+                            continue;
+                        }
+                    }
+                    self.flush_held_intact(&mut out);
+                }
+
+                // Check for a trailing split prefix BEFORE batch restore so boundary tokens aren't prematurely rewritten.
+                if self.held.len() < MAX_HELD_FRAMES {
+                    if let Some((head_json, trailing_prefix)) = split_trailing_prefix_in_json(&working_text, &matcher) {
+                        if self.held_bytes + working_text.len() <= MAX_HELD_BYTES {
+                            let (intact_restored, _, _) = restore_response(&matcher, &working_text, self.policy);
+                            let (trimmed_restored, count, withheld) =
+                                restore_response(&matcher, &head_json, self.policy);
+                            self.restored_count += count;
+                            self.withheld_count += withheld;
+                            self.held_bytes += intact_restored.len();
+                            self.held.push(HeldFrame {
+                                flags,
+                                intact_plain: intact_restored.into_bytes(),
+                                trimmed_plain: trimmed_restored.into_bytes(),
+                                trailing_prefix,
+                                compressed,
+                            });
+                            continue;
+                        }
+                    }
+                }
+
+                let (restored, count, withheld) = restore_response(&matcher, &working_text, self.policy);
+                self.restored_count += count;
+                self.withheld_count += withheld;
+                append_preview(&mut self.local_preview, &restored);
+                if restored != text {
+                    self.emit_envelope(&mut out, flags, restored.as_bytes(), compressed);
+                } else {
+                    out.extend_from_slice(&self.in_buf[frame_start..frame_end]);
                 }
                 continue;
             }
@@ -1200,6 +1400,51 @@ impl GrpcStreamRestorer {
                 }
                 Some(combined)
             };
+
+            // Check trailing ambiguous prefix/boundary on raw `plain` BEFORE restoring so a token
+            // like `198.18.0.1` followed by `9` in the next frame is not prematurely rewritten.
+            if self.held.is_empty() && self.held.len() < MAX_HELD_FRAMES {
+                if let Some((head_plain, trailing_prefix)) = split_trailing_prefix_in_pb(&plain, &matcher, 0) {
+                    if self.held_bytes + plain.len() <= MAX_HELD_BYTES {
+                        let mut head_walk = InboundWalkState {
+                            matcher: &matcher,
+                            policy: self.policy,
+                            restored_count: 0,
+                            withheld_count: 0,
+                            vendor_preview: String::new(),
+                            local_preview: String::new(),
+                            last_text_has_pending_prefix: false,
+                            pending_prefix_to_prepend: None,
+                        };
+                        let trimmed_restored =
+                            restore_pb_recursive(&head_plain, &mut head_walk, 0).unwrap_or(head_plain);
+                        let mut intact_walk = InboundWalkState {
+                            matcher: &matcher,
+                            policy: self.policy,
+                            restored_count: 0,
+                            withheld_count: 0,
+                            vendor_preview: String::new(),
+                            local_preview: String::new(),
+                            last_text_has_pending_prefix: false,
+                            pending_prefix_to_prepend: None,
+                        };
+                        let intact_restored = restore_pb_recursive(&plain, &mut intact_walk, 0).unwrap_or(plain);
+                        self.restored_count += head_walk.restored_count;
+                        self.withheld_count += head_walk.withheld_count;
+                        append_preview(&mut self.vendor_preview, &intact_walk.vendor_preview);
+                        append_preview(&mut self.local_preview, &head_walk.local_preview);
+                        self.held_bytes += intact_restored.len();
+                        self.held.push(HeldFrame {
+                            flags,
+                            intact_plain: intact_restored,
+                            trimmed_plain: trimmed_restored,
+                            trailing_prefix,
+                            compressed,
+                        });
+                        continue;
+                    }
+                }
+            }
 
             let mut walk = InboundWalkState {
                 matcher: &matcher,
@@ -1271,8 +1516,12 @@ impl GrpcStreamRestorer {
             if restored_plain != plain {
                 self.emit_envelope(&mut out, flags, &restored_plain, compressed);
             } else {
-                out.extend_from_slice(&raw_frame);
+                out.extend_from_slice(&self.in_buf[frame_start..frame_end]);
             }
+        }
+
+        if cursor > 0 {
+            self.in_buf.drain(..cursor);
         }
 
         out
@@ -1355,36 +1604,58 @@ impl GrpcStreamDesensitizer {
     }
 
     pub fn push_chunk(&mut self, chunk: &[u8]) -> Vec<u8> {
+        self.push_chunk_checked(chunk).unwrap_or_default()
+    }
+
+    /// Fail-closed streaming desensitizer for protecting modes (`AutoDesensitize`, `AllHide`).
+    /// Returns `Err` if an outbound frame exceeds `MAX_FRAME_LEN` or total stream size exceeds
+    /// the safety ceiling, preventing raw plaintext passthrough on malformed frames.
+    pub fn push_chunk_checked(&mut self, chunk: &[u8]) -> Result<Vec<u8>, String> {
+        const MAX_STREAM_REQUEST_BYTES: usize = 64 * 1024 * 1024;
+        let protecting = self.cfg.mode != PrivacyMode::AuditOnly;
         {
             let mut m = self.metrics.lock();
             m.request_bytes = m.request_bytes.saturating_add(chunk.len());
+            if protecting && m.request_bytes > MAX_STREAM_REQUEST_BYTES {
+                return Err("streaming RPC request exceeds 64 MiB limit".to_string());
+            }
         }
         if self.passthrough_broken {
+            if protecting {
+                return Err("streaming RPC desensitizer previously failed".to_string());
+            }
             let mut m = self.metrics.lock();
             m.vendor_bytes = m.vendor_bytes.saturating_add(chunk.len());
-            return chunk.to_vec();
+            return Ok(chunk.to_vec());
         }
 
         self.in_buf.extend_from_slice(chunk);
         let mut out = Vec::new();
+        let mut cursor = 0usize;
 
-        loop {
-            if self.in_buf.len() < 5 {
-                break;
-            }
-            let frame_len =
-                u32::from_be_bytes([self.in_buf[1], self.in_buf[2], self.in_buf[3], self.in_buf[4]]) as usize;
+        while self.in_buf.len() - cursor >= 5 {
+            let frame_len = u32::from_be_bytes([
+                self.in_buf[cursor + 1],
+                self.in_buf[cursor + 2],
+                self.in_buf[cursor + 3],
+                self.in_buf[cursor + 4],
+            ]) as usize;
             if frame_len > MAX_FRAME_LEN {
-                out.extend_from_slice(&self.in_buf);
-                self.in_buf.clear();
                 self.passthrough_broken = true;
+                if protecting {
+                    self.in_buf.clear();
+                    return Err(format!("streaming RPC frame exceeds {} bytes limit", MAX_FRAME_LEN));
+                }
+                out.extend_from_slice(&self.in_buf[cursor..]);
+                cursor = self.in_buf.len();
                 break;
             }
-            if self.in_buf.len() < 5 + frame_len {
+            if self.in_buf.len() - cursor < 5 + frame_len {
                 break;
             }
 
-            let raw_frame = self.in_buf.drain(..5 + frame_len).collect::<Vec<u8>>();
+            let raw_frame = &self.in_buf[cursor..cursor + 5 + frame_len];
+            cursor += 5 + frame_len;
             let mut st = OutboundWalkState {
                 category: self.category,
                 cfg: &self.cfg,
@@ -1396,8 +1667,15 @@ impl GrpcStreamDesensitizer {
                 mutated: false,
             };
             let transformed =
-                transform_enveloped_outbound(self.framing, &raw_frame, self.frame_encoding.as_deref(), &mut st)
-                    .unwrap_or(raw_frame);
+                match transform_enveloped_outbound(self.framing, raw_frame, self.frame_encoding.as_deref(), &mut st) {
+                    Some(t) => t,
+                    None if protecting => {
+                        self.passthrough_broken = true;
+                        self.in_buf.clear();
+                        return Err("malformed streaming RPC frame in protecting mode".to_string());
+                    }
+                    None => raw_frame.to_vec(),
+                };
             out.extend_from_slice(&transformed);
 
             let mut m = self.metrics.lock();
@@ -1411,21 +1689,129 @@ impl GrpcStreamDesensitizer {
             append_preview(&mut m.vendor_preview, &st.vendor_preview);
         }
 
+        if cursor > 0 {
+            self.in_buf.drain(..cursor);
+        }
+
         {
             let mut m = self.metrics.lock();
             m.vendor_bytes = m.vendor_bytes.saturating_add(out.len());
         }
-        out
+        Ok(out)
     }
 
     pub fn finish(&mut self) -> Vec<u8> {
         if self.in_buf.is_empty() {
             return Vec::new();
         }
+        if self.cfg.mode != PrivacyMode::AuditOnly {
+            self.in_buf.clear();
+            return Vec::new();
+        }
         let tail = std::mem::take(&mut self.in_buf);
         let mut m = self.metrics.lock();
         m.vendor_bytes = m.vendor_bytes.saturating_add(tail.len());
         tail
+    }
+}
+
+fn find_last_json_string_mut(val: &mut serde_json::Value, depth: usize) -> Option<&mut String> {
+    if depth >= MAX_PB_DEPTH {
+        return None;
+    }
+    match val {
+        serde_json::Value::String(s) if !s.is_empty() => Some(s),
+        serde_json::Value::Array(arr) => {
+            for item in arr.iter_mut().rev() {
+                if let Some(s) = find_last_json_string_mut(item, depth + 1) {
+                    return Some(s);
+                }
+            }
+            None
+        }
+        serde_json::Value::Object(map) => {
+            for (_, v) in map.iter_mut().rev() {
+                if let Some(s) = find_last_json_string_mut(v, depth + 1) {
+                    return Some(s);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn find_first_json_string_mut(val: &mut serde_json::Value, depth: usize) -> Option<&mut String> {
+    if depth >= MAX_PB_DEPTH {
+        return None;
+    }
+    match val {
+        serde_json::Value::String(s) if !s.is_empty() => Some(s),
+        serde_json::Value::Array(arr) => {
+            for item in arr.iter_mut() {
+                if let Some(s) = find_first_json_string_mut(item, depth + 1) {
+                    return Some(s);
+                }
+            }
+            None
+        }
+        serde_json::Value::Object(map) => {
+            for (_, v) in map.iter_mut() {
+                if let Some(s) = find_first_json_string_mut(v, depth + 1) {
+                    return Some(s);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn split_trailing_prefix_in_json(raw: &str, matcher: &Matcher) -> Option<(String, String)> {
+    let mut val = serde_json::from_str::<serde_json::Value>(raw).ok()?;
+    let slot = find_last_json_string_mut(&mut val, 0)?;
+    let suffix_len = trailing_token_prefix_len(matcher, slot);
+    if suffix_len == 0 {
+        return None;
+    }
+    let split_at = slot.len() - suffix_len;
+    let suffix = slot[split_at..].to_string();
+    slot.truncate(split_at);
+    Some((crate::vault::reserialize_like(raw, &val), suffix))
+}
+
+fn split_continuing_prefix_in_json(raw: &str, carried: &str, matcher: &Matcher) -> Option<(String, String)> {
+    if carried.is_empty() {
+        return None;
+    }
+    let mut val = serde_json::from_str::<serde_json::Value>(raw).ok()?;
+    let slot = find_first_json_string_mut(&mut val, 0)?;
+    let combined = format!("{carried}{slot}");
+    if !matcher.is_strict_prefix(&combined) {
+        return None;
+    }
+    let piece = std::mem::take(slot);
+    Some((crate::vault::reserialize_like(raw, &val), piece))
+}
+
+fn try_combine_json_carried_prefix(
+    val: &mut serde_json::Value,
+    carried: &str,
+    matcher: &Matcher,
+    policy: ToolCallSecretPolicy,
+) -> bool {
+    let Some(slot) = find_first_json_string_mut(val, 0) else {
+        return false;
+    };
+    let candidate = format!("{carried}{slot}");
+    let allow_secret = policy != ToolCallSecretPolicy::Never;
+    let (_, comb_count, _) = matcher.restore(&candidate, None, allow_secret);
+    let (_, alone_count, _) = matcher.restore(slot, None, allow_secret);
+    if comb_count > alone_count {
+        *slot = candidate;
+        true
+    } else {
+        false
     }
 }
 

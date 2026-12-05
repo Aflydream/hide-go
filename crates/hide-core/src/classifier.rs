@@ -362,10 +362,11 @@ impl RequestClassifier {
                 format!("{} ({pct}%)", top_tags.join(" + "))
             }
         } else {
+            let clean_path = input.path.split('?').next().unwrap_or(input.path);
             let target = if !action.is_empty() && action != "/" {
                 action
             } else {
-                input.host.unwrap_or(input.path)
+                input.host.unwrap_or(clean_path)
             };
             format!("{} {target} ({pct}%)", input.method.to_uppercase())
         };
@@ -585,7 +586,13 @@ fn extract_features(input: &ClassificationInput<'_>) -> ExtractedFeatures {
         f.is_webchannel_query = true;
     }
 
-    // Bounded text sample for multipart / local path / JSON AST extraction.
+    if f.is_multipart && !input.raw_bytes.is_empty() {
+        let bound = input.raw_bytes.len().min(MAX_JSON_INSPECT_BYTES);
+        let raw_sample = &input.raw_bytes[..bound];
+        f.multipart_file_count = count_ascii_ci_occurrences(raw_sample, b"filename=");
+    }
+
+    // Bounded text sample for local path / JSON AST extraction.
     let sample_text: Option<&str> = input.body_text.or_else(|| {
         if !input.raw_bytes.is_empty() && f.printable_ratio > 0.85 {
             std::str::from_utf8(input.raw_bytes).ok()
@@ -600,7 +607,7 @@ fn extract_features(input: &ClassificationInput<'_>) -> ExtractedFeatures {
             end -= 1;
         }
         let slice = &txt[..end];
-        if f.is_multipart {
+        if f.is_multipart && f.multipart_file_count == 0 {
             f.multipart_file_count = slice.to_ascii_lowercase().matches("filename=").count();
         }
         f.distinct_local_paths = count_distinct_local_paths(slice);
@@ -956,9 +963,102 @@ fn contains_tool_result_frame(val: &Value, depth: usize) -> bool {
     }
 }
 
+fn count_ascii_ci_occurrences(haystack: &[u8], needle_lower: &[u8]) -> usize {
+    if needle_lower.is_empty() || haystack.len() < needle_lower.len() {
+        return 0;
+    }
+    let mut count = 0usize;
+    let mut i = 0usize;
+    let limit = haystack.len() - needle_lower.len();
+    while i <= limit {
+        if haystack[i..i + needle_lower.len()]
+            .iter()
+            .zip(needle_lower.iter())
+            .all(|(&a, &b)| a.to_ascii_lowercase() == b)
+        {
+            count += 1;
+            i += needle_lower.len();
+        } else {
+            i += 1;
+        }
+    }
+    count
+}
+
+fn has_top_level_json_array_key(trimmed: &str, key: &str) -> bool {
+    if !trimmed.starts_with('{') {
+        return false;
+    }
+    let bytes = trimmed.as_bytes();
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut esc = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'{' | b'[' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' | b']' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            b'"' if depth == 1 => {
+                let start = i + 1;
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == b'"' {
+                        break;
+                    }
+                    i += 1;
+                }
+                let end = i.min(bytes.len());
+                let field_name = &trimmed[start..end];
+                i = (i + 1).min(bytes.len());
+                while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                    i += 1;
+                }
+                if i < bytes.len() && bytes[i] == b':' {
+                    i += 1;
+                    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                        i += 1;
+                    }
+                    if field_name.eq_ignore_ascii_case(key) && bytes.get(i) == Some(&b'[') {
+                        return true;
+                    }
+                }
+            }
+            b'"' => {
+                in_str = true;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    false
+}
+
 fn extract_text_structural_fallback(slice: &str, f: &mut ExtractedFeatures) {
+    let trimmed = slice.trim_start();
     let lower = slice.to_ascii_lowercase();
-    if lower.contains("\"messages\"") || lower.contains("\"contents\"") {
+    if has_top_level_json_array_key(trimmed, "messages") || has_top_level_json_array_key(trimmed, "contents") {
         f.conversation_schema = f.conversation_schema.max(0.85);
     }
     if lower.contains("\"max_tokens\"")
