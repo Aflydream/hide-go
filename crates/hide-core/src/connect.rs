@@ -14,7 +14,7 @@ use crate::config::HideConfig;
 use crate::protobuf::detect_protobuf_framing;
 use crate::proxy::{
     build_router, handle_forward_http_request, handle_mitm_http_request, handle_mitm_streaming_rpc_request,
-    GatewayState, MAX_REQUEST_BODY,
+    is_known_harness_prefix, is_local_request, resolve_reverse_proxy_target, GatewayState, MAX_REQUEST_BODY,
 };
 use crate::upstream_proxy::{connect_via_http_proxy, detect_upstream_proxy_for_host};
 use axum::body::Body;
@@ -1026,7 +1026,10 @@ async fn read_bounded_http_response_head<R: tokio::io::AsyncRead + Unpin>(
     .map_err(|_| "timed out reading upstream WebSocket headers".to_string())?
 }
 
-fn should_strip_ws_outbound_header(lower: &str) -> bool {
+fn should_strip_ws_outbound_header(lower: &str, strip_origin: bool) -> bool {
+    if strip_origin && lower == "origin" {
+        return true;
+    }
     matches!(
         lower,
         "host"
@@ -1043,72 +1046,38 @@ fn should_strip_ws_outbound_header(lower: &str) -> bool {
         || lower.starts_with("proxy-")
 }
 
-/// Transparently bridge WebSocket (`Upgrade: websocket`) connections inside a MITM tunnel
-/// directly to the upstream TLS server so Realtime / IDE WebSockets never break.
-async fn handle_mitm_websocket_upgrade(
+#[allow(clippy::too_many_arguments)]
+async fn bridge_websocket_upgrade_over_stream<S>(
     state: GatewayState,
+    cfg: &HideConfig,
+    ws_permit: tokio::sync::OwnedSemaphorePermit,
+    req_headers: &HeaderMap,
+    on_upgrade: hyper::upgrade::OnUpgrade,
     host: String,
     port: u16,
-    req: hyper::Request<hyper::body::Incoming>,
-) -> Response {
-    let mut cfg = state.get_config();
-    let own_port = state.bound_port();
-    cfg.proxy_port = own_port;
-    let explicit_loopback = is_allowed_loopback_proxy_target(&host, port, &cfg);
-    let allow_loopback = state.allow_loopback_for_tests || explicit_loopback;
-    if is_forbidden_target_host_port(&host, port, own_port, allow_loopback) {
-        return connect_error(
-            StatusCode::FORBIDDEN,
-            "forbidden_target",
-            "WebSocket target is blocked by gateway security policy",
-        );
-    }
-
-    let Ok(ws_permit) = state.connect_semaphore.clone().try_acquire_owned() else {
-        return connect_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "too_many_tunnels",
-            "gateway concurrent tunnel capacity reached",
-        );
-    };
-
-    let tcp = match dial_upstream_tcp(&host, port, own_port, &cfg, state.allow_loopback_for_tests, "websocket").await {
-        Ok(s) => s,
-        Err(err_resp) => return *err_resp,
-    };
-
-    let Ok(server_name) = rustls::pki_types::ServerName::try_from(host.clone()) else {
-        return connect_error(StatusCode::BAD_REQUEST, "invalid_host", "invalid TLS server name");
-    };
-    let connector = tokio_rustls::TlsConnector::from(build_upstream_tls_client_config());
-    let mut upstream_tls = match tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, connector.connect(server_name, tcp)).await
-    {
-        Ok(Ok(s)) => s,
-        _ => {
-            return connect_error(
-                StatusCode::BAD_GATEWAY,
-                "websocket_tls_failed",
-                format!("TLS handshake failed with WebSocket upstream {host}:{port}"),
-            );
-        }
-    };
-
-    let path_and_query = req.uri().path_and_query().map(|pq| pq.as_str()).unwrap_or("/");
+    default_port: u16,
+    path_and_query: &str,
+    strip_origin: bool,
+    mut upstream_io: S,
+) -> Response
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
     let host_authority = if host.contains(':') {
         format!("[{host}]")
     } else {
         host.clone()
     };
-    let host_header = if port == 443 {
+    let host_header = if port == default_port {
         host_authority
     } else {
         format!("{host_authority}:{port}")
     };
     let admin_token = state.admin_token();
     let mut raw_req = format!("GET {path_and_query} HTTP/1.1\r\nHost: {host_header}\r\n");
-    for (name, value) in req.headers() {
+    for (name, value) in req_headers {
         let lower = name.as_str();
-        if should_strip_ws_outbound_header(lower) {
+        if should_strip_ws_outbound_header(lower, strip_origin) {
             continue;
         }
         let Ok(v) = value.to_str() else {
@@ -1149,7 +1118,7 @@ async fn handle_mitm_websocket_upgrade(
     }
     raw_req.push_str("\r\n");
 
-    if tokio::time::timeout(CONNECT_UPSTREAM_TIMEOUT, upstream_tls.write_all(raw_req.as_bytes()))
+    if tokio::time::timeout(CONNECT_UPSTREAM_TIMEOUT, upstream_io.write_all(raw_req.as_bytes()))
         .await
         .map_or(true, |r| r.is_err())
     {
@@ -1160,13 +1129,13 @@ async fn handle_mitm_websocket_upgrade(
         );
     }
 
-    let (head_bytes, buffered) =
-        match read_bounded_http_response_head(&mut upstream_tls, MITM_HEADER_READ_TIMEOUT).await {
-            Ok(pair) => pair,
-            Err(msg) => {
-                return connect_error(StatusCode::BAD_GATEWAY, "websocket_handshake_failed", msg);
-            }
-        };
+    let (head_bytes, buffered) = match read_bounded_http_response_head(&mut upstream_io, MITM_HEADER_READ_TIMEOUT).await
+    {
+        Ok(pair) => pair,
+        Err(msg) => {
+            return connect_error(StatusCode::BAD_GATEWAY, "websocket_handshake_failed", msg);
+        }
+    };
     let head_str = String::from_utf8_lossy(&head_bytes);
     let mut lines = head_str.lines();
     let Some(status_line) = lines.next() else {
@@ -1229,7 +1198,6 @@ async fn handle_mitm_websocket_upgrade(
     let ws_record_id = state.record_websocket_upgrade(&host, port, path_and_query, status_code.as_u16());
     let ws_state = state.clone();
     let ws_started = std::time::Instant::now();
-    let on_upgrade = hyper::upgrade::on(req);
     tokio::spawn(async move {
         let _permit = ws_permit;
         if let Ok(upgraded) = on_upgrade.await {
@@ -1242,7 +1210,7 @@ async fn handle_mitm_websocket_upgrade(
                 return;
             }
             let (to_upstream, to_client, _) =
-                copy_bidirectional_with_idle_timeout(&mut client_io, &mut upstream_tls, ws_idle_timeout).await;
+                copy_bidirectional_with_idle_timeout(&mut client_io, &mut upstream_io, ws_idle_timeout).await;
             ws_state.update_websocket_bytes(
                 &ws_record_id,
                 to_upstream,
@@ -1253,6 +1221,205 @@ async fn handle_mitm_websocket_upgrade(
     });
 
     response
+}
+
+/// Transparently bridge WebSocket (`Upgrade: websocket`) connections inside a MITM tunnel
+/// directly to the upstream TLS server so Realtime / IDE WebSockets never break.
+async fn handle_mitm_websocket_upgrade(
+    state: GatewayState,
+    host: String,
+    port: u16,
+    req: hyper::Request<hyper::body::Incoming>,
+) -> Response {
+    let mut cfg = state.get_config();
+    let own_port = state.bound_port();
+    cfg.proxy_port = own_port;
+    let explicit_loopback = is_allowed_loopback_proxy_target(&host, port, &cfg);
+    let allow_loopback = state.allow_loopback_for_tests || explicit_loopback;
+    if is_forbidden_target_host_port(&host, port, own_port, allow_loopback) {
+        return connect_error(
+            StatusCode::FORBIDDEN,
+            "forbidden_target",
+            "WebSocket target is blocked by gateway security policy",
+        );
+    }
+
+    let Ok(ws_permit) = state.connect_semaphore.clone().try_acquire_owned() else {
+        return connect_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "too_many_tunnels",
+            "gateway concurrent tunnel capacity reached",
+        );
+    };
+
+    let tcp = match dial_upstream_tcp(&host, port, own_port, &cfg, state.allow_loopback_for_tests, "websocket").await {
+        Ok(s) => s,
+        Err(err_resp) => return *err_resp,
+    };
+
+    let Ok(server_name) = rustls::pki_types::ServerName::try_from(host.clone()) else {
+        return connect_error(StatusCode::BAD_REQUEST, "invalid_host", "invalid TLS server name");
+    };
+    let connector = tokio_rustls::TlsConnector::from(build_upstream_tls_client_config());
+    let upstream_tls = match tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, connector.connect(server_name, tcp)).await {
+        Ok(Ok(s)) => s,
+        _ => {
+            return connect_error(
+                StatusCode::BAD_GATEWAY,
+                "websocket_tls_failed",
+                format!("TLS handshake failed with WebSocket upstream {host}:{port}"),
+            );
+        }
+    };
+
+    let path_and_query = req
+        .uri()
+        .path_and_query()
+        .map(|pq| pq.as_str())
+        .unwrap_or("/")
+        .to_string();
+    let req_headers = req.headers().clone();
+    let on_upgrade = hyper::upgrade::on(req);
+    bridge_websocket_upgrade_over_stream(
+        state,
+        &cfg,
+        ws_permit,
+        &req_headers,
+        on_upgrade,
+        host,
+        port,
+        443,
+        &path_and_query,
+        false,
+        upstream_tls,
+    )
+    .await
+}
+
+/// Bridge reverse-proxy WebSocket upgrades (`GET /codex/v1/responses`, `/<harness>/*rest`) to
+/// either a plain `http://` loopback switcher (e.g. CC Switch / Magpie) or an `https://` upstream.
+async fn handle_reverse_proxy_websocket_upgrade(
+    state: GatewayState,
+    req: Request<Body>,
+    harness_prefix: &str,
+    rest: &str,
+    peer_addr: Option<SocketAddr>,
+) -> Response {
+    if !is_local_request(req.headers(), req.uri()) {
+        return connect_error(
+            StatusCode::FORBIDDEN,
+            "forbidden_proxy_origin",
+            "cross-origin WebSocket requests are forbidden",
+        );
+    }
+    let mut cfg = state.get_config();
+    let own_port = state.bound_port();
+    cfg.proxy_port = own_port;
+    let client_attr = state.resolve_peer_attribution_async(peer_addr).await;
+    let resolved = match resolve_reverse_proxy_target(
+        &state,
+        &cfg,
+        harness_prefix,
+        rest,
+        req.uri(),
+        req.headers(),
+        "",
+        client_attr.as_ref(),
+    ) {
+        Ok(r) => r,
+        Err((status, code, msg)) => return connect_error(status, code, msg),
+    };
+    let target_url = resolved.target_url;
+    let is_tls = target_url.scheme().eq_ignore_ascii_case("https");
+    let default_port = if is_tls { 443 } else { 80 };
+    let host = target_url
+        .host_str()
+        .unwrap_or_default()
+        .trim_matches(['[', ']'])
+        .to_string();
+    let port = target_url.port_or_known_default().unwrap_or(default_port);
+    let allow_loopback = resolved.allow_configured_loopback
+        || state.allow_loopback_for_tests
+        || is_allowed_loopback_proxy_target(&host, port, &cfg);
+    let forbidden = if resolved.allow_operator_private_upstream {
+        is_forbidden_operator_upstream(&host, port, own_port)
+    } else {
+        is_forbidden_target_host_port(&host, port, own_port, allow_loopback)
+    };
+    if forbidden {
+        return connect_error(
+            StatusCode::FORBIDDEN,
+            "forbidden_target",
+            "WebSocket target is blocked by gateway security policy",
+        );
+    }
+
+    let Ok(ws_permit) = state.connect_semaphore.clone().try_acquire_owned() else {
+        return connect_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "too_many_tunnels",
+            "gateway concurrent tunnel capacity reached",
+        );
+    };
+
+    let tcp = match dial_upstream_tcp(&host, port, own_port, &cfg, allow_loopback, "websocket").await {
+        Ok(s) => s,
+        Err(err_resp) => return *err_resp,
+    };
+
+    let path_and_query = match target_url.query() {
+        Some(q) => format!("{}?{q}", target_url.path()),
+        None => target_url.path().to_string(),
+    };
+    let req_headers = req.headers().clone();
+    let on_upgrade = hyper::upgrade::on(req);
+
+    if is_tls {
+        let Ok(server_name) = rustls::pki_types::ServerName::try_from(host.clone()) else {
+            return connect_error(StatusCode::BAD_REQUEST, "invalid_host", "invalid TLS server name");
+        };
+        let connector = tokio_rustls::TlsConnector::from(build_upstream_tls_client_config());
+        let upstream_tls = match tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, connector.connect(server_name, tcp)).await
+        {
+            Ok(Ok(s)) => s,
+            _ => {
+                return connect_error(
+                    StatusCode::BAD_GATEWAY,
+                    "websocket_tls_failed",
+                    format!("TLS handshake failed with WebSocket upstream {host}:{port}"),
+                );
+            }
+        };
+        bridge_websocket_upgrade_over_stream(
+            state,
+            &cfg,
+            ws_permit,
+            &req_headers,
+            on_upgrade,
+            host,
+            port,
+            default_port,
+            &path_and_query,
+            true,
+            upstream_tls,
+        )
+        .await
+    } else {
+        bridge_websocket_upgrade_over_stream(
+            state,
+            &cfg,
+            ws_permit,
+            &req_headers,
+            on_upgrade,
+            host,
+            port,
+            default_port,
+            &path_and_query,
+            true,
+            tcp,
+        )
+        .await
+    }
 }
 
 async fn handle_absolute_proxy_request(
@@ -1373,6 +1540,16 @@ impl Service<Request<Body>> for GatewayProxyService {
                     });
                 if !is_h2_self_origin {
                     return Ok(handle_absolute_proxy_request(state, req, peer_addr).await);
+                }
+            }
+            if is_websocket_upgrade_request(req.method(), req.headers()) {
+                let path = req.uri().path().trim_start_matches('/');
+                let (prefix, rest) = match path.split_once('/') {
+                    Some((p, r)) => (p.to_string(), r.to_string()),
+                    None => (path.to_string(), String::new()),
+                };
+                if is_known_harness_prefix(&prefix) {
+                    return Ok(handle_reverse_proxy_websocket_upgrade(state, req, &prefix, &rest, peer_addr).await);
                 }
             }
             let mut req = req;
@@ -2170,5 +2347,96 @@ mod tests {
         let seen_str = String::from_utf8_lossy(&combined_seen);
         assert!(!seen_str.contains("sk-wbefwubfbsrfrsuf"));
         assert!(!seen_str.contains("sk-proj-SecondBidiKey1234567890"));
+    }
+
+    #[tokio::test]
+    async fn reverse_proxy_websocket_upgrade_bridges_to_loopback_switcher_and_strips_origin() {
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream_listener.local_addr().unwrap();
+        let captured_headers = Arc::new(TokioMutex::new(String::new()));
+        let cap_clone = captured_headers.clone();
+
+        tokio::spawn(async move {
+            let (mut sock, _) = upstream_listener.accept().await.unwrap();
+            let mut req_buf = Vec::new();
+            let mut tmp = [0u8; 1024];
+            loop {
+                let n = sock.read(&mut tmp).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                req_buf.extend_from_slice(&tmp[..n]);
+                if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            *cap_clone.lock().await = String::from_utf8_lossy(&req_buf).into_owned();
+            sock.write_all(
+                b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            let mut frame = [0u8; 64];
+            let n = sock.read(&mut frame).await.unwrap();
+            sock.write_all(&frame[..n]).await.unwrap();
+        });
+
+        let mut cfg = HideConfig::default();
+        cfg.harness_upstreams
+            .insert("codex".to_string(), format!("http://{upstream_addr}"));
+        cfg.allowed_loopback_proxy_targets.push(upstream_addr.to_string());
+        let state = GatewayState::with_admin_token(cfg, "ws-test-token");
+        let gw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gw_addr = gw_listener.local_addr().unwrap();
+        state.set_bound_port(gw_addr.port());
+        let gw_state = state.clone();
+        tokio::spawn(async move {
+            axum::serve(gw_listener, build_gateway_service(gw_state, None))
+                .await
+                .unwrap();
+        });
+
+        let mut client_sock = TcpStream::connect(gw_addr).await.unwrap();
+        let upgrade_req = format!(
+            "GET /codex/v1/responses HTTP/1.1\r\n\
+             Host: 127.0.0.1:{}\r\n\
+             Origin: http://127.0.0.1:{}\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Version: 13\r\n\r\n",
+            gw_addr.port(),
+            gw_addr.port()
+        );
+        client_sock.write_all(upgrade_req.as_bytes()).await.unwrap();
+
+        let (head, leftover) = read_bounded_http_response_head(&mut client_sock, Duration::from_secs(5))
+            .await
+            .unwrap();
+        let head_str = String::from_utf8_lossy(&head);
+        assert!(head_str.starts_with("HTTP/1.1 101"), "{head_str}");
+
+        client_sock.write_all(b"ws-ping-payload").await.unwrap();
+        let mut echo = leftover;
+        let mut buf = [0u8; 64];
+        while echo.len() < b"ws-ping-payload".len() {
+            let n = tokio::time::timeout(Duration::from_secs(5), client_sock.read(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(n > 0);
+            echo.extend_from_slice(&buf[..n]);
+        }
+        assert_eq!(&echo[..b"ws-ping-payload".len()], b"ws-ping-payload");
+
+        let upstream_req = captured_headers.lock().await.clone();
+        assert!(
+            upstream_req.starts_with("GET /v1/responses HTTP/1.1\r\n"),
+            "expected stripped /codex prefix: {upstream_req}"
+        );
+        assert!(
+            !upstream_req.to_ascii_lowercase().contains("\r\norigin:"),
+            "Origin header must be stripped for peer gateway compatibility: {upstream_req}"
+        );
     }
 }
