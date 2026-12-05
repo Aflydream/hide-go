@@ -52,6 +52,7 @@ impl ChromeHost for NativeChromeHost {
 }
 
 fn main() {
+    hide_engine::chrome_bridge::harden_process_dll_search_path();
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(Path::to_path_buf));

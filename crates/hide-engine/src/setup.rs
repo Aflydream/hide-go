@@ -149,6 +149,7 @@ fn payloads_for_exe(exe_dir: Option<&Path>, embedded_archive: Option<EmbeddedPay
 struct SetupState {
     mode: &'static str,
     token: Arc<String>,
+    bootstrap_nonce: Arc<Mutex<Option<String>>>,
     exe_dir: Option<Arc<PathBuf>>,
     embedded_archive: Option<EmbeddedPayloadArchive>,
     ui: Arc<UiBundle>,
@@ -226,7 +227,7 @@ fn parse_args_from<I: Iterator<Item = String>>(mut it: I, exe_is_uninstall: bool
         install_dir: None,
         create_desktop_shortcut: true,
         create_start_menu_shortcut: true,
-        add_to_path: true,
+        add_to_path: !cfg!(windows),
         autostart_daemon: false,
         auto_connect: false,
         remove_config: false,
@@ -257,9 +258,49 @@ fn parse_args_from<I: Iterator<Item = String>>(mut it: I, exe_is_uninstall: bool
     args
 }
 
+fn constant_time_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let mut diff = ab.len() ^ bb.len();
+    for i in 0..ab.len().min(bb.len()) {
+        diff |= (ab[i] ^ bb[i]) as usize;
+    }
+    diff == 0
+}
+
+fn query_param<'a>(uri: &'a Uri, name: &str) -> Option<&'a str> {
+    uri.query()?.split('&').find_map(|pair| {
+        let (k, v) = pair.split_once('=')?;
+        (k == name).then_some(v)
+    })
+}
+
+fn consume_bootstrap_nonce(slot: &Mutex<Option<String>>, uri: &Uri) -> bool {
+    let Some(supplied) = query_param(uri, "bootstrap").map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let Ok(mut guard) = slot.lock() else {
+        return false;
+    };
+    if guard
+        .as_deref()
+        .is_some_and(|expected| constant_time_eq(supplied, expected))
+    {
+        *guard = None;
+        true
+    } else {
+        false
+    }
+}
+
 fn render_setup_html(ui: &UiBundle, chrome: &dyn ChromeHost, token: &str, nonce: &str) -> String {
     let sys_locale = chrome.detect_system_locale();
     ui.render_html(sys_locale, nonce, "__HIDE_GO_SETUP_TOKEN__", token)
+}
+
+fn render_setup_html_without_token(ui: &UiBundle, chrome: &dyn ChromeHost, nonce: &str) -> String {
+    let sys_locale = chrome.detect_system_locale();
+    ui.render_html_without_token(sys_locale, nonce)
 }
 
 async fn require_setup_auth(State(state): State<SetupState>, req: axum::extract::Request, next: Next) -> Response {
@@ -275,7 +316,7 @@ async fn require_setup_auth(State(state): State<SetupState>, req: axum::extract:
         .get("x-hide-go-setup-token")
         .and_then(|v| v.to_str().ok())
         .map(str::trim);
-    if supplied != Some(state.token.as_str()) {
+    if !supplied.is_some_and(|t| constant_time_eq(t, state.token.as_str())) {
         return (
             StatusCode::UNAUTHORIZED,
             Json(serde_json::json!({"error": "invalid_setup_token"})),
@@ -285,7 +326,7 @@ async fn require_setup_auth(State(state): State<SetupState>, req: axum::extract:
     next.run(req).await
 }
 
-async fn serve_setup_index(State(state): State<SetupState>, headers: HeaderMap) -> Response {
+async fn serve_setup_index(State(state): State<SetupState>, uri: Uri, headers: HeaderMap) -> Response {
     if !is_local_browser_request(&headers) {
         return StatusCode::FORBIDDEN.into_response();
     }
@@ -297,13 +338,12 @@ async fn serve_setup_index(State(state): State<SetupState>, headers: HeaderMap) 
             "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
         )
     });
-    let mut resp = Html(render_setup_html(
-        &state.ui,
-        state.chrome.as_ref(),
-        &state.token,
-        &nonce,
-    ))
-    .into_response();
+    let html = if consume_bootstrap_nonce(&state.bootstrap_nonce, &uri) {
+        render_setup_html(&state.ui, state.chrome.as_ref(), &state.token, &nonce)
+    } else {
+        render_setup_html_without_token(&state.ui, state.chrome.as_ref(), &nonce)
+    };
+    let mut resp = Html(html).into_response();
     let h = resp.headers_mut();
     h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     h.insert(header::REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
@@ -418,34 +458,71 @@ async fn api_setup_uninstall(State(state): State<SetupState>, Json(opts): Json<U
     }
 }
 
-fn validate_launch_target(dir: &Path) -> Result<PathBuf, (StatusCode, String)> {
+fn validate_launch_target(dir: &Path, locale: &str) -> Result<PathBuf, (StatusCode, String)> {
+    let zh = locale == "zh-CN";
     validate_install_dir(dir).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     let mp = manifest_path(dir);
     if is_reparse_or_symlink(&mp) {
-        return Err((StatusCode::FORBIDDEN, "安装清单路径是符号链接，拒绝启动".into()));
+        return Err((
+            StatusCode::FORBIDDEN,
+            if zh {
+                "安装清单路径是符号链接，拒绝启动".into()
+            } else {
+                "Install manifest path is a symlink; launch refused".into()
+            },
+        ));
     }
     let raw = std::fs::read_to_string(&mp).map_err(|_| {
         (
             StatusCode::FORBIDDEN,
-            "未检测到有效 install-manifest.json，拒绝从未经验证目录启动程序".into(),
+            if zh {
+                "未检测到有效 install-manifest.json，拒绝从未经验证目录启动程序".into()
+            } else {
+                "Valid install-manifest.json not found; launch from unverified directory refused".into()
+            },
         )
     })?;
     let manifest: InstallManifest = serde_json::from_str(&raw).map_err(|_| {
         (
             StatusCode::FORBIDDEN,
-            "install-manifest.json 格式无效，拒绝启动程序".into(),
+            if zh {
+                "install-manifest.json 格式无效，拒绝启动程序".into()
+            } else {
+                "Invalid install-manifest.json format; launch refused".into()
+            },
         )
     })?;
     let manifest_dir = PathBuf::from(manifest.install_dir.trim());
     if !same_path(&manifest_dir, dir) {
-        return Err((StatusCode::FORBIDDEN, "安装目录与安装清单不匹配，拒绝启动".into()));
+        return Err((
+            StatusCode::FORBIDDEN,
+            if zh {
+                "安装目录与安装清单不匹配，拒绝启动".into()
+            } else {
+                "Install directory does not match manifest; launch refused".into()
+            },
+        ));
     }
     let exe = dir.join(desktop_bin_name());
     if is_reparse_or_symlink(&exe) {
-        return Err((StatusCode::FORBIDDEN, "目标程序是符号链接，拒绝启动".into()));
+        return Err((
+            StatusCode::FORBIDDEN,
+            if zh {
+                "目标程序是符号链接，拒绝启动".into()
+            } else {
+                "Target executable is a symlink; launch refused".into()
+            },
+        ));
     }
     if !exe.is_file() {
-        return Err((StatusCode::NOT_FOUND, format!("未找到已安装的程序: {}", exe.display())));
+        return Err((
+            StatusCode::NOT_FOUND,
+            if zh {
+                format!("未找到已安装的程序: {}", exe.display())
+            } else {
+                format!("Installed executable not found: {}", exe.display())
+            },
+        ));
     }
     Ok(exe)
 }
@@ -458,7 +535,8 @@ async fn api_setup_launch(State(state): State<SetupState>, Json(req): Json<Launc
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(default_install_dir);
-    let exe = match validate_launch_target(&dir) {
+    let locale = state.chrome.detect_system_locale();
+    let exe = match validate_launch_target(&dir, locale) {
         Ok(exe) => exe,
         Err((status, msg)) => {
             return (status, Json(serde_json::json!({"message": msg}))).into_response();
@@ -475,7 +553,7 @@ async fn api_setup_launch(State(state): State<SetupState>, Json(req): Json<Launc
         }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({"message": format!("启动失败: {e}")})),
+            Json(serde_json::json!({"message": if locale == "zh-CN" { format!("启动失败: {e}") } else { format!("Launch failed: {e}") }})),
         )
             .into_response(),
     }
@@ -619,9 +697,11 @@ fn run(
     let pending_cleanup = Arc::new(Mutex::new(None));
     let ui_seen = Arc::new(AtomicBool::new(false));
     let token = Arc::new(format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple()));
+    let bootstrap_nonce = generate_csp_nonce();
     let state = SetupState {
         mode: cli.mode,
         token,
+        bootstrap_nonce: Arc::new(Mutex::new(Some(bootstrap_nonce.clone()))),
         exe_dir: exe_dir.map(|p| Arc::new(p.to_path_buf())),
         embedded_archive,
         ui,
@@ -658,19 +738,31 @@ fn run(
                     return;
                 }
             };
-            let url = format!("http://{addr}/");
-            tracing::info!("Hide-Go Setup listening on {url}");
+            let url = format!("http://{addr}/?bootstrap={bootstrap_nonce}");
+            tracing::info!("Hide-Go Setup listening on http://{addr}/");
             let _ = tx.send(Ok(url));
-            if let Err(e) = axum::serve(listener, app)
-                .with_graceful_shutdown(async move {
-                    tokio::select! {
-                        _ = shutdown_server.notified() => {}
-                        _ = tokio::signal::ctrl_c() => {}
-                    }
-                })
+            let drain_notify = Arc::new(Notify::new());
+            let drain_trigger = drain_notify.clone();
+            let mut serve_task = tokio::spawn(async move {
+                if let Err(e) = axum::serve(listener, app)
+                    .with_graceful_shutdown(async move {
+                        drain_notify.notified().await;
+                    })
+                    .await
+                {
+                    tracing::error!("setup server error: {e}");
+                }
+            });
+            tokio::select! {
+                _ = shutdown_server.notified() => {}
+                _ = tokio::signal::ctrl_c() => {}
+            }
+            drain_trigger.notify_one();
+            if tokio::time::timeout(std::time::Duration::from_millis(1500), &mut serve_task)
                 .await
+                .is_err()
             {
-                tracing::error!("setup server error: {e}");
+                serve_task.abort();
             }
         });
     });
@@ -746,6 +838,7 @@ mod tests {
         SetupState {
             mode: "install",
             token: Arc::new("secret".into()),
+            bootstrap_nonce: Arc::new(Mutex::new(Some("setup-boot-nonce".into()))),
             exe_dir: None,
             embedded_archive: None,
             ui,
@@ -879,7 +972,7 @@ mod tests {
     #[tokio::test]
     async fn setup_index_sets_nonce_csp_and_rejects_unvalidated_launch() {
         let app = build_setup_router(test_setup_state());
-        let index_resp = app
+        let plain_resp = app
             .clone()
             .oneshot(
                 Request::builder()
@@ -890,10 +983,27 @@ mod tests {
             )
             .await
             .unwrap();
+        assert_eq!(plain_resp.status(), StatusCode::OK);
+        let plain_bytes = axum::body::to_bytes(plain_resp.into_body(), usize::MAX).await.unwrap();
+        assert!(!String::from_utf8_lossy(&plain_bytes).contains("__HIDE_GO_SETUP_TOKEN__"));
+
+        let index_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/?bootstrap=setup-boot-nonce")
+                    .header("host", "127.0.0.1:49999")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
         assert_eq!(index_resp.status(), StatusCode::OK);
         let csp = index_resp.headers()[header::CONTENT_SECURITY_POLICY].to_str().unwrap();
         assert!(csp.contains("script-src 'self' 'nonce-"));
         assert!(!csp.contains("script-src 'self' 'unsafe-inline'"));
+        let index_bytes = axum::body::to_bytes(index_resp.into_body(), usize::MAX).await.unwrap();
+        assert!(String::from_utf8_lossy(&index_bytes).contains("__HIDE_GO_SETUP_TOKEN__"));
 
         let bad_launch = app
             .oneshot(

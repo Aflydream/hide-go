@@ -272,32 +272,62 @@ pub fn validate_install_dir(dir: &Path) -> Result<(), String> {
         blocked_exact.push(PathBuf::from(unix_sys));
     }
 
-    for blocked in &blocked_exact {
-        if same_path(&norm, &normalize_path_lexical(blocked)) {
-            return Err(format!("拒绝使用系统或用户关键目录作为安装目录: {}", norm.display()));
+    let mut check_candidates = vec![norm.clone()];
+    // Resolve the nearest existing ancestor so symlinked/junctioned prefixes are caught against protected roots.
+    let mut suffix = Vec::new();
+    let mut cur = norm.as_path();
+    while !cur.exists() {
+        let Some(name) = cur.file_name() else {
+            break;
+        };
+        suffix.push(name.to_os_string());
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        cur = parent;
+    }
+    if cur.exists() {
+        if let Ok(mut resolved) = std::fs::canonicalize(cur) {
+            for part in suffix.into_iter().rev() {
+                resolved.push(part);
+            }
+            let resolved_norm = normalize_path_lexical(&resolved);
+            if !same_path(&resolved_norm, &norm) {
+                check_candidates.push(resolved_norm);
+            }
         }
     }
 
-    #[cfg(windows)]
-    {
-        for key in ["SYSTEMROOT", "WINDIR"] {
-            if let Some(win_dir) = std::env::var_os(key).filter(|v| !v.is_empty()) {
-                let win_norm = normalize_path_lexical(&PathBuf::from(win_dir));
-                let norm_s = norm.to_string_lossy().to_ascii_lowercase();
-                let win_s = win_norm.to_string_lossy().to_ascii_lowercase();
-                if norm_s == win_s || norm_s.starts_with(&format!("{win_s}\\")) {
-                    return Err("不能将 Hide-Go 安装到 Windows 系统目录下".into());
+    for candidate in &check_candidates {
+        for blocked in &blocked_exact {
+            if same_path(candidate, &normalize_path_lexical(blocked)) {
+                return Err(format!(
+                    "拒绝使用系统或用户关键目录作为安装目录: {}",
+                    candidate.display()
+                ));
+            }
+        }
+        #[cfg(windows)]
+        {
+            for key in ["SYSTEMROOT", "WINDIR"] {
+                if let Some(win_dir) = std::env::var_os(key).filter(|v| !v.is_empty()) {
+                    let win_norm = normalize_path_lexical(&PathBuf::from(win_dir));
+                    let cand_s = candidate.to_string_lossy().to_ascii_lowercase();
+                    let win_s = win_norm.to_string_lossy().to_ascii_lowercase();
+                    if cand_s == win_s || cand_s.starts_with(&format!("{win_s}\\")) {
+                        return Err("不能将 Hide-Go 安装到 Windows 系统目录下".into());
+                    }
                 }
             }
         }
     }
 
-    if norm.exists() && is_reparse_or_symlink(&norm) {
-        return Err("安装目录不能是符号链接或目录联接点".into());
-    }
-    if let Some(parent) = norm.parent() {
-        if parent.exists() && is_reparse_or_symlink(parent) {
-            return Err("安装目录的父路径包含符号链接或联接点".into());
+    for ancestor in norm.ancestors() {
+        if ancestor.exists() && is_reparse_or_symlink(ancestor) {
+            return Err(format!(
+                "安装目录或其祖先路径包含符号链接或目录联接点: {}",
+                ancestor.display()
+            ));
         }
     }
     Ok(())
@@ -402,7 +432,26 @@ fn atomic_write_bytes(dest: &Path, bytes: &[u8], executable: bool) -> Result<(),
             return Err(e);
         }
     }
-    if let Err(e) = std::fs::rename(&tmp, dest) {
+    let mut last_err = None;
+    for attempt in 0..10u32 {
+        match std::fs::rename(&tmp, dest) {
+            Ok(()) => {
+                last_err = None;
+                break;
+            }
+            Err(e) => {
+                let retryable =
+                    e.kind() == std::io::ErrorKind::PermissionDenied || matches!(e.raw_os_error(), Some(5 | 32 | 33));
+                last_err = Some(e);
+                if !retryable || attempt == 9 {
+                    break;
+                }
+                let backoff_ms = 50 + u64::from(attempt) * 25;
+                std::thread::sleep(std::time::Duration::from_millis(backoff_ms));
+            }
+        }
+    }
+    if let Some(e) = last_err {
         let _ = std::fs::remove_file(&tmp);
         return Err(format!(
             "替换目标文件 {} 失败{}: {e}",
@@ -602,7 +651,7 @@ pub trait SystemOps {
         icon_path: &Path,
         version: &str,
     ) -> Result<(), String>;
-    fn add_to_path(&self, dir: &Path) -> Result<(), String>;
+    fn add_to_path(&self, dir: &Path) -> Result<bool, String>;
     fn remove_from_path(&self, dir: &Path) -> Result<(), String>;
     fn set_autostart(&self, daemon_bin: &Path, enabled: bool) -> Result<(), String>;
     fn unregister_uninstaller(&self) -> Result<(), String>;
@@ -633,6 +682,7 @@ fn installed_icon_path(install_dir: &Path, name: &str) -> PathBuf {
 impl SystemOps for RealSystemOps {
     fn stop_running_processes(&self) {
         self.chrome.terminate_other_processes();
+        let _ = hide_core::system_proxy::restore_system_proxy();
     }
 
     fn create_shortcuts(
@@ -649,17 +699,22 @@ impl SystemOps for RealSystemOps {
         {
             let mut created = Vec::new();
             let icon = installed_icon_path(install_dir, "icon.ico");
+            let zh = self.chrome.detect_system_locale() == "zh-CN";
+            let app_desc = if zh {
+                "Hide-Go 本地隐私网关"
+            } else {
+                "Hide-Go Local Privacy Gateway"
+            };
+            let uninst_name = if zh {
+                "卸载 Hide-Go.lnk"
+            } else {
+                "Uninstall Hide-Go.lnk"
+            };
+            let uninst_desc = if zh { "卸载 Hide-Go" } else { "Uninstall Hide-Go" };
             if shortcuts.desktop {
                 if let Some(desktop_dir) = windows_desktop_dir().or_else(|| home_dir().map(|h| h.join("Desktop"))) {
                     let desktop_lnk = desktop_dir.join("Hide-Go.lnk");
-                    create_windows_shortcut(
-                        &desktop_lnk,
-                        desktop_bin,
-                        "",
-                        install_dir,
-                        &icon,
-                        "Hide-Go 本地隐私网关",
-                    )?;
+                    create_windows_shortcut(&desktop_lnk, desktop_bin, "", install_dir, &icon, app_desc, false)?;
                     created.push(desktop_lnk.to_string_lossy().into_owned());
                 }
             }
@@ -667,17 +722,18 @@ impl SystemOps for RealSystemOps {
                 if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()).map(PathBuf::from) {
                     let menu_dir = appdata.join("Microsoft/Windows/Start Menu/Programs/Hide-Go");
                     let app_lnk = menu_dir.join("Hide-Go.lnk");
-                    create_windows_shortcut(&app_lnk, desktop_bin, "", install_dir, &icon, "Hide-Go 本地隐私网关")?;
+                    create_windows_shortcut(&app_lnk, desktop_bin, "", install_dir, &icon, app_desc, false)?;
                     created.push(app_lnk.to_string_lossy().into_owned());
 
-                    let uninst_lnk = menu_dir.join("卸载 Hide-Go.lnk");
+                    let uninst_lnk = menu_dir.join(uninst_name);
                     create_windows_shortcut(
                         &uninst_lnk,
                         uninstall_bin,
                         "--uninstall",
                         install_dir,
                         &icon,
-                        "卸载 Hide-Go",
+                        uninst_desc,
+                        false,
                     )?;
                     created.push(uninst_lnk.to_string_lossy().into_owned());
                 }
@@ -763,15 +819,16 @@ impl SystemOps for RealSystemOps {
         }
     }
 
-    fn add_to_path(&self, dir: &Path) -> Result<(), String> {
+    fn add_to_path(&self, dir: &Path) -> Result<bool, String> {
         #[cfg(windows)]
         {
             let _ = dir;
-            Ok(())
+            Ok(false)
         }
         #[cfg(not(windows))]
         {
-            unix_update_user_path(dir, true)
+            unix_update_user_path(dir, true)?;
+            Ok(true)
         }
     }
 
@@ -799,14 +856,12 @@ impl SystemOps for RealSystemOps {
                 }
                 let working_dir = daemon_bin.parent().unwrap_or_else(|| Path::new("."));
                 let icon = installed_icon_path(working_dir, "icon.ico");
-                create_windows_shortcut(
-                    &lnk_path,
-                    daemon_bin,
-                    "",
-                    working_dir,
-                    &icon,
-                    "Hide-Go 本地隐私网关守护进程",
-                )?;
+                let desc = if self.chrome.detect_system_locale() == "zh-CN" {
+                    "Hide-Go 本地隐私网关守护进程"
+                } else {
+                    "Hide-Go Local Privacy Gateway Daemon"
+                };
+                create_windows_shortcut(&lnk_path, daemon_bin, "--background", working_dir, &icon, desc, true)?;
             } else if lnk_path.exists() && !is_reparse_or_symlink(&lnk_path) {
                 std::fs::remove_file(&lnk_path).map_err(|e| e.to_string())?;
             }
@@ -945,20 +1000,27 @@ fn is_allowed_shortcut_path(p: &Path) -> bool {
         if !ext_ok {
             return false;
         }
-        let mut allowed_roots = Vec::new();
         if let Some(d) = windows_desktop_dir().or_else(|| home_dir().map(|h| h.join("Desktop"))) {
-            allowed_roots.push(normalize_path_lexical(&d));
+            if same_path(&norm, &normalize_path_lexical(&d.join("Hide-Go.lnk"))) {
+                return true;
+            }
         }
         if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()).map(PathBuf::from) {
-            allowed_roots.push(normalize_path_lexical(
-                &appdata.join("Microsoft/Windows/Start Menu/Programs"),
-            ));
+            let programs_hidego =
+                normalize_path_lexical(&appdata.join("Microsoft/Windows/Start Menu/Programs/Hide-Go"));
+            let startup_lnk = normalize_path_lexical(
+                &appdata.join("Microsoft/Windows/Start Menu/Programs/Startup/Hide-Go Daemon.lnk"),
+            );
+            if same_path(&norm, &startup_lnk) {
+                return true;
+            }
+            if let Some(parent) = norm.parent() {
+                if same_path(parent, &programs_hidego) {
+                    return true;
+                }
+            }
         }
-        let norm_low = norm.to_string_lossy().to_ascii_lowercase();
-        allowed_roots.iter().any(|root| {
-            let root_low = root.to_string_lossy().to_ascii_lowercase();
-            norm_low.starts_with(&format!("{root_low}\\"))
-        })
+        false
     }
     #[cfg(target_os = "macos")]
     {
@@ -1121,6 +1183,7 @@ fn create_windows_shortcut(
     working_dir: &Path,
     icon_path: &Path,
     description: &str,
+    minimized: bool,
 ) -> Result<(), String> {
     use windows::core::{Interface, HSTRING};
     use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
@@ -1173,6 +1236,13 @@ fn create_windows_shortcut(
             .map_err(|e| format!("设置快捷方式图标失败: {e}"))?;
         link.SetDescription(&HSTRING::from(description))
             .map_err(|e| format!("设置快捷方式描述失败: {e}"))?;
+        if minimized {
+            const SW_SHOWMINNOACTIVE: i32 = 7;
+            link.SetShowCmd(windows::Win32::UI::WindowsAndMessaging::SHOW_WINDOW_CMD(
+                SW_SHOWMINNOACTIVE,
+            ))
+            .map_err(|e| format!("设置快捷方式窗口模式失败: {e}"))?;
+        }
 
         let persist: IPersistFile = link.cast().map_err(|e| format!("查询 IPersistFile 接口失败: {e}"))?;
         persist
@@ -1794,16 +1864,18 @@ pub fn perform_install_with(
     }
 
     let path_updated = if opts.add_to_path {
-        if let Err(e) = sys.add_to_path(&install_dir) {
-            steps.push(SetupStepStatus {
-                id: "path".into(),
-                label: "写入用户 PATH".into(),
-                state: "error",
-                detail: Some(e.clone()),
-            });
-            return fail(steps, e);
+        match sys.add_to_path(&install_dir) {
+            Ok(updated) => updated,
+            Err(e) => {
+                steps.push(SetupStepStatus {
+                    id: "path".into(),
+                    label: "写入用户 PATH".into(),
+                    state: "error",
+                    detail: Some(e.clone()),
+                });
+                return fail(steps, e);
+            }
         }
-        true
     } else {
         false
     };
@@ -2059,11 +2131,26 @@ pub fn perform_uninstall_with(
     } else if valid_manifest.is_none() {
         file_errors.push("未找到有效 install-manifest.json，拒绝删除未知目录文件".into());
     } else {
+        let desktop_bin = desktop_bin_name();
+        let daemon_bin = daemon_bin_name();
         let engine_lib = shared_lib_file_name("hide_engine");
         let chrome_lib = shared_lib_file_name("hide_chrome");
         let uninst_bin = uninstall_bin_name().to_string();
 
-        let mut known_files: BTreeSet<String> = manifest_for_ops.installed_files.iter().cloned().collect();
+        let is_allowed_uninstall_rel = |rel: &str| -> bool {
+            is_allowed_archive_entry_rel(rel, desktop_bin, daemon_bin, &engine_lib, &chrome_lib)
+                || is_allowed_package_copy_rel(rel, &engine_lib, &chrome_lib)
+                || rel == uninst_bin
+                || rel == "icon.ico"
+                || rel == "icon.png"
+        };
+
+        let mut known_files: BTreeSet<String> = manifest_for_ops
+            .installed_files
+            .iter()
+            .filter(|rel| is_allowed_uninstall_rel(rel))
+            .cloned()
+            .collect();
         for fallback in [
             desktop_bin_name(),
             daemon_bin_name(),
@@ -2150,9 +2237,60 @@ pub fn perform_uninstall_with(
 
     // 6. Optional user config removal (plus desktop WebView2 cache when removing real config)
     if opts.remove_config {
-        if let Some(cfg_dir) = config_path.and_then(|p| p.parent()) {
-            if is_reparse_or_symlink(cfg_dir) {
-                let msg = format!("拒绝删除符号链接配置目录: {}", cfg_dir.display());
+        if let Some(cfg_path) = config_path {
+            let cfg_dir = cfg_path.parent();
+            let custom_config_env = std::env::var_os("HIDE_GO_CONFIG").is_some_and(|v| !v.is_empty());
+            let can_remove_dir = !custom_config_env
+                && cfg_dir.is_some_and(|dir| {
+                    validate_install_dir(dir).is_ok()
+                        && dir
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n.eq_ignore_ascii_case("hide-go"))
+                });
+            if can_remove_dir {
+                let cfg_dir = cfg_dir.unwrap();
+                if is_reparse_or_symlink(cfg_dir) {
+                    let msg = format!("拒绝删除符号链接配置目录: {}", cfg_dir.display());
+                    errors.push(msg.clone());
+                    steps.push(SetupStepStatus {
+                        id: "config".into(),
+                        label: "删除个人配置与规则".into(),
+                        state: "error",
+                        detail: Some(msg),
+                    });
+                } else if cfg_dir.exists() {
+                    match std::fs::remove_dir_all(cfg_dir) {
+                        Ok(()) => {
+                            removed_paths.push(cfg_dir.to_string_lossy().into_owned());
+                            steps.push(SetupStepStatus {
+                                id: "config".into(),
+                                label: "删除个人配置与规则".into(),
+                                state: "done",
+                                detail: Some("已清理".into()),
+                            });
+                        }
+                        Err(e) => {
+                            let msg = format!("删除配置目录 {} 失败: {e}", cfg_dir.display());
+                            errors.push(msg.clone());
+                            steps.push(SetupStepStatus {
+                                id: "config".into(),
+                                label: "删除个人配置与规则".into(),
+                                state: "error",
+                                detail: Some(msg),
+                            });
+                        }
+                    }
+                } else {
+                    steps.push(SetupStepStatus {
+                        id: "config".into(),
+                        label: "删除个人配置与规则".into(),
+                        state: "done",
+                        detail: Some("目录不存在".into()),
+                    });
+                }
+            } else if is_reparse_or_symlink(cfg_path) {
+                let msg = format!("拒绝删除符号链接配置文件: {}", cfg_path.display());
                 errors.push(msg.clone());
                 steps.push(SetupStepStatus {
                     id: "config".into(),
@@ -2160,10 +2298,10 @@ pub fn perform_uninstall_with(
                     state: "error",
                     detail: Some(msg),
                 });
-            } else if cfg_dir.exists() {
-                match std::fs::remove_dir_all(cfg_dir) {
+            } else if cfg_path.is_file() {
+                match std::fs::remove_file(cfg_path) {
                     Ok(()) => {
-                        removed_paths.push(cfg_dir.to_string_lossy().into_owned());
+                        removed_paths.push(cfg_path.to_string_lossy().into_owned());
                         steps.push(SetupStepStatus {
                             id: "config".into(),
                             label: "删除个人配置与规则".into(),
@@ -2172,7 +2310,7 @@ pub fn perform_uninstall_with(
                         });
                     }
                     Err(e) => {
-                        let msg = format!("删除配置目录 {} 失败: {e}", cfg_dir.display());
+                        let msg = format!("删除配置文件 {} 失败: {e}", cfg_path.display());
                         errors.push(msg.clone());
                         steps.push(SetupStepStatus {
                             id: "config".into(),
@@ -2289,7 +2427,7 @@ for ($i = 0; $i -lt 30; $i++) {\r\n\
     foreach ($t in $targets) {\r\n\
         if (Test-Path -LiteralPath $t) {\r\n\
             $item = Get-Item -LiteralPath $t -Force -ErrorAction SilentlyContinue\r\n\
-            if ($item -and -not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {\r\n\
+            if ($item -and $null -eq $item.LinkType) {\r\n\
                 Remove-Item -LiteralPath $t -Force -ErrorAction SilentlyContinue\r\n\
             }\r\n\
             if (Test-Path -LiteralPath $t) { $remaining = $true }\r\n\
@@ -2297,7 +2435,7 @@ for ($i = 0; $i -lt 30; $i++) {\r\n\
     }\r\n\
     if (Test-Path -LiteralPath $InstallDir) {\r\n\
         $dirItem = Get-Item -LiteralPath $InstallDir -Force -ErrorAction SilentlyContinue\r\n\
-        if ($dirItem -and -not ($dirItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) {\r\n\
+        if ($dirItem -and $null -eq $dirItem.LinkType) {\r\n\
             $entries = @(Get-ChildItem -LiteralPath $InstallDir -Force -ErrorAction SilentlyContinue)\r\n\
             if ($entries.Count -eq 0) {\r\n\
                 try { [System.IO.Directory]::Delete($InstallDir, $false) } catch {}\r\n\
@@ -2414,9 +2552,9 @@ mod tests {
             *self.registered.borrow_mut() = true;
             Ok(())
         }
-        fn add_to_path(&self, _dir: &Path) -> Result<(), String> {
+        fn add_to_path(&self, _dir: &Path) -> Result<bool, String> {
             *self.path_added.borrow_mut() = true;
-            Ok(())
+            Ok(true)
         }
         fn remove_from_path(&self, _dir: &Path) -> Result<(), String> {
             *self.path_added.borrow_mut() = false;
@@ -2987,8 +3125,8 @@ mod tests {
             fn register_uninstaller(&self, _: &Path, _: &Path, _: &Path, _: &str) -> Result<(), String> {
                 Ok(())
             }
-            fn add_to_path(&self, _: &Path) -> Result<(), String> {
-                Ok(())
+            fn add_to_path(&self, _: &Path) -> Result<bool, String> {
+                Ok(false)
             }
             fn remove_from_path(&self, _: &Path) -> Result<(), String> {
                 Err("path denied".into())

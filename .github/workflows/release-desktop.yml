@@ -62,6 +62,8 @@ jobs:
             artifact_name: Hide-Go-Setup-windows-x64.exe
             artifact_format: exe
     runs-on: ${{ matrix.os }}
+    env:
+      HAS_WINDOWS_CERT: ${{ secrets.WINDOWS_CERT_PFX_BASE64 != '' }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -81,7 +83,7 @@ jobs:
       - name: Build shared runtime libraries and launchers
         run: cargo build --release --locked -p hide-chrome -p hide-engine -p hide-go-desktop -p hide-daemon --target ${{ matrix.target }}
       - name: Sign Windows runtime binaries
-        if: matrix.os == 'windows-latest' && env.WINDOWS_CERT_PFX_BASE64 != ''
+        if: matrix.os == 'windows-latest' && env.HAS_WINDOWS_CERT == 'true'
         shell: pwsh
         env:
           WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
@@ -120,7 +122,7 @@ jobs:
       - name: Package setup release artifact and checksum
         run: node scripts/package-setup.mjs --mode release-setup --os "${{ matrix.pkg_os }}" --target "${{ matrix.target }}" --out "${{ matrix.artifact_name }}" --format "${{ matrix.artifact_format }}"
       - name: Sign Windows standalone installer and refresh checksum
-        if: matrix.os == 'windows-latest' && env.WINDOWS_CERT_PFX_BASE64 != ''
+        if: matrix.os == 'windows-latest' && env.HAS_WINDOWS_CERT == 'true'
         shell: pwsh
         env:
           WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}

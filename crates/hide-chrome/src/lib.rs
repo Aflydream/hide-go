@@ -193,8 +193,7 @@ fn try_run_frameless_window(opts: &NativeWindowOptions) -> Result<(), String> {
     .with_ipc_handler(ipc_handler)
     .with_navigation_handler(move |target| !allowed_origin.is_empty() && is_same_origin_url(&allowed_origin, &target))
     .with_new_window_req_handler(|url, _| {
-        let lower = url.to_ascii_lowercase();
-        if lower.starts_with("https://github.com/aflydream/hide-go/") && is_safe_external_http_url(&url) {
+        if is_allowed_project_github_url(&url) {
             open_browser_fallback(&url);
         }
         wry::NewWindowResponse::Deny
@@ -330,6 +329,33 @@ pub fn is_safe_external_http_url(url: &str) -> bool {
     let _ = origin;
     !url.chars()
         .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\'' | '<' | '>' | '\\' | '`' | '|'))
+}
+
+/// Validate that a URL strictly points under `https://github.com/Aflydream/hide-go/` without path traversal.
+pub fn is_allowed_project_github_url(url: &str) -> bool {
+    if !is_safe_external_http_url(url) {
+        return false;
+    }
+    let Some(origin) = url_origin(url) else {
+        return false;
+    };
+    if origin != "https://github.com" {
+        return false;
+    }
+    let Some((_, rest)) = url.split_once("://") else {
+        return false;
+    };
+    let path_start = rest.find('/').unwrap_or(rest.len());
+    let path_and_more = &rest[path_start..];
+    let path = path_and_more.split(['?', '#']).next().unwrap_or("");
+    let lower_path = path.to_ascii_lowercase();
+    if !lower_path.starts_with("/aflydream/hide-go/") {
+        return false;
+    }
+    if lower_path.contains("%2e") || lower_path.contains("%2f") || lower_path.contains("%5c") {
+        return false;
+    }
+    !lower_path.split('/').any(|seg| seg == ".." || seg == ".")
 }
 
 /// Generate a 128-bit cryptographic random hex nonce for CSP `<script nonce="...">`.
@@ -618,13 +644,31 @@ pub fn terminate_other_hide_go_processes() -> usize {
     let self_pid = std::process::id();
     #[cfg(windows)]
     {
-        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
         use windows_sys::Win32::System::Diagnostics::ToolHelp::{
             CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
         };
         use windows_sys::Win32::System::Threading::{
-            OpenProcess, TerminateProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
+            OpenProcess, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
+            PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
         };
+
+        fn verify_handle_is_hide_go_runtime(handle: HANDLE) -> bool {
+            let mut buf = [0u16; 1024];
+            let mut len = buf.len() as u32;
+            // SAFETY: `handle` is an open process handle with `PROCESS_QUERY_LIMITED_INFORMATION`
+            // and `buf` is writable for `len` UTF-16 code units.
+            let ok = unsafe { QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len) };
+            if ok == 0 || len == 0 {
+                return false;
+            }
+            let full = String::from_utf16_lossy(&buf[..len as usize]);
+            let file_name = Path::new(&full)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or(full);
+            is_hide_go_runtime_process_name(&file_name)
+        }
 
         // SAFETY: `TH32CS_SNAPPROCESS` with pid 0 takes a read-only snapshot of active Win32 processes.
         let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
@@ -632,7 +676,8 @@ pub fn terminate_other_hide_go_processes() -> usize {
             return 0;
         }
 
-        let mut pids = Vec::new();
+        // Keep verified process handles open across WM_CLOSE -> wait -> TerminateProcess so PID reuse cannot hit another process.
+        let mut targets: Vec<(u32, HANDLE)> = Vec::new();
         let mut entry = PROCESSENTRY32W {
             dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
             cntUsage: 0,
@@ -659,7 +704,18 @@ pub fn terminate_other_hide_go_processes() -> usize {
                             .unwrap_or(entry.szExeFile.len());
                         let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
                         if is_hide_go_runtime_process_name(&name) {
-                            pids.push(pid);
+                            let handle = OpenProcess(
+                                PROCESS_TERMINATE | PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                                0,
+                                pid,
+                            );
+                            if !handle.is_null() {
+                                if verify_handle_is_hide_go_runtime(handle) {
+                                    targets.push((pid, handle));
+                                } else {
+                                    CloseHandle(handle);
+                                }
+                            }
                         }
                     }
                     if Process32NextW(snapshot, &mut entry) == 0 {
@@ -670,6 +726,7 @@ pub fn terminate_other_hide_go_processes() -> usize {
             CloseHandle(snapshot);
         }
 
+        let pids: Vec<u32> = targets.iter().map(|(pid, _)| *pid).collect();
         // Graceful close attempt first: post WM_CLOSE to any top-level window belonging to target PIDs.
         if !pids.is_empty() {
             use windows_sys::Win32::Foundation::{HWND, LPARAM};
@@ -691,50 +748,57 @@ pub fn terminate_other_hide_go_processes() -> usize {
                 }
                 1
             }
-            let mut targets = CloseTargets {
+            let mut close_state = CloseTargets {
                 pids: &pids,
                 signaled: false,
             };
-            // SAFETY: `targets` outlives the synchronous `EnumWindows` callback.
+            // SAFETY: `close_state` outlives the synchronous `EnumWindows` callback.
             unsafe {
-                EnumWindows(Some(enum_proc), (&mut targets as *mut CloseTargets<'_>) as LPARAM);
+                EnumWindows(Some(enum_proc), (&mut close_state as *mut CloseTargets<'_>) as LPARAM);
             }
-            if targets.signaled {
-                for &pid in &pids {
-                    // SAFETY: Wait briefly for graceful WM_CLOSE exit before force termination.
+            if close_state.signaled {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1200);
+                for &(_, handle) in &targets {
+                    let rem = deadline
+                        .saturating_duration_since(std::time::Instant::now())
+                        .as_millis() as u32;
+                    // SAFETY: `handle` is a verified open process handle with `PROCESS_SYNCHRONIZE`.
                     unsafe {
-                        let handle = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
-                        if !handle.is_null() {
-                            WaitForSingleObject(handle, 1200);
-                            CloseHandle(handle);
-                        }
+                        WaitForSingleObject(handle, rem);
                     }
                 }
             }
         }
 
         let mut killed = 0;
-        for pid in pids {
-            // SAFETY: Valid process handle obtained from `OpenProcess` is waited on, terminated if still alive, and closed.
+        for (_, handle) in targets {
+            // SAFETY: `handle` was verified as a Hide-Go runtime process and held open since discovery.
             unsafe {
-                let handle = OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, 0, pid);
-                if !handle.is_null() {
-                    let already_exited = WaitForSingleObject(handle, 0) == 0;
-                    if already_exited {
-                        killed += 1;
-                    } else if TerminateProcess(handle, 0) != 0 {
-                        WaitForSingleObject(handle, 2000);
-                        killed += 1;
-                    }
-                    CloseHandle(handle);
+                let already_exited = WaitForSingleObject(handle, 0) == 0;
+                if already_exited {
+                    killed += 1;
+                } else if TerminateProcess(handle, 0) != 0 {
+                    WaitForSingleObject(handle, 2000);
+                    killed += 1;
                 }
+                CloseHandle(handle);
             }
         }
         killed
     }
     #[cfg(unix)]
     {
-        let Ok(out) = Command::new("ps").args(["-eo", "pid=,comm="]).output() else {
+        let ps_bin = if Path::new("/bin/ps").is_file() {
+            "/bin/ps"
+        } else {
+            "ps"
+        };
+        let kill_bin = if Path::new("/bin/kill").is_file() {
+            "/bin/kill"
+        } else {
+            "kill"
+        };
+        let Ok(out) = Command::new(ps_bin).args(["-eo", "pid=,comm="]).output() else {
             return 0;
         };
         let stdout = String::from_utf8_lossy(&out.stdout);
@@ -748,13 +812,13 @@ pub fn terminate_other_hide_go_processes() -> usize {
             }
         }
         for pid in &pids {
-            let _ = Command::new("kill").args(["-TERM", pid]).status();
+            let _ = Command::new(kill_bin).args(["-TERM", pid]).status();
         }
         if !pids.is_empty() {
             for _ in 0..10 {
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 let any_alive = pids.iter().any(|pid| {
-                    Command::new("kill")
+                    Command::new(kill_bin)
                         .args(["-0", pid])
                         .status()
                         .is_ok_and(|s| s.success())
@@ -764,12 +828,12 @@ pub fn terminate_other_hide_go_processes() -> usize {
                 }
             }
             for pid in &pids {
-                if Command::new("kill")
+                if Command::new(kill_bin)
                     .args(["-0", pid])
                     .status()
                     .is_ok_and(|s| s.success())
                 {
-                    let _ = Command::new("kill").args(["-KILL", pid]).status();
+                    let _ = Command::new(kill_bin).args(["-KILL", pid]).status();
                 }
             }
         }
@@ -959,11 +1023,17 @@ mod ffi {
         match res {
             Ok(Ok(())) => 0,
             Ok(Err(msg)) => {
-                write_utf8(err_ptr, err_cap, &msg);
+                if !err_ptr.is_null() && err_cap > 0 {
+                    let written = write_utf8(err_ptr, err_cap.saturating_sub(1), &msg);
+                    *err_ptr.add(written) = 0;
+                }
                 1
             }
             Err(_) => {
-                write_utf8(err_ptr, err_cap, "hide_chrome panicked");
+                if !err_ptr.is_null() && err_cap > 0 {
+                    let written = write_utf8(err_ptr, err_cap.saturating_sub(1), "hide_chrome panicked");
+                    *err_ptr.add(written) = 0;
+                }
                 1
             }
         }

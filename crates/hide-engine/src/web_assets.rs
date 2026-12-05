@@ -269,6 +269,13 @@ impl UiBundle {
             .replacen("</head>", &token_script, 1)
     }
 
+    pub fn render_html_without_token(&self, sys_locale: &str, nonce: &str) -> String {
+        self.html
+            .replacen("<html lang=\"zh-CN\">", &format!("<html lang=\"{sys_locale}\">"), 1)
+            .replace("__HIDE_GO_LOCALE__", sys_locale)
+            .replace("nonce=\"__HIDE_GO_NONCE__\"", &format!("nonce=\"{nonce}\""))
+    }
+
     pub fn serve_asset(&self, req_path: &str) -> Response {
         if let Some((content_type, bytes)) = self.assets.get(req_path) {
             (

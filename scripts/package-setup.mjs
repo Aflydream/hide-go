@@ -1,6 +1,5 @@
 #!/usr/bin/env node
 import { createHash } from 'node:crypto';
-import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -114,7 +113,7 @@ function createUstarHeader(entryPath, size, mode) {
 }
 
 function buildDeterministicTarGz(entries) {
-  const sorted = [...entries].sort((a, b) => a.tarPath.localeCompare(b.tarPath));
+  const sorted = [...entries].sort((a, b) => (a.tarPath < b.tarPath ? -1 : a.tarPath > b.tarPath ? 1 : 0));
   const chunks = [];
   for (const entry of sorted) {
     const data = entry.data;

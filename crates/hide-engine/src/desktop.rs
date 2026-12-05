@@ -16,7 +16,7 @@ use hide_core::{
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
 
@@ -34,9 +34,30 @@ struct UiRouterState {
     chrome: Arc<dyn ChromeHost>,
     shutdown: Option<Arc<Notify>>,
     ui_seen: Option<Arc<AtomicBool>>,
+    bootstrap_nonce: Arc<Mutex<Option<String>>>,
 }
 
-fn load_desktop_ui_bundle(exe_dir: Option<&Path>) -> Result<UiBundle, String> {
+fn desktop_error_title(locale: &str) -> &'static str {
+    if locale == "zh-CN" {
+        "Hide-Go 启动失败"
+    } else {
+        "Hide-Go Startup Failed"
+    }
+}
+
+fn desktop_port_in_use_message(locale: &str, port: u16, err: &std::io::Error) -> String {
+    if locale == "zh-CN" {
+        format!(
+            "本地端口 {port} 已被占用。\n\n请先关闭占用该端口的程序后重试，或设置环境变量 HIDE_GO_PORT 指定其他端口。\n({err})"
+        )
+    } else {
+        format!(
+            "Local port {port} is already in use.\n\nClose the process using this port and retry, or set HIDE_GO_PORT to another port.\n({err})"
+        )
+    }
+}
+
+fn load_desktop_ui_bundle(exe_dir: Option<&Path>, locale: &str) -> Result<UiBundle, String> {
     if let Some(resources_dir) = resolve_resources_dir(exe_dir) {
         let ui_dir = resources_dir.join("ui");
         if ui_dir.is_dir() {
@@ -65,14 +86,21 @@ fn load_desktop_ui_bundle(exe_dir: Option<&Path>) -> Result<UiBundle, String> {
         })
         .map(|p| format!(" ({})", p.display()))
         .unwrap_or_default();
-    Err(format!(
-        "缺少前端资源目录 resources/ui/{checked}，请保持安装目录完整或通过 Hide-Go-Setup 重新安装。\nMissing resources/ui/ directory{checked}; keep installation files together or reinstall using Hide-Go-Setup."
-    ))
+    if locale == "zh-CN" {
+        Err(format!(
+            "缺少前端资源目录 resources/ui/{checked}，请保持安装目录完整或通过 Hide-Go-Setup 重新安装。"
+        ))
+    } else {
+        Err(format!(
+            "Missing resources/ui/ directory{checked}; keep installation files together or reinstall using Hide-Go-Setup."
+        ))
+    }
 }
 
 impl DesktopBridge {
     pub fn new(exe_dir: Option<&Path>, chrome: Arc<dyn ChromeHost>) -> Result<Self, String> {
-        let ui = Arc::new(load_desktop_ui_bundle(exe_dir)?);
+        let locale = chrome.detect_system_locale();
+        let ui = Arc::new(load_desktop_ui_bundle(exe_dir, locale)?);
         let state = match HideConfig::default_path() {
             Some(path) => GatewayState::with_persisted_config(path),
             None => GatewayState::default(),
@@ -131,13 +159,19 @@ impl DesktopBridge {
         self.state.simulate_traffic(harness, category, custom_payload)
     }
 
-    fn ui_router_with_control(&self, shutdown: Option<Arc<Notify>>, ui_seen: Option<Arc<AtomicBool>>) -> Router {
+    fn ui_router_with_control(
+        &self,
+        shutdown: Option<Arc<Notify>>,
+        ui_seen: Option<Arc<AtomicBool>>,
+        bootstrap_nonce: Option<String>,
+    ) -> Router {
         let ui_state = UiRouterState {
             gateway: self.state.clone(),
             ui: self.ui.clone(),
             chrome: self.chrome.clone(),
             shutdown,
             ui_seen,
+            bootstrap_nonce: Arc::new(Mutex::new(bootstrap_nonce)),
         };
         Router::new()
             .route("/", get(serve_index))
@@ -148,7 +182,7 @@ impl DesktopBridge {
     }
 
     fn ui_router(&self) -> Router {
-        self.ui_router_with_control(None, None)
+        self.ui_router_with_control(None, None, None)
     }
 
     pub fn build_desktop_router(&self) -> Router {
@@ -164,10 +198,11 @@ impl DesktopBridge {
         &self,
         shutdown: Arc<Notify>,
         ui_seen: Arc<AtomicBool>,
+        bootstrap_nonce: Option<String>,
     ) -> GatewayMakeService {
         build_gateway_service(
             self.state.clone(),
-            Some(self.ui_router_with_control(Some(shutdown), Some(ui_seen))),
+            Some(self.ui_router_with_control(Some(shutdown), Some(ui_seen), bootstrap_nonce)),
         )
     }
 
@@ -178,7 +213,8 @@ impl DesktopBridge {
             .and_then(|s| s.parse::<u16>().ok())
             .unwrap_or_else(|| self.state.get_config().proxy_port);
 
-        let listener = bind_loopback_with_retry(port, stopped > 0)
+        let locale = self.chrome.detect_system_locale();
+        let listener = bind_loopback_with_retry(port, stopped > 0, locale)
             .await
             .map_err(std::io::Error::other)?;
         let addr = listener.local_addr()?;
@@ -189,7 +225,7 @@ impl DesktopBridge {
         );
         let shutdown = Arc::new(Notify::new());
         let ui_seen = Arc::new(AtomicBool::new(false));
-        let app = self.build_desktop_gateway_service_with_control(shutdown.clone(), ui_seen);
+        let app = self.build_desktop_gateway_service_with_control(shutdown.clone(), ui_seen, None);
 
         let ui_url = format!("http://{}", addr);
         tracing::info!("Hide-Go Standalone Desktop App running at {}", ui_url);
@@ -218,9 +254,15 @@ impl DesktopBridge {
             .unwrap_or_else(|| self.state.get_config().proxy_port);
         let shutdown = Arc::new(Notify::new());
         let ui_seen = Arc::new(AtomicBool::new(false));
-        let app = self.build_desktop_gateway_service_with_control(shutdown.clone(), ui_seen.clone());
+        let bootstrap_nonce = generate_csp_nonce();
+        let app = self.build_desktop_gateway_service_with_control(
+            shutdown.clone(),
+            ui_seen.clone(),
+            Some(bootstrap_nonce.clone()),
+        );
         let state = self.state.clone();
         let shutdown_server = shutdown.clone();
+        let locale = self.chrome.detect_system_locale();
         let (tx, rx) = std::sync::mpsc::sync_channel::<Result<String, String>>(1);
 
         let server_thread = std::thread::spawn(move || {
@@ -232,7 +274,7 @@ impl DesktopBridge {
                 }
             };
             rt.block_on(async move {
-                let listener = match bind_loopback_with_retry(port, stopped > 0).await {
+                let listener = match bind_loopback_with_retry(port, stopped > 0, locale).await {
                     Ok(l) => l,
                     Err(msg) => {
                         let _ = tx.send(Err(msg));
@@ -246,13 +288,14 @@ impl DesktopBridge {
                         return;
                     }
                 };
+                state.set_bound_port(addr.port());
                 state.config.write().proxy_port = addr.port();
                 let _sys_proxy_guard = hide_core::system_proxy::SystemProxyRuntimeGuard::start(
                     state.get_config().system_proxy_chain,
                     addr.port(),
                 );
-                let ui_url = format!("http://{addr}/");
-                tracing::info!("Hide-Go Standalone Desktop App running at {}", ui_url);
+                let ui_url = format!("http://{addr}/?bootstrap={bootstrap_nonce}");
+                tracing::info!("Hide-Go Standalone Desktop App running at http://{addr}/");
                 let _ = tx.send(Ok(ui_url));
                 let drain_notify = Arc::new(Notify::new());
                 let drain_trigger = drain_notify.clone();
@@ -350,17 +393,19 @@ pub fn run_desktop_entry(exe_dir: Option<&Path>, chrome: Arc<dyn ChromeHost>) ->
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| "info".into()))
         .try_init();
 
+    let locale = chrome.detect_system_locale();
+    let err_title = desktop_error_title(locale);
     let bridge = match DesktopBridge::new(exe_dir, chrome.clone()) {
         Ok(bridge) => bridge,
         Err(err) => {
             tracing::error!("Hide-Go Desktop failed to initialize: {err}");
-            chrome.show_error_dialog("Hide-Go 启动失败", &err);
+            chrome.show_error_dialog(err_title, &err);
             return 1;
         }
     };
     if let Err(err) = bridge.run_desktop_app_blocking() {
         tracing::error!("Hide-Go Desktop failed to start: {err}");
-        chrome.show_error_dialog("Hide-Go 启动失败", &err.to_string());
+        chrome.show_error_dialog(err_title, &err.to_string());
         return 1;
     }
     0
@@ -399,7 +444,7 @@ fn terminate_existing_if_enabled(chrome: &dyn ChromeHost) -> usize {
     stopped
 }
 
-async fn bind_loopback_with_retry(port: u16, had_existing: bool) -> Result<TcpListener, String> {
+async fn bind_loopback_with_retry(port: u16, had_existing: bool, locale: &str) -> Result<TcpListener, String> {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let attempts = if had_existing { 12 } else { 1 };
     for attempt in 0..attempts {
@@ -410,9 +455,7 @@ async fn bind_loopback_with_retry(port: u16, had_existing: bool) -> Result<TcpLi
                     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                     continue;
                 }
-                return Err(format!(
-                    "本地端口 {port} 已被占用。\n\n请先关闭占用该端口的程序后重试，或设置环境变量 HIDE_GO_PORT 指定其他端口。\n({e})"
-                ));
+                return Err(desktop_port_in_use_message(locale, port, &e));
             }
             Err(e) => return Err(format!("bind failed: {e}")),
         }
@@ -420,9 +463,39 @@ async fn bind_loopback_with_retry(port: u16, had_existing: bool) -> Result<TcpLi
     unreachable!()
 }
 
+fn query_param<'a>(uri: &'a Uri, name: &str) -> Option<&'a str> {
+    uri.query()?.split('&').find_map(|pair| {
+        let (k, v) = pair.split_once('=')?;
+        (k == name).then_some(v)
+    })
+}
+
+fn consume_bootstrap_nonce(slot: &Mutex<Option<String>>, uri: &Uri) -> bool {
+    let Some(supplied) = query_param(uri, "bootstrap").map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let Ok(mut guard) = slot.lock() else {
+        return false;
+    };
+    if guard
+        .as_deref()
+        .is_some_and(|expected| constant_time_eq(supplied, expected))
+    {
+        *guard = None;
+        true
+    } else {
+        false
+    }
+}
+
 fn render_index_html(ui: &UiBundle, chrome: &dyn ChromeHost, token: &str, nonce: &str) -> String {
     let sys_locale = chrome.detect_system_locale();
     ui.render_html(sys_locale, nonce, "__HIDE_GO_TOKEN__", token)
+}
+
+fn render_index_html_without_token(ui: &UiBundle, chrome: &dyn ChromeHost, nonce: &str) -> String {
+    let sys_locale = chrome.detect_system_locale();
+    ui.render_html_without_token(sys_locale, nonce)
 }
 
 fn constant_time_eq(a: &str, b: &str) -> bool {
@@ -464,7 +537,7 @@ async fn api_desktop_quit(State(state): State<UiRouterState>, headers: HeaderMap
     Json(serde_json::json!({"ok": true})).into_response()
 }
 
-async fn serve_index(State(state): State<UiRouterState>, headers: HeaderMap) -> Response {
+async fn serve_index(State(state): State<UiRouterState>, uri: Uri, headers: HeaderMap) -> Response {
     if !is_local_browser_request(&headers) {
         return StatusCode::FORBIDDEN.into_response();
     }
@@ -474,7 +547,12 @@ async fn serve_index(State(state): State<UiRouterState>, headers: HeaderMap) -> 
 
     let nonce = generate_csp_nonce();
     let csp = build_nonce_csp(&nonce);
-    let html = render_index_html(&state.ui, state.chrome.as_ref(), state.gateway.admin_token(), &nonce);
+    let authorized_bootstrap = consume_bootstrap_nonce(&state.bootstrap_nonce, &uri);
+    let html = if authorized_bootstrap {
+        render_index_html(&state.ui, state.chrome.as_ref(), state.gateway.admin_token(), &nonce)
+    } else {
+        render_index_html_without_token(&state.ui, state.chrome.as_ref(), &nonce)
+    };
 
     (
         StatusCode::OK,
@@ -510,6 +588,7 @@ mod tests {
             chrome: bridge.chrome.clone(),
             shutdown: None,
             ui_seen: None,
+            bootstrap_nonce: Arc::new(Mutex::new(None)),
         };
         assert!(!bridge.ui.assets.is_empty());
         let linked = |path: &str| bridge.ui.html.contains(path.trim_start_matches('/'));
@@ -541,6 +620,7 @@ mod tests {
             chrome: bridge.chrome.clone(),
             shutdown: None,
             ui_seen: None,
+            bootstrap_nonce: Arc::new(Mutex::new(None)),
         };
         let mut paths = vec![
             "/assets/not-embedded.js".to_string(),
@@ -581,22 +661,33 @@ mod tests {
     #[tokio::test]
     async fn local_index_is_not_cached_and_sets_no_cookie() {
         let bridge = DesktopBridge::for_tests();
-        let state = UiRouterState {
-            gateway: bridge.state.clone(),
-            ui: bridge.ui.clone(),
-            chrome: bridge.chrome.clone(),
-            shutdown: None,
-            ui_seen: None,
-        };
         for host in ["127.0.0.1:18787", "localhost:1420", "[::1]:43210"] {
             for origin in [None, Some(format!("http://{host}"))] {
+                let state = UiRouterState {
+                    gateway: bridge.state.clone(),
+                    ui: bridge.ui.clone(),
+                    chrome: bridge.chrome.clone(),
+                    shutdown: None,
+                    ui_seen: None,
+                    bootstrap_nonce: Arc::new(Mutex::new(Some("one-time-boot-nonce".into()))),
+                };
                 let mut headers = HeaderMap::new();
                 headers.insert(header::HOST, host.parse().unwrap());
                 if let Some(origin) = origin {
                     headers.insert(header::ORIGIN, origin.parse().unwrap());
                     headers.insert("sec-fetch-site", "same-origin".parse().unwrap());
                 }
-                let response = serve_index(State(state.clone()), headers).await;
+                let plain = serve_index(State(state.clone()), "/".parse().unwrap(), headers.clone()).await;
+                assert_eq!(plain.status(), StatusCode::OK, "{host}");
+                let plain_body = to_bytes(plain.into_body(), usize::MAX).await.unwrap();
+                assert!(!String::from_utf8_lossy(&plain_body).contains("__HIDE_GO_TOKEN__"));
+
+                let response = serve_index(
+                    State(state.clone()),
+                    "/?bootstrap=one-time-boot-nonce".parse().unwrap(),
+                    headers.clone(),
+                )
+                .await;
                 assert_eq!(response.status(), StatusCode::OK, "{host}");
                 assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
                 assert_eq!(response.headers()[header::CONTENT_TYPE], "text/html; charset=utf-8");
@@ -617,6 +708,15 @@ mod tests {
                     body.as_ref(),
                     render_index_html(&bridge.ui, state.chrome.as_ref(), state.gateway.admin_token(), nonce).as_bytes()
                 );
+
+                let replay = serve_index(
+                    State(state.clone()),
+                    "/?bootstrap=one-time-boot-nonce".parse().unwrap(),
+                    headers,
+                )
+                .await;
+                let replay_body = to_bytes(replay.into_body(), usize::MAX).await.unwrap();
+                assert!(!String::from_utf8_lossy(&replay_body).contains("__HIDE_GO_TOKEN__"));
             }
         }
     }
@@ -630,6 +730,7 @@ mod tests {
             chrome: Arc::new(HeadlessChromeHost),
             shutdown: None,
             ui_seen: None,
+            bootstrap_nonce: Arc::new(Mutex::new(Some("nonce-unused".into()))),
         };
         let cases = [
             (None, None),
@@ -654,7 +755,12 @@ mod tests {
                 if let Some(fetch_site) = fetch_site {
                     headers.insert("sec-fetch-site", fetch_site.parse().unwrap());
                 }
-                let response = serve_index(State(state.clone()), headers).await;
+                let response = serve_index(
+                    State(state.clone()),
+                    "/?bootstrap=nonce-unused".parse().unwrap(),
+                    headers,
+                )
+                .await;
                 assert_eq!(
                     response.status(),
                     StatusCode::FORBIDDEN,
@@ -676,6 +782,7 @@ mod tests {
             chrome: bridge.chrome.clone(),
             shutdown: Some(Arc::new(Notify::new())),
             ui_seen: None,
+            bootstrap_nonce: Arc::new(Mutex::new(None)),
         };
         let mut no_tok = HeaderMap::new();
         no_tok.insert(header::HOST, "127.0.0.1:18787".parse().unwrap());

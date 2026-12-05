@@ -136,13 +136,24 @@ impl ChromeHost for HeadlessChromeHost {
 
     fn detect_system_locale(&self) -> &'static str {
         for key in ["HIDE_GO_LANG", "LC_ALL", "LC_MESSAGES", "LANGUAGE", "LANG"] {
-            if let Ok(raw) = std::env::var(key) {
-                if let Some(first) = raw.split(':').find(|p| !p.trim().is_empty()) {
-                    let base = first.split(['.', '@']).next().unwrap_or(first).trim();
-                    if !base.eq_ignore_ascii_case("C") && !base.eq_ignore_ascii_case("POSIX") {
-                        return normalize_locale_tag(first);
-                    }
+            let Ok(raw) = std::env::var(key) else {
+                continue;
+            };
+            let parts: Vec<&str> = if key == "LANGUAGE" {
+                raw.split(':').collect()
+            } else {
+                vec![raw.as_str()]
+            };
+            for part in parts {
+                let cleaned = part.trim();
+                if cleaned.is_empty() {
+                    continue;
                 }
+                let base = cleaned.split(['.', '@']).next().unwrap_or(cleaned).trim();
+                if base.eq_ignore_ascii_case("C") || base.eq_ignore_ascii_case("POSIX") {
+                    continue;
+                }
+                return normalize_locale_tag(cleaned);
             }
         }
         "en"
@@ -177,6 +188,10 @@ pub fn generate_csp_nonce() -> String {
 
 pub fn is_reparse_or_symlink(path: &Path) -> bool {
     hide_launcher::is_reparse_or_symlink(path)
+}
+
+pub fn harden_process_dll_search_path() {
+    hide_launcher::harden_process_dll_search_path();
 }
 
 pub fn create_private_temp_dir(prefix: &str) -> std::io::Result<PathBuf> {

@@ -180,17 +180,97 @@ fn current_exe_dir() -> Result<PathBuf, String> {
         .ok_or_else(|| "Current executable has no parent directory".to_string())
 }
 
+/// Restrict the Windows process DLL search path to System32 so implicit or delay-loaded
+/// OS/COM/Shell libraries never resolve from untrusted launch directories such as Downloads.
+pub fn harden_process_dll_search_path() {
+    #[cfg(windows)]
+    {
+        const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn SetDefaultDllDirectories(directory_flags: u32) -> i32;
+            fn SetDllDirectoryW(lp_path_name: *const u16) -> i32;
+        }
+        // SAFETY: `SetDefaultDllDirectories` takes a bitmask flag; fallback passes a NUL-terminated empty UTF-16 string.
+        unsafe {
+            if SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) == 0 {
+                let empty: [u16; 1] = [0];
+                let _ = SetDllDirectoryW(empty.as_ptr());
+            }
+        }
+    }
+}
+
+fn detect_launcher_is_chinese() -> bool {
+    for key in ["HIDE_GO_LANG", "LC_ALL", "LC_MESSAGES", "LANGUAGE", "LANG"] {
+        let Ok(raw) = std::env::var(key) else {
+            continue;
+        };
+        let parts: Vec<&str> = if key == "LANGUAGE" {
+            raw.split(':').collect()
+        } else {
+            vec![raw.as_str()]
+        };
+        for part in parts {
+            let cleaned = part.trim();
+            if cleaned.is_empty() {
+                continue;
+            }
+            let base = cleaned.split(['.', '@']).next().unwrap_or(cleaned).trim();
+            if base.eq_ignore_ascii_case("C") || base.eq_ignore_ascii_case("POSIX") {
+                continue;
+            }
+            return base.len() >= 2
+                && base.as_bytes()[..2].eq_ignore_ascii_case(b"zh")
+                && base.as_bytes().get(2).is_none_or(|b| !b.is_ascii_alphanumeric());
+        }
+    }
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetUserDefaultUILanguage() -> u16;
+        }
+        // SAFETY: `GetUserDefaultUILanguage` takes no parameters and returns a LANGID.
+        (unsafe { GetUserDefaultUILanguage() } & 0x03ff) == 0x04
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 fn load_library(path: &Path) -> Result<Library, String> {
-    // SAFETY: `path` was verified to be an existing regular non-symlink library owned beside the launcher.
-    unsafe { Library::new(path) }.map_err(|e| format!("Failed to load runtime library {}: {e}", path.display()))
+    #[cfg(windows)]
+    {
+        use libloading::os::windows::Library as WinLibrary;
+        const LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR: u32 = 0x0000_0100;
+        const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+        let flags = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32;
+        // SAFETY: `path` was verified to be an existing regular non-symlink library owned beside the launcher.
+        unsafe { WinLibrary::load_with_flags(path, flags) }
+            .map(Library::from)
+            .map_err(|e| format!("Failed to load runtime library {}: {e}", path.display()))
+    }
+    #[cfg(not(windows))]
+    {
+        // SAFETY: `path` was verified to be an existing regular non-symlink library owned beside the launcher.
+        unsafe { Library::new(path) }.map_err(|e| format!("Failed to load runtime library {}: {e}", path.display()))
+    }
 }
 
 /// Load `hide_chrome` and `hide_engine` from the executable directory and invoke a GUI engine entry symbol.
 pub fn launch_gui_entry(symbol: &[u8]) -> i32 {
+    harden_process_dll_search_path();
     match try_launch_gui_entry(symbol) {
         Ok(code) => code,
         Err(err) => {
-            show_fatal_launcher_error("Hide-Go 启动失败 / Startup Failed", &err);
+            let title = if detect_launcher_is_chinese() {
+                "Hide-Go 启动失败"
+            } else {
+                "Hide-Go Startup Failed"
+            };
+            show_fatal_launcher_error(title, &err);
             1
         }
     }
@@ -268,6 +348,7 @@ fn try_launch_gui_entry(symbol: &[u8]) -> Result<i32, String> {
 
 /// Load `hide_engine` only (without GUI/WebView dependencies) and invoke a headless daemon entrypoint.
 pub fn launch_daemon_entry(symbol: &[u8]) -> i32 {
+    harden_process_dll_search_path();
     match try_launch_daemon_entry(symbol) {
         Ok(code) => code,
         Err(err) => {
