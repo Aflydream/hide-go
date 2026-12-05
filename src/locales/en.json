@@ -432,7 +432,7 @@
   "policy.camouflageDesc": "Map identifiers and // comments using a consistent theme vocabulary",
   "policy.coverThemesAria": "Cover vocabulary theme",
   "policy.cipherTitle": "Keystream cipher layer",
-  "policy.cipherDesc": "Encode blocks as ⟦HIDE-CIPHER::…⟧ (unreadable to the model; round-trip only)",
+  "policy.cipherDesc": "Encode blocks as ⟦⠷⠩…⟧ (unreadable to the model; round-trip only)",
   "policy.cipherBadge": "Opaque to model",
   "policy.chaffTitle": "Codebase indexing chaff",
   "policy.chaffDesc": "Preserve JSON shape and size while replacing indexed code with decoys",

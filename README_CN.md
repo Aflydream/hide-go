@@ -105,7 +105,7 @@ pub fn compost_magnolia_canopy(
 
 * 🔤 **字符串字面量掩码（Strict Literal Masking，默认开启）**：把代码中引号包裹的字面量替换为短占位令牌（`lit_…`），响应返回时还原；自然语言提示词不受影响。
 * 🌱 **同构领域伪装（Isomorphic Camouflage，默认开启）**：内置 `植物园温室管理`、`公共图书馆编目`、`烘焙坊温控配方` 三套词库，结合运行时密钥与项目 Salt 将 snake_case / camelCase / PascalCase 复合标识符与 `//` / `# ` 注释映射到无关领域。普通英文单词和自然语言提示词保持原样，工具定义、调用 ID 与请求结构不加改写，请求始终是合法的 API 调用。
-* ⠿ **高熵盲文乱码（Cipher Garble，默认关闭）**：把载荷加密成 `⟦HIDE-CIPHER::⠷⠩⡬⡺⢵⣑⡬...⟧` 盲文点阵块，厂商侧的明文日志审计与正则爬虫只能看到乱码。代价是**模型自己也读不懂这段内容**，只适合需要原样回传、不需要模型理解的数据。
+* ⠿ **高熵盲文乱码（Cipher Garble，默认关闭）**：把载荷加密成 `⟦⠷⠩⡬⡺⢵⣑⡬...⟧` 盲文点阵块，厂商侧的明文日志审计与正则爬虫只能看到乱码。代价是**模型自己也读不懂这段内容**，只适合需要原样回传、不需要模型理解的数据。
 * 🎭 **静默遥测与索引投毒（Telemetry & Indexing Chaff，默认开启）**：遥测请求不再离开本机，网关直接返回成功响应；后台代码索引上传保留原有 JSON 结构与大致相当的体积，内容整段换成诱饵代码。识别只依据**请求路径**，`/v1/messages`、`/chat/completions` 这类推理接口永远不会被当成遥测拦截。
 
 ---
@@ -124,6 +124,7 @@ pub fn compost_magnolia_canopy(
 | **ZCode** | 选择性 HTTPS MITM（需安装信任根证书） | 托管环境脚本（`ZCODE_HTTP_PROXY` / `ZCODE_AGENT_CA_CERT` / `HTTPS_PROXY`） | 打开文件快照、自动补全上下文 |
 | **Grok Build** | `/grok-build` + 选择性 HTTPS MITM（需安装信任根证书） | 托管环境脚本（`GROK_XAI_API_BASE_URL` / `GROK_CLI_CHAT_PROXY_BASE_URL` / `HTTPS_PROXY`） | 构建源码打包传输、构建报错日志中的内网地址 |
 | **Antigravity** | 选择性 HTTPS MITM + gRPC/Protobuf + 可逆系统代理链（需安装信任根证书） | 可逆系统代理链（自动串接现有代理，退出/断开自动恢复）+ `Antigravity` `User/settings.json` + 托管环境脚本 | 多步规划与子智能体源码上传、gRPC/Protobuf 及 Gemini REST 载荷 |
+| **Pi** | 多提供商 Base URL 反代（`/pi/<provider>`）+ 选择性 HTTPS MITM | `~/.pi/agent/models.json`（支持 `PI_CODING_AGENT_DIR`，保留原有自定义上游）+ 托管环境脚本 | 多提供商代理对话、工具调用输出与工程代码文件 |
 
 <details>
 <summary><b>📋 点击展开：命令行一键接入示例（Bash / PowerShell）</b></summary>
@@ -244,7 +245,7 @@ hide-go/
 │   │   ├── restore.rs         # JSON 响应还原与工具调用凭据策略
 │   │   ├── sse_restorer.rs    # 按协议分通道的 SSE 流式还原器
 │   │   ├── stream_restorer.rs # 跨 Chunk 边界的滑动窗口文本还原器
-│   │   ├── harness.rs         # 7 款工具的识别、路由与脚本生成
+│   │   ├── harness.rs         # 8 款工具的识别、路由与脚本生成
 │   │   ├── harness_detect.rs  # 本机 AI 工具扫描、配置文件/环境变量自动接入与可逆回滚
 │   │   └── proxy.rs           # Axum 反向代理、管理 API、版本检查与离线模拟器
 │   └── tests/                 # 安全加固与回归测试

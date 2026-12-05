@@ -432,7 +432,7 @@
   "policy.camouflageDesc": "按命名风格映射标识符与 // 注释",
   "policy.coverThemesAria": "伪装词库",
   "policy.cipherTitle": "密钥流加密",
-  "policy.cipherDesc": "加密为 ⟦HIDE-CIPHER::…⟧（模型不可读，仅用于原样回传）",
+  "policy.cipherDesc": "加密为 ⟦⠷⠩…⟧（模型不可读，仅用于原样回传）",
   "policy.cipherBadge": "模型不可读",
   "policy.chaffTitle": "索引上传诱饵",
   "policy.chaffDesc": "保留 JSON 结构与长度，代码内容替换为诱饵",

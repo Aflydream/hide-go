@@ -105,7 +105,7 @@ You can mix and match these four sub-modes inside the All-Hide configuration pan
 
 * 🔤 **Strict Literal Masking** (on by default): Replaces quoted string literals in code with short reversible tokens (`lit_...`) and restores them on the way back. Natural-language prompts are left alone.
 * 🌱 **Isomorphic Camouflage** (on by default): Keys compound identifiers (snake_case, camelCase, PascalCase) and `//` / `# ` comments into one of three built-in cover vocabularies (`Botanical Garden`, `Library Catalog`, or `Bakery Recipe`) using the runtime HMAC key + project salt. Plain English words and prose keep their meaning, and tool definitions, call IDs and request structure stay byte-exact.
-* ⠿ **Cipher Garble** (off by default): Encrypts payload blocks into high-entropy Braille streams (`⟦HIDE-CIPHER::⠷⠩⡬⡺⢵⣑⡬...⟧`) so plaintext audit logs and regex scrapers on the vendor side only see gibberish. The cost is that **the model cannot read the content either**, so this only suits data that has to be echoed back verbatim rather than understood.
+* ⠿ **Cipher Garble** (off by default): Encrypts payload blocks into high-entropy Braille streams (`⟦⠷⠩⡬⡺⢵⣑⡬...⟧`) so plaintext audit logs and regex scrapers on the vendor side only see gibberish. The cost is that **the model cannot read the content either**, so this only suits data that has to be echoed back verbatim rather than understood.
 * 🎭 **Telemetry & Indexing Chaff** (on by default): Telemetry requests never leave your machine; the gateway answers them locally with a success response. Background code-indexing uploads keep their JSON shape and roughly their size, with every content string swapped for decoy code. Telemetry is recognised by **request path only**, so inference endpoints such as `/v1/messages` and `/chat/completions` are never intercepted.
 
 ---
@@ -124,6 +124,7 @@ Hide-Go scans your machine for installed AI coding tools (`PATH` binaries, stand
 | **ZCode** | Selective HTTPS MITM (requires Root CA trust) | Managed env script (`ZCODE_HTTP_PROXY`, `ZCODE_AGENT_CA_CERT`, `HTTPS_PROXY`) | Open buffer snapshots, completion context |
 | **Grok Build** | `/grok-build` + selective HTTPS MITM (requires Root CA trust) | Managed env script (`GROK_XAI_API_BASE_URL`, `GROK_CLI_CHAT_PROXY_BASE_URL`, `HTTPS_PROXY`) | Build context bundles, internal hostnames in compiler logs |
 | **Antigravity** | Selective HTTPS MITM + gRPC/Protobuf + reversible system proxy chain (requires Root CA trust) | Reversible Windows system proxy chain (chains existing proxy & restores on exit) + `Antigravity` `User/settings.json` + managed env script | Multi-step sub-agent workspace files, gRPC/Protobuf & Gemini REST prompts |
+| **Pi** | Multi-provider Base URL reverse proxy (`/pi/<provider>`) + selective HTTPS MITM | `~/.pi/agent/models.json` (`PI_CODING_AGENT_DIR` respected, chains custom provider upstreams) + managed env script | Multi-provider coding agent prompts, tool outputs, and repository files |
 
 <details>
 <summary><b>📋 One-line environment setup (Bash / Zsh / PowerShell)</b></summary>
@@ -243,7 +244,7 @@ hide-go/
 │   │   ├── restore.rs         # JSON response restoration and the tool-call secret policy
 │   │   ├── sse_restorer.rs    # Protocol-aware, per-channel SSE stream restorer
 │   │   ├── stream_restorer.rs # Sliding-window text restorer across arbitrary chunk splits
-│   │   ├── harness.rs         # Routing, profiles, and script generation for the 7 tools
+│   │   ├── harness.rs         # Routing, profiles, and script generation for the 8 tools
 │   │   ├── harness_detect.rs  # Local tool detection, reversible auto-connect, and config backups
 │   │   └── proxy.rs           # Axum reverse proxy, management API, update check, and offline simulator
 │   └── tests/                 # Regression and security hardening tests

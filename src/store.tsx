@@ -228,8 +228,10 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       setSaving(true);
       try {
         const saved = await api.saveConfig(next);
-        confirmedConfigRef.current = saved;
-        if (seq === saveSeq.current) setConfig(saved);
+        if (seq === saveSeq.current) {
+          confirmedConfigRef.current = saved;
+          setConfig(saved);
+        }
         void status.refresh().catch(() => {});
         toast.push({ tone: 'brand', title: successMessage ?? t('store.saved') });
         return true;

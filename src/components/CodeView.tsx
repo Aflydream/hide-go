@@ -17,7 +17,7 @@ const PLACEHOLDER_PATTERNS = [
   String.raw`[a-z0-9-]+\.db\.example:\d+`,
   String.raw`[a-z0-9-]+\.example\.internal`,
   String.raw`dev_member_\d+@sandbox\.example\.org`,
-  String.raw`⟦HIDE-CIPHER::[^⟧]*⟧`,
+  String.raw`⟦[\u2800-\u28FF]{2,}⟧`,
   String.raw`// \[(?:BotanicalSensor|CatalogIndex|OvenController)-\d+\][^\n"]*`,
 ];
 

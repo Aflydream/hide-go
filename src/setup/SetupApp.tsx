@@ -75,12 +75,31 @@ interface UninstallResponse {
   error?: string | null;
 }
 
+const SETUP_TOKEN_KEY = 'hg-setup-token';
+
 function takeSetupToken(): string {
+  const url = new URL(window.location.href);
+  if (url.searchParams.has('bootstrap')) {
+    url.searchParams.delete('bootstrap');
+    window.history.replaceState(null, '', url.toString());
+  }
   const injected = window.__HIDE_GO_SETUP_TOKEN__ ?? '';
   if (window.__HIDE_GO_SETUP_TOKEN__ !== undefined) {
     delete window.__HIDE_GO_SETUP_TOKEN__;
   }
-  return injected;
+  if (injected) {
+    try {
+      sessionStorage.setItem(SETUP_TOKEN_KEY, injected);
+    } catch {
+      /* sessionStorage unavailable */
+    }
+    return injected;
+  }
+  try {
+    return sessionStorage.getItem(SETUP_TOKEN_KEY) ?? '';
+  } catch {
+    return '';
+  }
 }
 
 const setupToken = takeSetupToken();

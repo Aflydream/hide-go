@@ -25,31 +25,47 @@ declare global {
   }
 }
 
-const TOKEN_KEY = 'hg-dev-token';
+const TOKEN_KEY = 'hg-session-token';
 
 /**
- * The desktop binary injects the management token into the page and deletes it immediately
- * on first read. During `npm run dev` it can also be passed once as `?token=…`; it is then
- * moved to sessionStorage and removed from the address bar so it does not linger in history.
+ * The desktop runtime injects the management token on initial bootstrap and removes it
+ * from `window` on first read, storing it in `sessionStorage` so reloads within the same
+ * window keep the session active. During `npm run dev`, `?token=…` is also accepted once.
  */
 function resolveToken(): string {
+  const url = new URL(window.location.href);
+  if (url.searchParams.has('bootstrap')) {
+    url.searchParams.delete('bootstrap');
+    window.history.replaceState(null, '', url.toString());
+  }
   const injected = window.__HIDE_GO_TOKEN__;
   if (injected) {
     delete window.__HIDE_GO_TOKEN__;
+    try {
+      sessionStorage.setItem(TOKEN_KEY, injected);
+    } catch {
+      /* sessionStorage unavailable */
+    }
     return injected;
   }
-  if (!import.meta.env.DEV) {
+  if (import.meta.env.DEV) {
+    const fromQuery = url.searchParams.get('token');
+    if (fromQuery) {
+      try {
+        sessionStorage.setItem(TOKEN_KEY, fromQuery);
+      } catch {
+        /* sessionStorage unavailable */
+      }
+      url.searchParams.delete('token');
+      window.history.replaceState(null, '', url.toString());
+      return fromQuery;
+    }
+  }
+  try {
+    return sessionStorage.getItem(TOKEN_KEY) ?? '';
+  } catch {
     return '';
   }
-  const url = new URL(window.location.href);
-  const fromQuery = url.searchParams.get('token');
-  if (fromQuery) {
-    sessionStorage.setItem(TOKEN_KEY, fromQuery);
-    url.searchParams.delete('token');
-    window.history.replaceState(null, '', url.toString());
-    return fromQuery;
-  }
-  return sessionStorage.getItem(TOKEN_KEY) ?? '';
 }
 
 const token = resolveToken();
