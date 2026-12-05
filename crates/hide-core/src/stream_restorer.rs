@@ -56,6 +56,11 @@ impl StreamRestorer {
         self.withheld
     }
 
+    /// True when the restorer currently holds buffered lookahead bytes awaiting more input.
+    pub fn has_pending(&self) -> bool {
+        !self.pending_buffer.is_empty()
+    }
+
     fn refresh(&mut self) {
         self.matcher = self.vault.matcher_for_scope(self.scope.as_deref());
     }
@@ -81,11 +86,7 @@ impl StreamRestorer {
                 // A word/digit-final token at the very end could still be the start of a longer
                 // identifier or number: wait for the next chunk.
                 let at_tail = pos + pair.token.len() == buf.len();
-                let word_final = pair
-                    .token
-                    .bytes()
-                    .last()
-                    .is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_');
+                let word_final = pair.token.chars().next_back().is_some_and(crate::vault::is_word_char);
                 if at_tail && word_final && rem.len() <= MAX_PENDING_BUFFER_BYTES {
                     break;
                 }
@@ -117,6 +118,7 @@ impl StreamRestorer {
         self.refresh();
         let remaining = std::mem::take(&mut self.pending_buffer);
         let (restored, count, withheld) = self.matcher.restore(&remaining, self.left, self.allow_secret);
+        self.left = remaining.chars().next_back().or(self.left);
         self.total_restored += count;
         self.withheld += withheld;
         (restored, self.total_restored)

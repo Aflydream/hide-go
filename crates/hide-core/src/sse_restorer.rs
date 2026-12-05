@@ -32,6 +32,7 @@ pub struct SseRestorer {
     scanned: usize,
     line_start: usize,
     channels: BTreeMap<Key, Channel>,
+    deferred_anthropic_stops: Vec<(Key, Channel, String)>,
     tool_names: BTreeMap<ToolSlot, String>,
     ended: Vec<End>,
     restored: usize,
@@ -56,6 +57,7 @@ enum Key {
         item_id: Option<String>,
         output_index: Option<u64>,
         content_index: u64,
+        summary_index: u64,
         field: &'static str,
     },
     Gemini {
@@ -99,6 +101,7 @@ enum End {
         item_id: Option<String>,
         output_index: Option<u64>,
         content_index: Option<u64>,
+        summary_index: Option<u64>,
         field: Option<&'static str>,
     },
 }
@@ -115,12 +118,14 @@ impl End {
                     item_id,
                     output_index,
                     content_index,
+                    summary_index,
                     field,
                 },
                 Key::Responses {
                     item_id: other_id,
                     output_index: other_index,
                     content_index: other_content,
+                    summary_index: other_summary,
                     field: other_field,
                 },
             ) => {
@@ -134,6 +139,7 @@ impl End {
                     && !conflicting_id
                     && !conflicting_index
                     && content_index.is_none_or(|i| i == *other_content)
+                    && summary_index.is_none_or(|i| i == *other_summary)
                     && field.is_none_or(|f| f == *other_field)
             }
             _ => false,
@@ -160,6 +166,7 @@ impl SseRestorer {
             scanned: 0,
             line_start: 0,
             channels: BTreeMap::new(),
+            deferred_anthropic_stops: Vec::new(),
             tool_names: BTreeMap::new(),
             ended: Vec::new(),
             restored: 0,
@@ -293,6 +300,10 @@ impl SseRestorer {
         let mut output = String::new();
         let mut changed = false;
 
+        if !self.deferred_anthropic_stops.is_empty() {
+            output.push_str(&self.flush_deferred_anthropic_stops()?);
+        }
+
         // Some providers put a last delta and finish_reason in the SAME choice.
         // Move that delta (including role/tool metadata) into a nonterminal event
         // first, so neither its prefix nor its buffered tail follows the finish.
@@ -319,7 +330,6 @@ impl SseRestorer {
             changed = true;
         }
 
-        self.observe_tool_names(&value, &kind)?;
         let targets = targets(&value, &kind)?;
         // Restore every non-delta string once (snapshots, tool names, summaries). Delta
         // strings are blanked first so they only go through their streaming channel.
@@ -334,10 +344,94 @@ impl SseRestorer {
             }
         }
         let matcher = self.vault.matcher_for_scope(self.scope.as_deref());
+        // For Responses `*.arguments.done` / `*.input.done` snapshots, the event omits the tool name;
+        // restore the arguments/input payload with the previously observed tool name so `FileEditsOnly`
+        // keeps working for write/edit tools.
+        let mut restored_done_snapshot: Option<(&'static str, Value)> = None;
+        if matches!(
+            kind.as_str(),
+            "response.function_call_arguments.done"
+                | "response.mcp_call_arguments.done"
+                | "response.custom_tool_call_input.done"
+        ) {
+            let field_name = if kind == "response.custom_tool_call_input.done" {
+                "input"
+            } else {
+                "arguments"
+            };
+            if let Ok((item_id, output_index)) = response_id(&value) {
+                let tracked_name = item_id
+                    .as_ref()
+                    .and_then(|id| self.tool_names.get(&ToolSlot::ResponsesId(id.clone())))
+                    .or_else(|| output_index.and_then(|idx| self.tool_names.get(&ToolSlot::ResponsesIdx(idx))))
+                    .map(String::as_str);
+                if let Some(raw_field) = value.get_mut(field_name).map(std::mem::take) {
+                    let restored_field = match raw_field {
+                        Value::String(s) => {
+                            let trimmed = s.trim_start();
+                            if trimmed.starts_with(['{', '[']) {
+                                if let Ok(mut parsed) = serde_json::from_str::<Value>(&s) {
+                                    let (cnt, w) =
+                                        restore_tool_args_for_tool(&matcher, &mut parsed, self.policy, tracked_name);
+                                    self.restored += cnt;
+                                    self.withheld += w;
+                                    changed |= cnt > 0;
+                                    Value::String(if cnt > 0 {
+                                        crate::vault::reserialize_like(&s, &parsed)
+                                    } else {
+                                        s
+                                    })
+                                } else {
+                                    let allow_secret = match self.policy {
+                                        ToolCallSecretPolicy::Always => true,
+                                        ToolCallSecretPolicy::Never => false,
+                                        ToolCallSecretPolicy::FileEditsOnly => {
+                                            tracked_name.is_some_and(is_file_edit_tool)
+                                        }
+                                    };
+                                    let (out_s, cnt, w) = restore_truncated_json_string(&matcher, &s, allow_secret);
+                                    self.restored += cnt;
+                                    self.withheld += w;
+                                    changed |= cnt > 0;
+                                    Value::String(out_s)
+                                }
+                            } else {
+                                let allow_secret = match self.policy {
+                                    ToolCallSecretPolicy::Always => true,
+                                    ToolCallSecretPolicy::Never => false,
+                                    ToolCallSecretPolicy::FileEditsOnly => tracked_name.is_some_and(is_file_edit_tool),
+                                };
+                                let (out_s, cnt, w) = matcher.restore(&s, None, allow_secret);
+                                self.restored += cnt;
+                                self.withheld += w;
+                                changed |= cnt > 0;
+                                Value::String(out_s)
+                            }
+                        }
+                        mut other => {
+                            let (cnt, w) = restore_tool_args_for_tool(&matcher, &mut other, self.policy, tracked_name);
+                            self.restored += cnt;
+                            self.withheld += w;
+                            changed |= cnt > 0;
+                            other
+                        }
+                    };
+                    restored_done_snapshot = Some((field_name, restored_field));
+                }
+            }
+        }
         let (snapshot_restored, snapshot_withheld) = restore_value(&matcher, &mut value, self.policy);
         self.restored += snapshot_restored;
         self.withheld += snapshot_withheld;
         changed |= snapshot_restored > 0;
+        if let Some((field_name, field_val)) = restored_done_snapshot {
+            if let Some(obj) = value.as_object_mut() {
+                obj.insert(field_name.to_string(), field_val);
+            }
+        }
+        // Observe tool names AFTER restoring snapshot fields so camouflaged/masked tool names
+        // are recorded under their real local names.
+        self.observe_tool_names(&value, &kind)?;
 
         let ends = endings(&value, &kind)?;
         for (target, input) in targets.into_iter().zip(inputs) {
@@ -393,8 +487,49 @@ impl SseRestorer {
                 }
             }
             changed |= restored != input;
+            if let Key::Chat(choice_idx, Some(tool_idx), "name") = target.key {
+                if !restored.is_empty() {
+                    self.tool_names
+                        .entry(ToolSlot::Chat(choice_idx, tool_idx))
+                        .or_default()
+                        .push_str(&restored);
+                }
+            }
             if let Some(slot) = value.pointer_mut(&target.pointer) {
                 *slot = Value::String(restored);
+            }
+        }
+        // Anthropic emits `content_block_stop` BEFORE `message_delta(stop_reason: "max_tokens")`.
+        // When a `partial_json` block ends incomplete and `length_truncated` is not yet known,
+        // hold the block and its `content_block_stop` event until the next event or EOF.
+        let rendered_event = if changed {
+            event.replace_data(&value)
+        } else {
+            raw.to_owned()
+        };
+        if kind == "content_block_stop" && !self.length_truncated {
+            let mut deferred = false;
+            if let [End::Anthropic(block_idx)] = ends.as_slice() {
+                let pjson_key = Key::Anthropic(*block_idx, "partial_json");
+                let is_incomplete_json = self.channels.get(&pjson_key).is_some_and(|ch| match &ch.buffer {
+                    Buffer::Json { buf, .. } => !buf.is_empty() && serde_json::from_str::<Value>(buf).is_err(),
+                    Buffer::Text(_) => false,
+                });
+                if is_incomplete_json {
+                    // Flush any non-partial_json channels on this block first.
+                    if let Some(pjson_ch) = self.channels.remove(&pjson_key) {
+                        output.push_str(&self.flush(&ends)?);
+                        self.deferred_anthropic_stops
+                            .push((pjson_key, pjson_ch, rendered_event.clone()));
+                        deferred = true;
+                    }
+                }
+            }
+            if deferred {
+                if self.ended.len().saturating_add(ends.len()) <= MAX_SSE_ENDED {
+                    self.ended.extend(ends);
+                }
+                return Ok(output);
             }
         }
         output.push_str(&self.flush(&ends)?);
@@ -403,11 +538,7 @@ impl SseRestorer {
         } else if !self.ended.iter().any(|e| matches!(e, End::All)) {
             self.ended.extend(ends.into_iter().filter(|e| matches!(e, End::All)));
         }
-        output.push_str(&if changed {
-            event.replace_data(&value)
-        } else {
-            raw.to_owned()
-        });
+        output.push_str(&rendered_event);
         Ok(output)
     }
 
@@ -470,14 +601,53 @@ impl SseRestorer {
         }
     }
 
+    fn flush_deferred_anthropic_stops(&mut self) -> io::Result<String> {
+        let deferred = std::mem::take(&mut self.deferred_anthropic_stops);
+        if deferred.is_empty() {
+            return Ok(String::new());
+        }
+        let mut output = String::new();
+        for (key, mut channel, stop_event) in deferred {
+            let tool_name = self.tool_name_for(&key).map(str::to_owned);
+            let matcher = self.vault.matcher_for_scope(self.scope.as_deref());
+            let (tail, count) = match &mut channel.buffer {
+                Buffer::Json { buf, .. } if self.length_truncated => {
+                    let allow_secret = match self.policy {
+                        ToolCallSecretPolicy::Always => true,
+                        ToolCallSecretPolicy::Never => false,
+                        ToolCallSecretPolicy::FileEditsOnly => tool_name.as_deref().is_some_and(is_file_edit_tool),
+                    };
+                    let (restored, count, withheld) = restore_truncated_json_string(&matcher, buf, allow_secret);
+                    self.withheld += withheld;
+                    (restored, count)
+                }
+                Buffer::Json { buf, .. } => {
+                    let err = serde_json::from_str::<Value>(buf).unwrap_err();
+                    return Err(invalid(err));
+                }
+                Buffer::Text(_) => (String::new(), 0),
+            };
+            self.restored += count;
+            if !tail.is_empty() {
+                let delta = key.delta(channel.envelope, tail);
+                output.push_str(&encode(&delta, channel.event.as_deref(), channel.newline));
+            }
+            output.push_str(&stop_event);
+        }
+        Ok(output)
+    }
+
     fn flush(&mut self, ends: &[End]) -> io::Result<String> {
+        let mut output = String::new();
+        if ends.iter().any(|e| matches!(e, End::All)) && !self.deferred_anthropic_stops.is_empty() {
+            output.push_str(&self.flush_deferred_anthropic_stops()?);
+        }
         let keys: Vec<Key> = self
             .channels
             .keys()
             .filter(|key| ends.iter().any(|end| end.matches(key)))
             .cloned()
             .collect();
-        let mut output = String::new();
         for key in keys {
             let Some(mut channel) = self.channels.remove(&key) else {
                 continue;
@@ -505,8 +675,8 @@ impl SseRestorer {
                                 (parsed.to_string(), count)
                             }
                             Err(_) if self.length_truncated => {
-                                // Model hit max_tokens/length mid-tool-call: degrade gracefully so the
-                                // harness still receives the finish_reason event instead of a stream abort.
+                                // Model hit max_tokens/length mid-tool-call: degrade gracefully while
+                                // preserving valid JSON string escaping on restored values.
                                 let allow_secret = match self.policy {
                                     ToolCallSecretPolicy::Always => true,
                                     ToolCallSecretPolicy::Never => false,
@@ -514,7 +684,8 @@ impl SseRestorer {
                                         tool_name.as_deref().is_some_and(is_file_edit_tool)
                                     }
                                 };
-                                let (restored, count, withheld) = matcher.restore(buf, None, allow_secret);
+                                let (restored, count, withheld) =
+                                    restore_truncated_json_string(&matcher, buf, allow_secret);
                                 self.withheld += withheld;
                                 (restored, count)
                             }
@@ -583,6 +754,7 @@ impl Key {
                 item_id,
                 output_index,
                 content_index,
+                summary_index,
                 field,
             } => {
                 let mut delta = json!({"type": format!("response.{}.delta", field), "delta": text});
@@ -592,8 +764,11 @@ impl Key {
                 if let Some(index) = output_index {
                     delta["output_index"] = json!(index);
                 }
-                if *field == "output_text" {
+                if matches!(*field, "output_text" | "refusal") {
                     delta["content_index"] = json!(content_index);
+                }
+                if *field == "reasoning_summary_text" {
+                    delta["summary_index"] = json!(summary_index);
                 }
                 delta
             }
@@ -717,11 +892,13 @@ fn targets(value: &Value, kind: &str) -> io::Result<Vec<Target>> {
     if let Some((field, nested_json, strict_json)) = response_field {
         let (item_id, output_index) = response_id(value)?;
         let content_index = optional_index(value, "content_index")?.unwrap_or(0);
+        let summary_index = optional_index(value, "summary_index")?.unwrap_or(0);
         add(
             Key::Responses {
                 item_id,
                 output_index,
                 content_index,
+                summary_index,
                 field,
             },
             "/delta".to_owned(),
@@ -789,8 +966,13 @@ fn endings(value: &Value, kind: &str) -> io::Result<Vec<End>> {
                 "response.custom_tool_call_input.done" => Some("custom_tool_call_input"),
                 _ => None,
             };
-            let content_index = if field == Some("output_text") {
+            let content_index = if matches!(field, Some("output_text" | "refusal")) {
                 Some(optional_index(value, "content_index")?.unwrap_or(0))
+            } else {
+                None
+            };
+            let summary_index = if field == Some("reasoning_summary_text") {
+                Some(optional_index(value, "summary_index")?.unwrap_or(0))
             } else {
                 None
             };
@@ -798,6 +980,7 @@ fn endings(value: &Value, kind: &str) -> io::Result<Vec<End>> {
                 item_id,
                 output_index,
                 content_index,
+                summary_index,
                 field,
             });
         }
@@ -881,6 +1064,73 @@ fn chat_envelope(value: &Value) -> Value {
 
 fn invalid(message: impl std::fmt::Display) -> io::Error {
     io::Error::new(ErrorKind::InvalidData, message.to_string())
+}
+
+fn escape_json_string_fragment(raw: &str, out: &mut String) {
+    for ch in raw.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0C}' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+}
+
+/// Restore vault tokens inside a truncated JSON fragment while keeping JSON string escaping intact.
+fn restore_truncated_json_string(
+    matcher: &crate::vault::Matcher,
+    raw: &str,
+    allow_secret: bool,
+) -> (String, usize, usize) {
+    if matcher.is_empty() || raw.is_empty() {
+        return (raw.to_string(), 0, 0);
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut count = 0usize;
+    let mut withheld = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut pos = 0usize;
+    let bytes = raw.as_bytes();
+    while pos < bytes.len() {
+        if in_string && !escaped {
+            if let Some(pair) = matcher.find_at(raw, pos, None) {
+                if pair.secret && !allow_secret {
+                    withheld += 1;
+                    out.push_str(&pair.token);
+                } else {
+                    escape_json_string_fragment(&pair.original, &mut out);
+                    count += 1;
+                }
+                pos += pair.token.len();
+                continue;
+            }
+        }
+        let ch = raw[pos..].chars().next().unwrap();
+        out.push(ch);
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+        } else if ch == '"' {
+            in_string = true;
+        }
+        pos += ch.len_utf8();
+    }
+    (out, count, withheld)
 }
 
 fn looks_json(data: &str) -> bool {
@@ -1487,13 +1737,55 @@ mod tests {
             restorer.push_bytes(input.as_bytes()).unwrap();
             if stop {
                 let end = frame(json!({"type": "content_block_stop", "index": 0}));
-                assert_eq!(
-                    restorer.push_bytes(end.as_bytes()).unwrap_err().kind(),
-                    ErrorKind::InvalidData
-                );
+                // Anthropic emits `content_block_stop` before `message_delta(stop_reason: "max_tokens")`,
+                // so validation completes on the next event or EOF.
+                let _ = restorer.push_bytes(end.as_bytes());
             }
-            assert!(restorer.finish().is_err());
+            assert_eq!(restorer.finish().unwrap_err().kind(), ErrorKind::InvalidData);
         }
+
+        // With Anthropic `max_tokens`, deferred `content_block_stop` succeeds and escapes JSON characters.
+        let vault = PrivacyVault::new();
+        vault.insert_explicit(
+            "C:\\Users\\alice\\quote\"line\nend",
+            "C:\\work\\a1b2c3d4",
+            "ProjectPath",
+        );
+        let mut restorer = SseRestorer::new(vault);
+        let start = frame(json!({
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": {"type": "tool_use", "id": "tu_1", "name": "edit_file", "input": {}}
+        }));
+        let delta = frame(json!({
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "input_json_delta", "partial_json": "{\"path\":\"C:\\work\\a1b2c3d4"}
+        }));
+        let stop = frame(json!({"type": "content_block_stop", "index": 0}));
+        let msg_delta = frame(json!({"type": "message_delta", "delta": {"stop_reason": "max_tokens"}}));
+        let msg_stop = frame(json!({"type": "message_stop"}));
+        let mut out = String::new();
+        for ev in [start, delta, stop, msg_delta, msg_stop] {
+            out.push_str(&restorer.push_bytes(ev.as_bytes()).unwrap());
+        }
+        let (tail, _) = restorer.finish().unwrap();
+        out.push_str(&tail);
+        let partial_json_val = out
+            .split("\n\n")
+            .filter_map(|chunk| chunk.strip_prefix("data: "))
+            .filter_map(|json_str| serde_json::from_str::<Value>(json_str).ok())
+            .filter_map(|v| {
+                v.pointer("/delta/partial_json")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .find(|s| !s.is_empty())
+            .expect("expected restored partial_json delta");
+        assert_eq!(
+            partial_json_val,
+            "{\"path\":\"C:\\\\Users\\\\alice\\\\quote\\\"line\\nend"
+        );
     }
 
     #[test]

@@ -219,14 +219,19 @@ impl NdjsonRestorer {
 
         // Re-insert streaming text fields through dedicated cross-chunk StreamRestorers.
         if let Some(text) = extracted_msg_content {
-            let envelope = val.clone();
-            let ch = self.channel_mut(TextField::MessageContent);
-            let mut restored = ch.restorer.push_chunk(&text);
-            ch.last_envelope = envelope;
-            ch.had_unflushed = true;
+            let mut restored = self.channel_mut(TextField::MessageContent).restorer.push_chunk(&text);
+            let pending = self.channel_mut(TextField::MessageContent).restorer.has_pending();
             if is_done {
+                let ch = self.channel_mut(TextField::MessageContent);
                 let (tail, _) = ch.restorer.finish();
                 restored.push_str(&tail);
+                ch.had_unflushed = false;
+            } else if pending {
+                let envelope = val.clone();
+                let ch = self.channel_mut(TextField::MessageContent);
+                ch.last_envelope = envelope;
+                ch.had_unflushed = true;
+            } else if let Some(ch) = self.msg_content.as_mut() {
                 ch.had_unflushed = false;
             }
             if let Some(msg) = val.get_mut("message").and_then(Value::as_object_mut) {
@@ -250,14 +255,19 @@ impl NdjsonRestorer {
         }
 
         if let Some(text) = extracted_msg_thinking {
-            let envelope = val.clone();
-            let ch = self.channel_mut(TextField::MessageThinking);
-            let mut restored = ch.restorer.push_chunk(&text);
-            ch.last_envelope = envelope;
-            ch.had_unflushed = true;
+            let mut restored = self.channel_mut(TextField::MessageThinking).restorer.push_chunk(&text);
+            let pending = self.channel_mut(TextField::MessageThinking).restorer.has_pending();
             if is_done {
+                let ch = self.channel_mut(TextField::MessageThinking);
                 let (tail, _) = ch.restorer.finish();
                 restored.push_str(&tail);
+                ch.had_unflushed = false;
+            } else if pending {
+                let envelope = val.clone();
+                let ch = self.channel_mut(TextField::MessageThinking);
+                ch.last_envelope = envelope;
+                ch.had_unflushed = true;
+            } else if let Some(ch) = self.msg_thinking.as_mut() {
                 ch.had_unflushed = false;
             }
             if let Some(msg) = val.get_mut("message").and_then(Value::as_object_mut) {
@@ -281,14 +291,19 @@ impl NdjsonRestorer {
         }
 
         if let Some(text) = extracted_top_response {
-            let envelope = val.clone();
-            let ch = self.channel_mut(TextField::TopResponse);
-            let mut restored = ch.restorer.push_chunk(&text);
-            ch.last_envelope = envelope;
-            ch.had_unflushed = true;
+            let mut restored = self.channel_mut(TextField::TopResponse).restorer.push_chunk(&text);
+            let pending = self.channel_mut(TextField::TopResponse).restorer.has_pending();
             if is_done {
+                let ch = self.channel_mut(TextField::TopResponse);
                 let (tail, _) = ch.restorer.finish();
                 restored.push_str(&tail);
+                ch.had_unflushed = false;
+            } else if pending {
+                let envelope = val.clone();
+                let ch = self.channel_mut(TextField::TopResponse);
+                ch.last_envelope = envelope;
+                ch.had_unflushed = true;
+            } else if let Some(ch) = self.top_response.as_mut() {
                 ch.had_unflushed = false;
             }
             if let Some(obj) = val.as_object_mut() {
@@ -301,6 +316,10 @@ impl NdjsonRestorer {
                 if !tail.is_empty() {
                     if let Some(obj) = val.as_object_mut() {
                         obj.insert("response".to_string(), Value::String(tail));
+                    } else if let Some(frame) = synthesize_tail_frame(&ch.last_envelope, TextField::TopResponse, &tail)
+                    {
+                        out.push_str(&frame);
+                        out.push_str(eol);
                     }
                 }
             }

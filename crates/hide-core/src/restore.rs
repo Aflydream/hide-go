@@ -108,11 +108,23 @@ pub fn restore_response(matcher: &Matcher, text: &str, policy: ToolCallSecretPol
     match serde_json::from_str::<Value>(text) {
         Ok(mut value) => {
             let mut n = 0usize;
+            let mut restored_slots: Vec<(usize, String, String)> = Vec::new();
             if let Value::Array(items) = &mut value {
-                n += restore_gemini_chunk_array(matcher, items);
+                let (gn, slots) = restore_gemini_chunk_array(matcher, items);
+                n += gn;
+                restored_slots = slots;
             }
             let (vn, w) = restore_value(matcher, &mut value, policy);
             n += vn;
+            if !restored_slots.is_empty() {
+                if let Value::Array(items) = &mut value {
+                    for (item_idx, ptr, restored_text) in restored_slots {
+                        if let Some(target) = items[item_idx].pointer_mut(&ptr) {
+                            *target = Value::String(restored_text);
+                        }
+                    }
+                }
+            }
             if n == 0 {
                 return (text.to_string(), 0, w);
             }
@@ -124,7 +136,9 @@ pub fn restore_response(matcher: &Matcher, text: &str, policy: ToolCallSecretPol
 
 /// Reassemble and restore placeholders split across adjacent elements of a non-SSE Gemini or
 /// Cloud Code streaming JSON array (`[{"response":{"candidates":[...]}}, ...]`).
-fn restore_gemini_chunk_array(matcher: &Matcher, items: &mut [Value]) -> usize {
+/// Returns `(restored_count, restored_slots)` where already-restored text slots are temporarily
+/// blanked in `items` so a subsequent `restore_value` pass cannot double-restore them.
+fn restore_gemini_chunk_array(matcher: &Matcher, items: &mut [Value]) -> (usize, Vec<(usize, String, String)>) {
     use std::collections::BTreeMap;
 
     let mut groups: BTreeMap<(u64, u64, bool), Vec<(usize, String)>> = BTreeMap::new();
@@ -169,6 +183,7 @@ fn restore_gemini_chunk_array(matcher: &Matcher, items: &mut [Value]) -> usize {
     }
 
     let mut total_restored = 0usize;
+    let mut restored_slots: Vec<(usize, String, String)> = Vec::new();
     for slots in groups.values() {
         if slots.len() < 2 {
             continue;
@@ -184,12 +199,15 @@ fn restore_gemini_chunk_array(matcher: &Matcher, items: &mut [Value]) -> usize {
             total_restored += count;
             for (slot_pos, (item_idx, ptr)) in slots.iter().enumerate() {
                 if let Some(target) = items[*item_idx].pointer_mut(ptr) {
-                    *target = Value::String(if slot_pos == 0 { restored.clone() } else { String::new() });
+                    *target = Value::String(String::new());
+                    if slot_pos == 0 {
+                        restored_slots.push((*item_idx, ptr.clone(), restored.clone()));
+                    }
                 }
             }
         }
     }
-    total_restored
+    (total_restored, restored_slots)
 }
 
 /// Restore a parsed response document in place.
