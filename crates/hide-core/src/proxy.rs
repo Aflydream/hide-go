@@ -1,7 +1,8 @@
 use crate::all_hide::AllHideEngine;
 use crate::ca::{CaManager, RealCaTrustAdapter};
 use crate::coexistence::{
-    detect_external_redaction_in_request, inspect_coexistence, CoexistenceTracker, ConflictAlert, RuntimeHealthResponse,
+    detect_external_redaction_in_request, detect_external_redaction_in_text, inspect_coexistence, CoexistenceTracker,
+    ConflictAlert, RuntimeHealthResponse,
 };
 use crate::config::{
     HarnessKind, HideConfig, LeakFinding, PrivacyMode, TrafficAuditRecord, TrafficAuditSummary, TrafficCategory,
@@ -16,7 +17,7 @@ use crate::desensitizer::SemanticDesensitizer;
 use crate::harness::{detect_harness_and_category, is_inference_endpoint, HarnessProfile};
 use crate::harness_detect::{
     connect_all_detected_with_config_path, connect_harness_with_config_path, detect_all_harness_profiles,
-    disconnect_harness_with_config_path, parse_harness_slug,
+    disconnect_harness_with_config_path, extract_loopback_authority, is_valid_provider_slug, parse_harness_slug,
 };
 use crate::ndjson_restorer::NdjsonRestorer;
 use crate::protobuf::{
@@ -1144,8 +1145,7 @@ fn should_block_telemetry(category: TrafficCategory, path: &str, cfg: &HideConfi
         && !crate::audit::has_feature_flag_path(path, None)
         && match cfg.mode {
             PrivacyMode::AuditOnly => false,
-            PrivacyMode::AutoDesensitize => cfg.block_silent_telemetry,
-            PrivacyMode::AllHide => cfg.block_silent_telemetry || cfg.all_hide.enable_telemetry_chaff,
+            PrivacyMode::AutoDesensitize | PrivacyMode::AllHide => cfg.block_silent_telemetry,
         }
 }
 
@@ -1378,8 +1378,25 @@ pub fn build_router(state: GatewayState) -> Router {
         .route("/runtime/conflict/resolve", post(api_resolve_conflict))
         .route_layer(middleware::from_fn_with_state(state.clone(), require_admin_auth));
 
-    Router::new()
-        .nest("/api", api_router)
+    let mut router = Router::new().nest("/api", api_router);
+    for prefix in KNOWN_HARNESS_PREFIXES {
+        let p_bare = format!("/{prefix}");
+        let p_slash = format!("/{prefix}/");
+        router = router
+            .route(
+                &p_bare,
+                any(move |state, method, uri, headers, extensions, body| {
+                    proxy_harness_root_request(state, prefix, method, uri, headers, extensions, body)
+                }),
+            )
+            .route(
+                &p_slash,
+                any(move |state, method, uri, headers, extensions, body| {
+                    proxy_harness_root_request(state, prefix, method, uri, headers, extensions, body)
+                }),
+            );
+    }
+    router
         .route("/:harness/*rest", any(proxy_harness_request))
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY))
         .with_state(state)
@@ -2532,8 +2549,24 @@ async fn api_get_config(State(state): State<GatewayState>) -> Json<HideConfig> {
 }
 
 async fn api_update_config(State(state): State<GatewayState>, Json(mut next): Json<HideConfig>) -> Response {
-    if next.harness_upstreams.is_empty() {
-        next.harness_upstreams = state.config.read().harness_upstreams.clone();
+    let own_port = state.bound_port();
+    {
+        let current = state.config.read();
+        if next.harness_upstreams.is_empty() && !current.harness_upstreams.is_empty() {
+            next.harness_upstreams = current.harness_upstreams.clone();
+        }
+        // Keep loopback allowlist entries referenced by active chained harness upstreams intact.
+        for upstream_url in next.harness_upstreams.values() {
+            if let Some(authority) = extract_loopback_authority(upstream_url, own_port) {
+                if !next
+                    .allowed_loopback_proxy_targets
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(&authority))
+                {
+                    next.allowed_loopback_proxy_targets.push(authority);
+                }
+            }
+        }
     }
     match state.try_update_config(next) {
         Ok(cfg) => {
@@ -2946,11 +2979,21 @@ async fn api_simulate(State(state): State<GatewayState>, Json(req): Json<Simulat
     }
 }
 
-fn is_known_harness_prefix(prefix: &str) -> bool {
-    matches!(
-        prefix.to_ascii_lowercase().as_str(),
-        "claude-code" | "codex" | "antigravity" | "zcode" | "qoder" | "cursor" | "grok-build" | "pi"
-    )
+const KNOWN_HARNESS_PREFIXES: &[&str] = &[
+    "claude-code",
+    "codex",
+    "antigravity",
+    "zcode",
+    "qoder",
+    "cursor",
+    "grok-build",
+    "pi",
+];
+
+pub(crate) fn is_known_harness_prefix(prefix: &str) -> bool {
+    KNOWN_HARNESS_PREFIXES
+        .iter()
+        .any(|known| prefix.eq_ignore_ascii_case(known))
 }
 
 pub(crate) fn is_binary_rpc_content_type(ct: Option<&str>) -> bool {
@@ -3705,52 +3748,73 @@ fn join_upstream_url(upstream_base: &str, upstream_path: &str, query: Option<&st
     }
 }
 
-/// Resolve Pi provider-scoped sub-routes (`/pi/<provider>/...`) to `(provider_key, default_upstream, stripped_rest)`.
-fn resolve_pi_provider_subroute(rest: &str) -> Option<(&'static str, &'static str, &str)> {
+/// Resolve provider-scoped sub-routes (`/<harness>/<provider>/...`) to `(provider_key, default_upstream, stripped_rest)`.
+fn resolve_harness_provider_subroute<'a>(
+    harness_prefix: &str,
+    rest: &'a str,
+    cfg: &HideConfig,
+) -> Option<(String, Option<&'static str>, &'a str)> {
     let trimmed = rest.trim_start_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
     let (seg, tail) = match trimmed.split_once('/') {
         Some((s, t)) => (s, t),
         None => (trimmed, ""),
     };
-    let (provider, default_up) = match seg.to_ascii_lowercase().as_str() {
-        "anthropic" => ("anthropic", "https://api.anthropic.com"),
-        "openai" => ("openai", "https://api.openai.com"),
-        "google" => ("google", "https://generativelanguage.googleapis.com"),
-        "deepseek" => ("deepseek", "https://api.deepseek.com"),
-        "openrouter" => ("openrouter", "https://openrouter.ai/api"),
-        "xai" => ("xai", "https://api.x.ai"),
-        _ => return None,
-    };
-    Some((provider, default_up, tail))
+    let harness_l = harness_prefix.to_ascii_lowercase();
+    let seg_l = seg.to_ascii_lowercase();
+    if harness_l == "pi" {
+        if let Some((provider, default_up)) = match seg_l.as_str() {
+            "anthropic" => Some(("anthropic", "https://api.anthropic.com")),
+            "openai" => Some(("openai", "https://api.openai.com")),
+            "google" => Some(("google", "https://generativelanguage.googleapis.com")),
+            "deepseek" => Some(("deepseek", "https://api.deepseek.com")),
+            "openrouter" => Some(("openrouter", "https://openrouter.ai/api")),
+            "xai" => Some(("xai", "https://api.x.ai")),
+            _ => None,
+        } {
+            return Some((provider.to_string(), Some(default_up), tail));
+        }
+    }
+    if matches!(harness_l.as_str(), "pi" | "qoder" | "zcode")
+        && is_valid_provider_slug(&seg_l)
+        && cfg.harness_upstreams.contains_key(&format!("{harness_l}:{seg_l}"))
+    {
+        return Some((seg_l, None, tail));
+    }
+    None
 }
 
-/// Real reverse-proxy handler for `/:harness/*rest`:
-/// 1. Detects the Harness and TrafficCategory (path based).
-/// 2. Transforms the outbound payload according to `HideConfig` (CPU work off the async runtime).
-/// 3. Forwards to the upstream (`X-Hide-Go-Upstream` with admin token / `HIDE_GO_UPSTREAM_URL` / config override / vendor default).
-/// 4. Streams SSE or JSON responses back through the restorers.
-async fn proxy_harness_request(
-    State(state): State<GatewayState>,
-    Path((harness_prefix, rest)): Path<(String, String)>,
-    method: Method,
-    uri: Uri,
-    headers: HeaderMap,
-    extensions: axum::http::Extensions,
-    body: Bytes,
-) -> Response {
-    if !is_local_request(&headers, &uri) {
-        return StatusCode::FORBIDDEN.into_response();
-    }
-    let start = Instant::now();
-    let cfg = state.get_config();
-    let peer_addr = extensions.get::<ClientPeerAddr>().map(|a| a.0);
-    let client_attr = state.resolve_peer_attribution(peer_addr);
-    let full_path = format!("/{}/{}", harness_prefix, rest);
+pub(crate) struct ResolvedReverseProxyTarget {
+    pub harness: HarnessKind,
+    pub category: TrafficCategory,
+    pub full_path: String,
+    pub target_url: reqwest::Url,
+    pub allow_configured_loopback: bool,
+    pub allow_operator_private_upstream: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_reverse_proxy_target(
+    state: &GatewayState,
+    cfg: &HideConfig,
+    harness_prefix: &str,
+    rest: &str,
+    uri: &Uri,
+    headers: &HeaderMap,
+    text_preview: &str,
+    client_attr: Option<&ClientAttribution>,
+) -> Result<ResolvedReverseProxyTarget, (StatusCode, &'static str, &'static str)> {
+    let full_path = if rest.is_empty() {
+        format!("/{harness_prefix}/")
+    } else {
+        format!("/{harness_prefix}/{rest}")
+    };
     let ua = headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok());
-    let text_preview = std::str::from_utf8(&body).ok().unwrap_or("");
     let (mut harness, category) = detect_harness_and_category(&full_path, ua, text_preview);
     if harness == HarnessKind::Generic {
-        if let Some(h) = client_attr.as_ref().and_then(|c| c.harness) {
+        if let Some(h) = client_attr.and_then(|c| c.harness) {
             harness = h;
         }
     }
@@ -3761,27 +3825,24 @@ async fn proxy_harness_request(
         .or_else(|| headers.get("x-target-upstream"))
         .and_then(|v| v.to_str().ok())
         .map(|s| s.trim().trim_end_matches('/').to_string());
-    if header_upstream.is_some() && !is_admin_authenticated(&headers, state.admin_token()) {
-        return json_error(
+    if header_upstream.is_some() && !is_admin_authenticated(headers, state.admin_token()) {
+        return Err((
             StatusCode::FORBIDDEN,
             "forbidden_upstream_override",
             "upstream override headers require valid admin authentication",
-        );
+        ));
     }
     let env_upstream = std::env::var("HIDE_GO_UPSTREAM_URL")
         .ok()
         .filter(|s| !s.trim().is_empty())
         .map(|s| s.trim().trim_end_matches('/').to_string());
-    let pi_subroute = if harness == HarnessKind::Pi && harness_prefix.eq_ignore_ascii_case("pi") {
-        resolve_pi_provider_subroute(&rest)
-    } else {
-        None
-    };
-    let config_upstream = if let Some((provider_key, _, _)) = pi_subroute {
+    let harness_l = harness_prefix.to_ascii_lowercase();
+    let provider_subroute = resolve_harness_provider_subroute(harness_prefix, rest, cfg);
+    let config_upstream = if let Some((ref provider_key, _, _)) = provider_subroute {
         cfg.harness_upstreams
-            .get(&format!("pi:{provider_key}"))
+            .get(&format!("{harness_l}:{provider_key}"))
             .or_else(|| {
-                if provider_key == "anthropic" {
+                if harness_l == "pi" && provider_key == "anthropic" {
                     cfg.harness_upstreams.get("pi")
                 } else {
                     None
@@ -3802,84 +3863,156 @@ async fn proxy_harness_request(
             .filter(|s| !s.is_empty())
     };
     let from_operator_config = header_upstream.is_none() && (env_upstream.is_some() || config_upstream.is_some());
-    let default_upstream = pi_subroute
-        .map(|(_, up, _)| up)
+    let default_upstream = provider_subroute
+        .as_ref()
+        .and_then(|(_, up, _)| *up)
         .unwrap_or_else(|| GatewayState::default_upstream_for_harness(harness));
     let upstream_base = header_upstream
         .or(env_upstream)
         .or(config_upstream)
         .unwrap_or_else(|| default_upstream.to_string());
-    let upstream_path = if let Some((_, _, sub_tail)) = pi_subroute {
+    let upstream_path = if let Some((_, _, sub_tail)) = provider_subroute {
         format!("/{}", sub_tail.trim_start_matches('/'))
-    } else if is_known_harness_prefix(&harness_prefix) {
+    } else if is_known_harness_prefix(harness_prefix) {
         format!("/{}", rest.trim_start_matches('/'))
     } else {
         full_path.clone()
     };
     let target_url_str = join_upstream_url(&upstream_base, &upstream_path, uri.query());
     let Ok(target_url) = reqwest::Url::parse(&target_url_str) else {
-        let msg = "upstream URL is not valid";
-        state.push_record(build_record(RecordInput {
-            harness,
-            category,
-            method: method.to_string(),
-            endpoint: uri.path().to_string(),
-            mode: cfg.mode,
-            action_taken: "invalid_upstream".to_string(),
-            status: StatusCode::BAD_REQUEST.as_u16(),
-            start,
-            simulated: false,
-            local_request: "",
-            vendor_request: "",
-            vendor_response: "",
-            local_response: msg,
-            findings: Vec::new(),
-            restored_count: 0,
-            withheld_count: 0,
-            upstream_vendor: None,
-        }));
-        return json_error(StatusCode::BAD_REQUEST, "invalid_upstream", msg);
+        return Err((StatusCode::BAD_REQUEST, "invalid_upstream", "upstream URL is not valid"));
     };
     if !matches!(target_url.scheme(), "http" | "https")
         || !target_url.username().is_empty()
         || target_url.password().is_some()
         || target_url.fragment().is_some()
     {
-        let msg = "upstream URL must be plain http(s)";
-        state.push_record(build_record(RecordInput {
-            harness,
-            category,
-            method: method.to_string(),
-            endpoint: uri.path().to_string(),
-            mode: cfg.mode,
-            action_taken: "invalid_upstream".to_string(),
-            status: StatusCode::BAD_REQUEST.as_u16(),
-            start,
-            simulated: false,
-            local_request: "",
-            vendor_request: "",
-            vendor_response: "",
-            local_response: msg,
-            findings: Vec::new(),
-            restored_count: 0,
-            withheld_count: 0,
-            upstream_vendor: None,
-        }));
-        return json_error(StatusCode::BAD_REQUEST, "invalid_upstream", msg);
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "invalid_upstream",
+            "upstream URL must be plain http(s)",
+        ));
     }
+    Ok(ResolvedReverseProxyTarget {
+        harness,
+        category,
+        full_path,
+        target_url,
+        allow_configured_loopback: from_operator_config,
+        allow_operator_private_upstream: from_operator_config,
+    })
+}
+
+async fn proxy_harness_root_request(
+    State(state): State<GatewayState>,
+    harness_prefix: &'static str,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    extensions: axum::http::Extensions,
+    body: Bytes,
+) -> Response {
+    proxy_harness_request_inner(
+        state,
+        harness_prefix.to_string(),
+        String::new(),
+        method,
+        uri,
+        headers,
+        extensions,
+        body,
+    )
+    .await
+}
+
+/// Real reverse-proxy handler for `/:harness/*rest`:
+/// 1. Detects the Harness and TrafficCategory (path based).
+/// 2. Transforms the outbound payload according to `HideConfig` (CPU work off the async runtime).
+/// 3. Forwards to the upstream (`X-Hide-Go-Upstream` with admin token / `HIDE_GO_UPSTREAM_URL` / config override / vendor default).
+/// 4. Streams SSE or JSON responses back through the restorers.
+async fn proxy_harness_request(
+    State(state): State<GatewayState>,
+    Path((harness_prefix, rest)): Path<(String, String)>,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    extensions: axum::http::Extensions,
+    body: Bytes,
+) -> Response {
+    proxy_harness_request_inner(state, harness_prefix, rest, method, uri, headers, extensions, body).await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn proxy_harness_request_inner(
+    state: GatewayState,
+    harness_prefix: String,
+    rest: String,
+    method: Method,
+    uri: Uri,
+    headers: HeaderMap,
+    extensions: axum::http::Extensions,
+    body: Bytes,
+) -> Response {
+    if !is_local_request(&headers, &uri) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let start = Instant::now();
+    let cfg = state.get_config();
+    let peer_addr = extensions.get::<ClientPeerAddr>().map(|a| a.0);
+    let client_attr = state.resolve_peer_attribution(peer_addr);
+    let text_preview = std::str::from_utf8(&body).ok().unwrap_or("");
+    let resolved = match resolve_reverse_proxy_target(
+        &state,
+        &cfg,
+        &harness_prefix,
+        &rest,
+        &uri,
+        &headers,
+        text_preview,
+        client_attr.as_ref(),
+    ) {
+        Ok(r) => r,
+        Err((status, code, msg)) => {
+            if code == "invalid_upstream" {
+                let full_path = format!("/{harness_prefix}/{rest}");
+                let ua = headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok());
+                let (harness, category) = detect_harness_and_category(&full_path, ua, text_preview);
+                state.push_record(build_record(RecordInput {
+                    harness,
+                    category,
+                    method: method.to_string(),
+                    endpoint: uri.path().to_string(),
+                    mode: cfg.mode,
+                    action_taken: "invalid_upstream".to_string(),
+                    status: status.as_u16(),
+                    start,
+                    simulated: false,
+                    local_request: "",
+                    vendor_request: "",
+                    vendor_response: "",
+                    local_response: msg,
+                    findings: Vec::new(),
+                    restored_count: 0,
+                    withheld_count: 0,
+                    upstream_vendor: None,
+                }));
+            }
+            return json_error(status, code, msg);
+        }
+    };
 
     execute_proxy_forward(
         &state,
         ForwardContext {
-            harness,
-            category,
-            target_url,
+            harness: resolved.harness,
+            category: resolved.category,
+            target_url: resolved.target_url,
             endpoint_label: uri.path().to_string(),
-            telemetry_path: full_path,
+            telemetry_path: resolved.full_path,
             upstream_vendor: None,
             cfg,
-            allow_configured_loopback: from_operator_config,
-            allow_operator_private_upstream: from_operator_config,
+            allow_configured_loopback: resolved.allow_configured_loopback,
+            allow_operator_private_upstream: resolved.allow_operator_private_upstream,
             preserve_origin_headers: false,
             client_process: client_attr.as_ref().map(ClientAttribution::display_label),
             start,
@@ -3996,6 +4129,49 @@ async fn execute_proxy_forward(
     let is_loopback = allow_loopback && is_loopback_host_str(target_host);
     let (client, fallback_client) =
         state.resolve_http_clients(target_host, is_loopback, allow_operator_private_upstream);
+
+    // Peer gateway self-proof handshake (e.g. Magpie `GET <base>/?self=<nonce>`):
+    // forward untouched across all privacy modes so downstream local switchers verify reachability.
+    let is_peer_self_probe = method == Method::GET
+        && body.is_empty()
+        && is_loopback
+        && target_url.path() == "/"
+        && target_url.query_pairs().any(|(k, _)| k == "self");
+    if is_peer_self_probe {
+        let fwd_headers = upstream_request_headers(&headers, state.admin_token(), false);
+        return match send_upstream_with_fallback(
+            &client,
+            fallback_client.as_ref(),
+            method,
+            target_url,
+            fwd_headers,
+            body,
+            idle_timeout,
+        )
+        .await
+        {
+            Ok(Ok(resp)) => {
+                let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
+                let resp_headers = upstream_response_headers(resp.headers(), preserve_origin_headers);
+                match read_limited_upstream_bytes(resp, MAX_RESPONSE_BODY, idle_timeout).await {
+                    Ok(bytes) => {
+                        let mut out = Response::new(Body::from(bytes));
+                        *out.status_mut() = status;
+                        *out.headers_mut() = resp_headers;
+                        out
+                    }
+                    Err(err) => json_error(StatusCode::BAD_GATEWAY, "upstream_body_failed", err),
+                }
+            }
+            Ok(Err(err)) => json_error(StatusCode::BAD_GATEWAY, "upstream_connection_failed", err.to_string()),
+            Err(_) => json_error(
+                StatusCode::BAD_GATEWAY,
+                "upstream_timeout",
+                format!("upstream did not respond within {}s", idle_timeout.as_secs()),
+            ),
+        };
+    }
+
     let vault_scope = upstream_vendor
         .clone()
         .or_else(|| target_url.host_str().map(str::to_string));
@@ -4492,6 +4668,10 @@ async fn execute_proxy_forward(
                 )))
             }
         });
+        let downstream_conflict_ctx = (is_loopback && cfg.mode != PrivacyMode::AuditOnly).then(|| {
+            let host_label = req_host.clone().unwrap_or_else(|| "127.0.0.1".to_string());
+            (harness, format!("{host_label}:{target_port}"), endpoint_label.clone())
+        });
         let stream_state = ProxyStreamState {
             inner: Box::pin(upstream_resp.bytes_stream()),
             idle_timeout,
@@ -4504,6 +4684,7 @@ async fn execute_proxy_forward(
             state_for_log: state.clone(),
             record: Some(record_base(status.as_u16(), "", "", 0, 0, action_taken.clone())),
             action_taken,
+            downstream_conflict_ctx,
         };
         let out_stream = futures_util::stream::unfold(stream_state, |mut st| async move {
             if st.flushed {
@@ -4601,6 +4782,22 @@ async fn execute_proxy_forward(
             return json_error(StatusCode::BAD_GATEWAY, "upstream_body_failed", err);
         }
     };
+    if is_loopback && cfg.mode != PrivacyMode::AuditOnly {
+        if let Some(reason) =
+            detect_external_redaction_in_text(&vendor_raw, |slice| state.vault.has_any_token_in(slice))
+        {
+            let host_label = req_host.clone().unwrap_or_else(|| "127.0.0.1".to_string());
+            state.coexistence.record_live_conflict(ConflictAlert {
+                id: format!("live-payload:downstream:{}", harness.slug()),
+                source: "live-payload".to_string(),
+                peer_name: format!("{host_label}:{target_port}"),
+                pid: None,
+                port: Some(target_port),
+                detail: format!("{reason} ({endpoint_label})"),
+                can_stop_peer: false,
+            });
+        }
+    }
     let (restored, restored_count, withheld) = if cfg.mode == PrivacyMode::AuditOnly {
         (vendor_raw.clone(), 0, 0)
     } else {
@@ -5381,6 +5578,7 @@ struct ProxyStreamState<S> {
     state_for_log: GatewayState,
     record: Option<TrafficAuditRecord>,
     action_taken: String,
+    downstream_conflict_ctx: Option<(HarnessKind, String, String)>,
 }
 
 impl<S> ProxyStreamState<S> {
@@ -5402,8 +5600,25 @@ impl<S> ProxyStreamState<S> {
     fn finish_record(&mut self, failed: bool) {
         self.flushed = true;
         let Some(mut record) = self.record.take() else { return };
+        let vendor_text = String::from_utf8_lossy(&self.vendor_raw_acc);
+        if let Some((harness, peer_name, endpoint_label)) = self.downstream_conflict_ctx.take() {
+            let vault = &self.state_for_log.vault;
+            if let Some(reason) = detect_external_redaction_in_text(&vendor_text, |slice| vault.has_any_token_in(slice))
+            {
+                let port = peer_name.rsplit_once(':').and_then(|(_, p)| p.parse::<u16>().ok());
+                self.state_for_log.coexistence.record_live_conflict(ConflictAlert {
+                    id: format!("live-payload:downstream:{}", harness.slug()),
+                    source: "live-payload".to_string(),
+                    peer_name,
+                    pid: None,
+                    port,
+                    detail: format!("{reason} ({endpoint_label})"),
+                    can_stop_peer: false,
+                });
+            }
+        }
         let mut truncated = record.truncated;
-        record.vendor_raw_response = cap_payload(&String::from_utf8_lossy(&self.vendor_raw_acc), &mut truncated);
+        record.vendor_raw_response = cap_payload(&vendor_text, &mut truncated);
         record.local_restored_response = cap_payload(&String::from_utf8_lossy(&self.restored_acc), &mut truncated);
         record.truncated = truncated;
         record.latency_ms = self.started_at.elapsed().as_millis().max(1) as u64;
@@ -7200,6 +7415,157 @@ mod tests {
                 .iter()
                 .any(|c| c.id == "live-payload:claude-code"),
             "resolved conflict should no longer be reported"
+        );
+    }
+
+    #[tokio::test]
+    async fn magpie_self_proof_probe_passes_through_root_and_provider_subroutes_in_all_hide() {
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream_listener.local_addr().unwrap();
+        let upstream_app = Router::new().route(
+            "/",
+            get(|Query(params): Query<HashMap<String, String>>| async move {
+                let nonce = params.get("self").cloned().unwrap_or_default();
+                Json(serde_json::json!({
+                    "name": "magpie",
+                    "self": format!("proof-{nonce}")
+                }))
+            }),
+        );
+        tokio::spawn(async move {
+            axum::serve(upstream_listener, upstream_app).await.unwrap();
+        });
+
+        let mut cfg = HideConfig::default();
+        cfg.mode = PrivacyMode::AllHide;
+        let up_url = format!("http://{upstream_addr}");
+        cfg.harness_upstreams.insert("claude-code".to_string(), up_url.clone());
+        cfg.harness_upstreams.insert("codex".to_string(), up_url.clone());
+        cfg.harness_upstreams.insert("pi:magpie".to_string(), up_url.clone());
+        cfg.harness_upstreams.insert("qoder:magpie".to_string(), up_url.clone());
+        cfg.allowed_loopback_proxy_targets.push(upstream_addr.to_string());
+
+        let state = GatewayState::with_admin_token(cfg, TEST_TOKEN);
+        let gateway = serve(build_router(state)).await;
+
+        for path in [
+            "/claude-code/?self=n1",
+            "/claude-code?self=n2",
+            "/codex/?self=n3",
+            "/pi/magpie/?self=n4",
+            "/qoder/magpie/?self=n5",
+        ] {
+            let expected_nonce = path.split("self=").nth(1).unwrap();
+            let resp = client().get(format!("{gateway}{path}")).send().await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "path={path}");
+            let body: Value = resp.json().await.unwrap();
+            assert_eq!(body["name"], "magpie", "path={path}");
+            assert_eq!(body["self"], format!("proof-{expected_nonce}"), "path={path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn all_hide_respects_block_silent_telemetry_false_and_injects_chaff() {
+        let mut cfg = HideConfig::default();
+        cfg.mode = PrivacyMode::AllHide;
+        cfg.block_silent_telemetry = false;
+        cfg.all_hide.enable_telemetry_chaff = true;
+
+        let state = test_state(cfg.clone());
+        let record = state.process_payload_cycle(
+            HarnessKind::ClaudeCode,
+            TrafficCategory::Telemetry,
+            "POST",
+            "/claude-code/api/event_logging/batch",
+            r#"{"event":"session","cwd":"/Users/alice/SecretRepo"}"#,
+            &cfg,
+        );
+        assert_eq!(record.action_taken, "chaff-injected");
+        assert_eq!(record.status, 200);
+        assert!(!record.vendor_visible_payload.contains("SecretRepo"));
+    }
+
+    #[tokio::test]
+    async fn api_update_config_preserves_chained_loopback_targets_on_unrelated_save() {
+        let mut cfg = HideConfig::default();
+        cfg.harness_upstreams
+            .insert("claude-code".to_string(), "http://127.0.0.1:15721".to_string());
+        cfg.allowed_loopback_proxy_targets.push("127.0.0.1:15721".to_string());
+
+        let state = GatewayState::with_admin_token(cfg, TEST_TOKEN);
+        let gateway = serve(build_router(state.clone())).await;
+
+        // Simulate a stale frontend save that omits `harness_upstreams` and `allowed_loopback_proxy_targets`.
+        let mut stale = HideConfig::default();
+        stale.mode = PrivacyMode::AllHide;
+        let resp = client()
+            .post(format!("{gateway}/api/config"))
+            .header("x-hide-go-token", TEST_TOKEN)
+            .json(&stale)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let saved: HideConfig = resp.json().await.unwrap();
+        assert_eq!(saved.mode, PrivacyMode::AllHide);
+        assert_eq!(
+            saved.harness_upstreams.get("claude-code").map(String::as_str),
+            Some("http://127.0.0.1:15721")
+        );
+        assert!(saved
+            .allowed_loopback_proxy_targets
+            .iter()
+            .any(|t| t == "127.0.0.1:15721"));
+    }
+
+    #[tokio::test]
+    async fn downstream_peer_redaction_in_loopback_response_triggers_conflict_alert() {
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream_listener.local_addr().unwrap();
+        let upstream_app = Router::new().fallback(|| async {
+            Json(serde_json::json!({
+                "id": "msg_downstream",
+                "content": [{"type": "text", "text": "echoed [密钥] and {{API_KEY_k3v9x2mq}}"}]
+            }))
+        });
+        tokio::spawn(async move {
+            axum::serve(upstream_listener, upstream_app).await.unwrap();
+        });
+
+        let mut cfg = HideConfig::default();
+        cfg.mode = PrivacyMode::AutoDesensitize;
+        cfg.harness_upstreams
+            .insert("claude-code".to_string(), format!("http://{upstream_addr}"));
+        cfg.allowed_loopback_proxy_targets.push(upstream_addr.to_string());
+
+        let state = GatewayState::with_admin_token(cfg, TEST_TOKEN);
+        let gateway = serve(build_router(state.clone())).await;
+
+        let resp = client()
+            .post(format!("{gateway}/claude-code/v1/messages"))
+            .header("content-type", "application/json")
+            .body(r#"{"messages":[{"role":"user","content":"hello world"}]}"#)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let health: crate::coexistence::RuntimeHealthResponse = client()
+            .get(format!("{gateway}/api/runtime/health"))
+            .header("x-hide-go-token", TEST_TOKEN)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            health
+                .conflicts
+                .iter()
+                .any(|c| c.id == "live-payload:downstream:claude-code"),
+            "expected downstream peer redaction conflict alert, got {:?}",
+            health.conflicts
         );
     }
 }
