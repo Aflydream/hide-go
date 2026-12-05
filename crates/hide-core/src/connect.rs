@@ -36,7 +36,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use tokio_rustls::TlsAcceptor;
 use tower::ServiceExt;
@@ -530,7 +530,7 @@ fn is_browser_cross_site_proxy_trigger(headers: &HeaderMap) -> bool {
     if headers.contains_key(header::ORIGIN) {
         return true;
     }
-    if let Some(site) = headers.get("sec-fetch-site") {
+    for site in headers.get_all("sec-fetch-site") {
         if !matches!(site.to_str(), Ok("none" | "same-origin")) {
             return true;
         }
@@ -567,6 +567,7 @@ where
 async fn dial_upstream_tcp(
     host: &str,
     port: u16,
+    own_port: u16,
     cfg: &HideConfig,
     allow_loopback_for_tests: bool,
     err_prefix: &str,
@@ -575,12 +576,16 @@ async fn dial_upstream_tcp(
     let allow_loopback = allow_loopback_for_tests || explicit_loopback;
 
     if !allow_loopback_for_tests && !explicit_loopback && !is_loopback_host_str(host) {
-        if let Some(proxy_url) = detect_upstream_proxy_for_host(cfg.proxy_port, Some(host)) {
+        if let Some(proxy_url) = detect_upstream_proxy_for_host(own_port, Some(host)) {
             match connect_via_http_proxy(&proxy_url, host, port, CONNECT_UPSTREAM_TIMEOUT).await {
-                Ok(stream) => return Ok(stream),
+                Ok(stream) => {
+                    let _ = stream.set_nodelay(true);
+                    return Ok(stream);
+                }
                 Err(err) => {
+                    let safe_proxy = crate::upstream_proxy::redact_proxy_url(&proxy_url);
                     tracing::debug!(
-                        "upstream HTTP proxy CONNECT failed for {host}:{port} via {proxy_url} ({err}); falling back to direct"
+                        "upstream HTTP proxy CONNECT failed for {host}:{port} via {safe_proxy} ({err}); falling back to direct"
                     );
                 }
             }
@@ -608,15 +613,15 @@ async fn dial_upstream_tcp(
     let filtered: Vec<SocketAddr> = if err_prefix == "websocket" {
         resolved
             .into_iter()
-            .filter(|sa| is_allowed_resolved_ip(sa.ip(), port, cfg.proxy_port, allow_loopback))
+            .filter(|sa| is_allowed_resolved_ip(sa.ip(), port, own_port, allow_loopback))
             .collect()
     } else {
         if resolved.is_empty()
             || resolved.iter().any(|addr| {
                 if explicit_loopback && !allow_loopback_for_tests {
-                    !is_loopback_ip(addr.ip()) || port == 0 || (cfg.proxy_port != 0 && port == cfg.proxy_port)
+                    !is_loopback_ip(addr.ip()) || port == 0 || (own_port != 0 && port == own_port)
                 } else {
-                    !is_allowed_resolved_ip(addr.ip(), port, cfg.proxy_port, allow_loopback)
+                    !is_allowed_resolved_ip(addr.ip(), port, own_port, allow_loopback)
                 }
             })
         {
@@ -638,7 +643,10 @@ async fn dial_upstream_tcp(
     }
 
     match tokio::time::timeout(CONNECT_UPSTREAM_TIMEOUT, TcpStream::connect(filtered.as_slice())).await {
-        Ok(Ok(stream)) => Ok(stream),
+        Ok(Ok(stream)) => {
+            let _ = stream.set_nodelay(true);
+            Ok(stream)
+        }
         Ok(Err(err)) => Err(Box::new(connect_error(
             StatusCode::BAD_GATEWAY,
             &format!("{err_prefix}_upstream_failed"),
@@ -650,6 +658,78 @@ async fn dial_upstream_tcp(
             format!("timed out connecting to {host}:{port}"),
         ))),
     }
+}
+
+/// Copy bytes bidirectionally with a per-activity idle timeout, preserving transferred byte counts
+/// even when either side terminates with a TCP reset or idle timeout.
+async fn copy_bidirectional_with_idle_timeout<A, B>(
+    a: &mut A,
+    b: &mut B,
+    idle_timeout: Duration,
+) -> (u64, u64, Option<std::io::Error>)
+where
+    A: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    B: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::AsyncReadExt;
+
+    let mut a_to_b = 0u64;
+    let mut b_to_a = 0u64;
+    let mut buf_a = [0u8; 16 * 1024];
+    let mut buf_b = [0u8; 16 * 1024];
+    let mut a_eof = false;
+    let mut b_eof = false;
+
+    while !(a_eof && b_eof) {
+        let step = tokio::time::timeout(idle_timeout, async {
+            tokio::select! {
+                res = a.read(&mut buf_a), if !a_eof => {
+                    match res {
+                        Ok(0) => {
+                            a_eof = true;
+                            let _ = b.shutdown().await;
+                            Ok(())
+                        }
+                        Ok(n) => {
+                            b.write_all(&buf_a[..n]).await?;
+                            a_to_b = a_to_b.saturating_add(n as u64);
+                            Ok(())
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+                res = b.read(&mut buf_b), if !b_eof => {
+                    match res {
+                        Ok(0) => {
+                            b_eof = true;
+                            let _ = a.shutdown().await;
+                            Ok(())
+                        }
+                        Ok(n) => {
+                            a.write_all(&buf_b[..n]).await?;
+                            b_to_a = b_to_a.saturating_add(n as u64);
+                            Ok(())
+                        }
+                        Err(e) => Err(e),
+                    }
+                }
+            }
+        })
+        .await;
+
+        match step {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => return (a_to_b, b_to_a, Some(e)),
+            Err(_) => {
+                return (
+                    a_to_b,
+                    b_to_a,
+                    Some(std::io::Error::new(std::io::ErrorKind::TimedOut, "tunnel idle timeout")),
+                );
+            }
+        }
+    }
+    (a_to_b, b_to_a, None)
 }
 
 async fn handle_connect_tunnel(state: GatewayState, req: Request<Body>, peer_addr: Option<SocketAddr>) -> Response {
@@ -667,7 +747,9 @@ async fn handle_connect_tunnel(state: GatewayState, req: Request<Body>, peer_add
             "CONNECT target must be a valid host:port authority",
         );
     };
-    let cfg = state.get_config();
+    let mut cfg = state.get_config();
+    let own_port = state.bound_port();
+    cfg.proxy_port = own_port;
     if !is_proxy_target_allowed(&host, port, &cfg, state.allow_loopback_for_tests, &[443]) {
         return connect_error(
             StatusCode::FORBIDDEN,
@@ -684,15 +766,17 @@ async fn handle_connect_tunnel(state: GatewayState, req: Request<Body>, peer_add
         );
     };
 
-    let client_attr = state.resolve_peer_attribution(peer_addr);
+    let client_attr = state.resolve_peer_attribution_async(peer_addr).await;
 
     if !should_mitm_host(&host, &cfg) {
         state.record_connect_host(&host, port, false, false);
-        let mut upstream = match dial_upstream_tcp(&host, port, &cfg, state.allow_loopback_for_tests, "connect").await {
-            Ok(stream) => stream,
-            Err(err_resp) => return *err_resp,
-        };
+        let mut upstream =
+            match dial_upstream_tcp(&host, port, own_port, &cfg, state.allow_loopback_for_tests, "connect").await {
+                Ok(stream) => stream,
+                Err(err_resp) => return *err_resp,
+            };
 
+        let tunnel_idle_timeout = cfg.effective_upstream_idle_timeout().max(Duration::from_secs(300));
         let on_upgrade = hyper::upgrade::on(req);
         let audit_state = state.clone();
         let audit_host = host.clone();
@@ -722,52 +806,34 @@ async fn handle_connect_tunnel(state: GatewayState, req: Request<Body>, peer_add
             match on_upgrade.await {
                 Ok(upgraded) => {
                     let mut client_io = TokioIo::new(upgraded);
-                    match tokio::io::copy_bidirectional(&mut client_io, &mut upstream).await {
-                        Ok((to_upstream, to_client)) => {
-                            let elapsed = started_at.elapsed().as_millis() as u64;
-                            let signals = crate::audit::inspect_connect_tunnel_audit_with_recv(
-                                &audit_host,
-                                to_upstream,
-                                to_client,
-                            );
-                            if let Some(id) = active_record_id.as_deref() {
-                                audit_state.update_passthrough_tunnel_audit(
-                                    id,
-                                    &audit_host,
-                                    port,
-                                    to_upstream,
-                                    to_client,
-                                    elapsed,
-                                    signals,
-                                );
-                            } else if !signals.is_empty() {
-                                audit_state.record_passthrough_tunnel_audit_with_client(
-                                    &audit_host,
-                                    port,
-                                    to_upstream,
-                                    to_client,
-                                    elapsed,
-                                    signals,
-                                    tunnel_attr.as_ref(),
-                                );
-                            }
-                        }
-                        Err(err) => {
-                            tracing::debug!("TCP passthrough closed for {audit_host}:{port}: {err}");
-                            if let Some(id) = active_record_id.as_deref() {
-                                let elapsed = started_at.elapsed().as_millis() as u64;
-                                let signals = crate::audit::inspect_connect_tunnel_audit(&audit_host, 0);
-                                audit_state.update_passthrough_tunnel_audit(
-                                    id,
-                                    &audit_host,
-                                    port,
-                                    0,
-                                    0,
-                                    elapsed,
-                                    signals,
-                                );
-                            }
-                        }
+                    let (to_upstream, to_client, close_err) =
+                        copy_bidirectional_with_idle_timeout(&mut client_io, &mut upstream, tunnel_idle_timeout).await;
+                    if let Some(err) = close_err {
+                        tracing::debug!("TCP passthrough closed for {audit_host}:{port}: {err}");
+                    }
+                    let elapsed = started_at.elapsed().as_millis() as u64;
+                    let signals =
+                        crate::audit::inspect_connect_tunnel_audit_with_recv(&audit_host, to_upstream, to_client);
+                    if let Some(id) = active_record_id.as_deref() {
+                        audit_state.update_passthrough_tunnel_audit(
+                            id,
+                            &audit_host,
+                            port,
+                            to_upstream,
+                            to_client,
+                            elapsed,
+                            signals,
+                        );
+                    } else if !signals.is_empty() {
+                        audit_state.record_passthrough_tunnel_audit_with_client(
+                            &audit_host,
+                            port,
+                            to_upstream,
+                            to_client,
+                            elapsed,
+                            signals,
+                            tunnel_attr.as_ref(),
+                        );
                     }
                 }
                 Err(err) => {
@@ -848,6 +914,7 @@ async fn handle_connect_tunnel(state: GatewayState, req: Request<Body>, peer_add
                         parts.uri,
                         parts.headers,
                         incoming,
+                        client_attr,
                     )
                     .await;
                     return Ok::<_, Infallible>(resp);
@@ -879,7 +946,11 @@ async fn handle_connect_tunnel(state: GatewayState, req: Request<Body>, peer_add
             .preserve_header_case(true)
             .header_read_timeout(MITM_HEADER_READ_TIMEOUT)
             .max_buf_size(MITM_MAX_BUF_SIZE);
-        builder.http2().timer(hyper_util::rt::TokioTimer::new());
+        builder
+            .http2()
+            .timer(hyper_util::rt::TokioTimer::new())
+            .keep_alive_interval(Some(Duration::from_secs(30)))
+            .keep_alive_timeout(Duration::from_secs(20));
         if let Err(err) = builder
             .serve_connection_with_upgrades(TokioIo::new(tls_stream), service)
             .await
@@ -915,6 +986,63 @@ fn build_upstream_tls_client_config() -> Arc<rustls::ClientConfig> {
     CONFIG.clone()
 }
 
+const MAX_WS_HANDSHAKE_HEADER_BYTES: usize = 16 * 1024;
+const MAX_WS_HANDSHAKE_HEADER_LINES: usize = 128;
+
+async fn read_bounded_http_response_head<R: tokio::io::AsyncRead + Unpin>(
+    reader: &mut R,
+    timeout: Duration,
+) -> Result<(Vec<u8>, Vec<u8>), String> {
+    use tokio::io::AsyncReadExt;
+
+    let mut raw = Vec::with_capacity(512);
+    let mut chunk = [0u8; 1024];
+    tokio::time::timeout(timeout, async {
+        loop {
+            let n = reader
+                .read(&mut chunk)
+                .await
+                .map_err(|e| format!("failed reading WebSocket upgrade headers: {e}"))?;
+            if n == 0 {
+                return Err("upstream closed connection during WebSocket upgrade".to_string());
+            }
+            raw.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = raw[..pos].to_vec();
+                let leftover = raw[pos + 4..].to_vec();
+                return Ok((head, leftover));
+            }
+            if let Some(pos) = raw.windows(2).position(|w| w == b"\n\n") {
+                let head = raw[..pos].to_vec();
+                let leftover = raw[pos + 2..].to_vec();
+                return Ok((head, leftover));
+            }
+            if raw.len() > MAX_WS_HANDSHAKE_HEADER_BYTES {
+                return Err("upstream WebSocket upgrade headers exceeded 16 KiB limit".to_string());
+            }
+        }
+    })
+    .await
+    .map_err(|_| "timed out reading upstream WebSocket headers".to_string())?
+}
+
+fn should_strip_ws_outbound_header(lower: &str) -> bool {
+    matches!(
+        lower,
+        "host"
+            | "x-upstream-url"
+            | "x-target-upstream"
+            | "via"
+            | "forwarded"
+            | "x-real-ip"
+            | "proxy-authorization"
+            | "proxy-connection"
+            | "proxy-authenticate"
+    ) || lower.starts_with("x-hide-go-")
+        || lower.starts_with("x-forwarded-")
+        || lower.starts_with("proxy-")
+}
+
 /// Transparently bridge WebSocket (`Upgrade: websocket`) connections inside a MITM tunnel
 /// directly to the upstream TLS server so Realtime / IDE WebSockets never break.
 async fn handle_mitm_websocket_upgrade(
@@ -923,10 +1051,12 @@ async fn handle_mitm_websocket_upgrade(
     port: u16,
     req: hyper::Request<hyper::body::Incoming>,
 ) -> Response {
-    let cfg = state.get_config();
+    let mut cfg = state.get_config();
+    let own_port = state.bound_port();
+    cfg.proxy_port = own_port;
     let explicit_loopback = is_allowed_loopback_proxy_target(&host, port, &cfg);
     let allow_loopback = state.allow_loopback_for_tests || explicit_loopback;
-    if is_forbidden_target_host_port(&host, port, cfg.proxy_port, allow_loopback) {
+    if is_forbidden_target_host_port(&host, port, own_port, allow_loopback) {
         return connect_error(
             StatusCode::FORBIDDEN,
             "forbidden_target",
@@ -934,7 +1064,15 @@ async fn handle_mitm_websocket_upgrade(
         );
     }
 
-    let tcp = match dial_upstream_tcp(&host, port, &cfg, state.allow_loopback_for_tests, "websocket").await {
+    let Ok(ws_permit) = state.connect_semaphore.clone().try_acquire_owned() else {
+        return connect_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "too_many_tunnels",
+            "gateway concurrent tunnel capacity reached",
+        );
+    };
+
+    let tcp = match dial_upstream_tcp(&host, port, own_port, &cfg, state.allow_loopback_for_tests, "websocket").await {
         Ok(s) => s,
         Err(err_resp) => return *err_resp,
     };
@@ -956,32 +1094,65 @@ async fn handle_mitm_websocket_upgrade(
     };
 
     let path_and_query = req.uri().path_and_query().map(|pq| pq.as_str()).unwrap_or("/");
-    let host_header = if port == 443 {
-        host.clone()
+    let host_authority = if host.contains(':') {
+        format!("[{host}]")
     } else {
-        format!("{host}:{port}")
+        host.clone()
     };
+    let host_header = if port == 443 {
+        host_authority
+    } else {
+        format!("{host_authority}:{port}")
+    };
+    let admin_token = state.admin_token();
     let mut raw_req = format!("GET {path_and_query} HTTP/1.1\r\nHost: {host_header}\r\n");
     for (name, value) in req.headers() {
         let lower = name.as_str();
-        if matches!(
-            lower,
-            "host" | "x-hide-go-token" | "x-hide-go-upstream" | "x-upstream-url" | "x-target-upstream"
-        ) {
+        if should_strip_ws_outbound_header(lower) {
             continue;
         }
-        if let Ok(v) = value.to_str() {
-            if !v.contains(['\r', '\n']) {
-                raw_req.push_str(name.as_str());
-                raw_req.push_str(": ");
-                raw_req.push_str(v);
-                raw_req.push_str("\r\n");
-            }
+        let Ok(v) = value.to_str() else {
+            continue;
+        };
+        if v.contains(['\r', '\n']) {
+            continue;
         }
+        if name == header::COOKIE {
+            let filtered: Vec<&str> = v
+                .split(';')
+                .filter(|c| {
+                    c.trim()
+                        .split_once('=')
+                        .is_some_and(|(k, _)| !k.trim().eq_ignore_ascii_case("hide_go_session"))
+                })
+                .map(str::trim)
+                .collect();
+            if filtered.is_empty() {
+                continue;
+            }
+            raw_req.push_str("cookie: ");
+            raw_req.push_str(&filtered.join("; "));
+            raw_req.push_str("\r\n");
+            continue;
+        }
+        if name == header::AUTHORIZATION
+            && v.split_once(' ').is_some_and(|(scheme, tok)| {
+                scheme.eq_ignore_ascii_case("bearer") && tok.trim().as_bytes() == admin_token.as_bytes()
+            })
+        {
+            continue;
+        }
+        raw_req.push_str(name.as_str());
+        raw_req.push_str(": ");
+        raw_req.push_str(v);
+        raw_req.push_str("\r\n");
     }
     raw_req.push_str("\r\n");
 
-    if upstream_tls.write_all(raw_req.as_bytes()).await.is_err() {
+    if tokio::time::timeout(CONNECT_UPSTREAM_TIMEOUT, upstream_tls.write_all(raw_req.as_bytes()))
+        .await
+        .map_or(true, |r| r.is_err())
+    {
         return connect_error(
             StatusCode::BAD_GATEWAY,
             "websocket_handshake_failed",
@@ -989,22 +1160,22 @@ async fn handle_mitm_websocket_upgrade(
         );
     }
 
-    let mut reader = BufReader::new(upstream_tls);
-    let mut status_line = String::new();
-    let Ok(Ok(n)) = tokio::time::timeout(MITM_HEADER_READ_TIMEOUT, reader.read_line(&mut status_line)).await else {
-        return connect_error(
-            StatusCode::BAD_GATEWAY,
-            "websocket_handshake_timeout",
-            "timed out waiting for upstream WebSocket upgrade response",
-        );
-    };
-    if n == 0 {
+    let (head_bytes, buffered) =
+        match read_bounded_http_response_head(&mut upstream_tls, MITM_HEADER_READ_TIMEOUT).await {
+            Ok(pair) => pair,
+            Err(msg) => {
+                return connect_error(StatusCode::BAD_GATEWAY, "websocket_handshake_failed", msg);
+            }
+        };
+    let head_str = String::from_utf8_lossy(&head_bytes);
+    let mut lines = head_str.lines();
+    let Some(status_line) = lines.next() else {
         return connect_error(
             StatusCode::BAD_GATEWAY,
             "websocket_handshake_eof",
             "upstream closed connection during WebSocket upgrade",
         );
-    }
+    };
     let status_code = status_line
         .split_whitespace()
         .nth(1)
@@ -1013,17 +1184,15 @@ async fn handle_mitm_websocket_upgrade(
         .unwrap_or(StatusCode::BAD_GATEWAY);
 
     let mut resp_builder = Response::builder().status(status_code);
-    for _ in 0..128 {
-        let mut line = String::new();
-        let Ok(Ok(len)) = tokio::time::timeout(MITM_HEADER_READ_TIMEOUT, reader.read_line(&mut line)).await else {
+    let mut header_count = 0usize;
+    for line in lines {
+        header_count += 1;
+        if header_count > MAX_WS_HANDSHAKE_HEADER_LINES {
             return connect_error(
                 StatusCode::BAD_GATEWAY,
-                "websocket_handshake_timeout",
-                "timed out reading upstream WebSocket headers",
+                "websocket_handshake_failed",
+                "upstream WebSocket response exceeded maximum header count",
             );
-        };
-        if len == 0 || line == "\r\n" || line == "\n" {
-            break;
         }
         if let Some((k, v)) = line.split_once(':') {
             let k_trim = k.trim();
@@ -1044,34 +1213,46 @@ async fn handle_mitm_websocket_upgrade(
         });
     }
 
+    // Build and validate the 101 Switching Protocols response BEFORE spawning the relay task.
+    let response = match resp_builder.body(Body::empty()) {
+        Ok(resp) => resp,
+        Err(err) => {
+            return connect_error(
+                StatusCode::BAD_GATEWAY,
+                "websocket_handshake_failed",
+                format!("invalid upstream WebSocket response headers: {err}"),
+            );
+        }
+    };
+
+    let ws_idle_timeout = cfg.effective_upstream_idle_timeout().max(Duration::from_secs(300));
     let ws_record_id = state.record_websocket_upgrade(&host, port, path_and_query, status_code.as_u16());
     let ws_state = state.clone();
     let ws_started = std::time::Instant::now();
     let on_upgrade = hyper::upgrade::on(req);
     tokio::spawn(async move {
+        let _permit = ws_permit;
         if let Ok(upgraded) = on_upgrade.await {
             let mut client_io = TokioIo::new(upgraded);
-            // Forward any buffered WebSocket frames already read by BufReader before bidirectional copy.
-            let buffered = reader.buffer().to_vec();
-            let mut upstream_io = reader.into_inner();
-            if !buffered.is_empty() && client_io.write_all(&buffered).await.is_err() {
+            if !buffered.is_empty()
+                && tokio::time::timeout(CONNECT_UPSTREAM_TIMEOUT, client_io.write_all(&buffered))
+                    .await
+                    .map_or(true, |r| r.is_err())
+            {
                 return;
             }
-            if let Ok((to_upstream, to_client)) = tokio::io::copy_bidirectional(&mut client_io, &mut upstream_io).await
-            {
-                ws_state.update_websocket_bytes(
-                    &ws_record_id,
-                    to_upstream,
-                    to_client.saturating_add(buffered.len() as u64),
-                    ws_started.elapsed().as_millis() as u64,
-                );
-            }
+            let (to_upstream, to_client, _) =
+                copy_bidirectional_with_idle_timeout(&mut client_io, &mut upstream_tls, ws_idle_timeout).await;
+            ws_state.update_websocket_bytes(
+                &ws_record_id,
+                to_upstream,
+                to_client.saturating_add(buffered.len() as u64),
+                ws_started.elapsed().as_millis() as u64,
+            );
         }
     });
 
-    resp_builder
-        .body(Body::empty())
-        .unwrap_or_else(|_| StatusCode::SWITCHING_PROTOCOLS.into_response())
+    response
 }
 
 async fn handle_absolute_proxy_request(
@@ -1107,7 +1288,8 @@ async fn handle_absolute_proxy_request(
         );
     };
 
-    let cfg = state.get_config();
+    let mut cfg = state.get_config();
+    cfg.proxy_port = state.bound_port();
     if !is_proxy_target_allowed(&host, port, &cfg, state.allow_loopback_for_tests, &[80, 443]) {
         return connect_error(
             StatusCode::FORBIDDEN,
@@ -1117,7 +1299,7 @@ async fn handle_absolute_proxy_request(
     }
 
     let mitm_inspect = should_mitm_host(&host, &cfg);
-    let client_attr = state.resolve_peer_attribution(peer_addr);
+    let client_attr = state.resolve_peer_attribution_async(peer_addr).await;
     let (parts, body) = req.into_parts();
     let body_bytes = match read_limited_body(body).await {
         Ok(bytes) => bytes,
@@ -1167,19 +1349,31 @@ impl Service<Request<Body>> for GatewayProxyService {
         let router = self.router.clone();
         let peer_addr = self.peer_addr;
         Box::pin(async move {
-            let is_proxy_method = *req.method() == Method::CONNECT || req.uri().scheme().is_some();
-            if is_proxy_method && peer_addr.is_some_and(|addr| !addr.ip().is_loopback()) {
+            if peer_addr.is_some_and(|addr| !addr.ip().is_loopback()) {
                 return Ok(connect_error(
                     StatusCode::FORBIDDEN,
                     "forbidden_proxy_client",
-                    "proxy requests are restricted to loopback clients",
+                    "gateway requests are restricted to loopback clients",
                 ));
             }
             if *req.method() == Method::CONNECT {
                 return Ok(handle_connect_tunnel(state, req, peer_addr).await);
             }
             if req.uri().scheme().is_some() {
-                return Ok(handle_absolute_proxy_request(state, req, peer_addr).await);
+                let own_port = state.bound_port();
+                let is_h2_self_origin = req.version() == hyper::Version::HTTP_2
+                    && req.uri().authority().is_some_and(|auth| {
+                        let default_port = if req.uri().scheme_str().is_some_and(|s| s.eq_ignore_ascii_case("https")) {
+                            443
+                        } else {
+                            80
+                        };
+                        split_authority_host_port(auth.as_str(), default_port)
+                            .is_some_and(|(h, p)| is_loopback_host_str(&h) && own_port != 0 && p == own_port)
+                    });
+                if !is_h2_self_origin {
+                    return Ok(handle_absolute_proxy_request(state, req, peer_addr).await);
+                }
             }
             let mut req = req;
             if let Some(addr) = peer_addr {
@@ -1413,6 +1607,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         state.config.write().proxy_port = addr.port();
+        state.set_bound_port(addr.port());
         let svc = build_gateway_service(state, None);
         tokio::spawn(async move {
             let _ = axum::serve(listener, svc).await;
@@ -1862,7 +2057,11 @@ mod tests {
                     });
                     let mut builder =
                         hyper_util::server::conn::auto::Builder::new(hyper_util::rt::TokioExecutor::new());
-                    builder.http2().timer(hyper_util::rt::TokioTimer::new());
+                    builder
+                        .http2()
+                        .timer(hyper_util::rt::TokioTimer::new())
+                        .keep_alive_interval(Some(Duration::from_secs(30)))
+                        .keep_alive_timeout(Duration::from_secs(20));
                     let _ = builder.serve_connection(TokioIo::new(tls), svc).await;
                 });
             }

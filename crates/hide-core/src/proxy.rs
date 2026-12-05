@@ -15,7 +15,8 @@ use crate::connect::{
 use crate::desensitizer::SemanticDesensitizer;
 use crate::harness::{detect_harness_and_category, is_inference_endpoint, HarnessProfile};
 use crate::harness_detect::{
-    connect_all_detected, connect_harness, detect_all_harness_profiles, disconnect_harness, parse_harness_slug,
+    connect_all_detected_with_config_path, connect_harness_with_config_path, detect_all_harness_profiles,
+    disconnect_harness_with_config_path, parse_harness_slug,
 };
 use crate::ndjson_restorer::NdjsonRestorer;
 use crate::protobuf::{
@@ -23,7 +24,9 @@ use crate::protobuf::{
     GrpcStreamRestorer, OutboundStreamMetrics, ProtobufFraming,
 };
 use crate::restore::restore_response;
-use crate::runtime_monitor::{terminate_local_process, ClientAttribution, RuntimeMonitor};
+use crate::runtime_monitor::{
+    fresh_process_snapshot, terminate_verified_local_process, ClientAttribution, RuntimeMonitor,
+};
 use crate::scanner::{validate_custom_rules, ProjectScanner};
 use crate::sse_restorer::SseRestorer;
 use crate::system_proxy::{is_system_proxy_active_for_port, sync_system_proxy_runtime};
@@ -49,7 +52,7 @@ use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
@@ -247,6 +250,7 @@ pub(crate) struct ClientPeerAddr(pub SocketAddr);
 #[derive(Clone)]
 pub struct GatewayState {
     pub config: Arc<RwLock<HideConfig>>,
+    pub bound_port: Arc<AtomicU16>,
     pub config_path: Option<Arc<PathBuf>>,
     pub vault: PrivacyVault,
     pub ca: Arc<CaManager>,
@@ -288,16 +292,6 @@ fn build_client(local: bool, allow_loopback: bool) -> reqwest::Client {
         .no_proxy();
     if local {
         b = b.dns_resolver(Arc::new(LoopbackOnlyDnsResolver));
-    } else if let Some(upstream_proxy) = std::env::var("HIDE_GO_UPSTREAM_PROXY")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-    {
-        if let Ok(proxy) = reqwest::Proxy::all(&upstream_proxy) {
-            b = b.proxy(proxy);
-        } else {
-            b = b.dns_resolver(Arc::new(PublicOnlyDnsResolver { allow_loopback }));
-        }
     } else {
         b = b.dns_resolver(Arc::new(PublicOnlyDnsResolver { allow_loopback }));
     }
@@ -369,6 +363,7 @@ impl GatewayState {
         };
         Self {
             config: Arc::new(RwLock::new(config)),
+            bound_port: Arc::new(AtomicU16::new(0)),
             config_path: None,
             vault: PrivacyVault::new(),
             ca: default_ca_manager(),
@@ -434,6 +429,21 @@ impl GatewayState {
         &self.admin_token
     }
 
+    /// Return the actual bound TCP listening port for this gateway instance.
+    pub fn bound_port(&self) -> u16 {
+        let p = self.bound_port.load(Ordering::Relaxed);
+        if p != 0 {
+            p
+        } else {
+            self.config.read().proxy_port
+        }
+    }
+
+    /// Record the actual bound TCP listening port once the listener is created.
+    pub fn set_bound_port(&self, port: u16) {
+        self.bound_port.store(port, Ordering::Relaxed);
+    }
+
     fn cached_upstream_proxy_client(&self, proxy_url: &str) -> Option<reqwest::Client> {
         {
             let guard = self.upstream_proxy_cache.read();
@@ -468,7 +478,7 @@ impl GatewayState {
             return (direct, None);
         }
 
-        let own_port = self.config.read().proxy_port;
+        let own_port = self.bound_port();
         if let Some(proxy_url) = detect_upstream_proxy_for_host(own_port, Some(target_host)) {
             if let Some(proxied) = self.cached_upstream_proxy_client(&proxy_url) {
                 return (proxied, Some(direct));
@@ -610,9 +620,21 @@ impl GatewayState {
         if self.allow_loopback_for_tests {
             return None;
         }
-        let port = self.config.read().proxy_port;
+        let port = self.bound_port();
         let profiles = self.runtime_monitor.cached_profiles_or_static(port);
         self.runtime_monitor.attribute_connection(peer_addr, port, &profiles)
+    }
+
+    /// Non-blocking wrapper around `resolve_peer_attribution` offloaded to Tokio's blocking pool.
+    pub async fn resolve_peer_attribution_async(&self, peer_addr: Option<SocketAddr>) -> Option<ClientAttribution> {
+        if self.allow_loopback_for_tests || peer_addr.is_none() {
+            return None;
+        }
+        let st = self.clone();
+        tokio::task::spawn_blocking(move || st.resolve_peer_attribution(peer_addr))
+            .await
+            .ok()
+            .flatten()
     }
 
     /// Surface a raw TCP passthrough `CONNECT` tunnel when telemetry or bulk upload signals
@@ -818,8 +840,11 @@ impl GatewayState {
     /// than silently skipped at scan time.
     pub fn try_update_config(&self, mut next: HideConfig) -> Result<HideConfig, String> {
         validate_custom_rules(&next.custom_rules)?;
+        if next.proxy_port == 0 {
+            return Err("Proxy port must be between 1 and 65535".to_string());
+        }
         if next.project_salt.trim().len() < 8 {
-            return Err("项目 Salt 至少需要 8 个字符".to_string());
+            return Err("Project salt must be at least 8 characters".to_string());
         }
         next.upstream_idle_timeout_secs = next
             .upstream_idle_timeout_secs
@@ -828,7 +853,7 @@ impl GatewayState {
         *self.config.write() = next.clone();
         if let Some(path) = &self.config_path {
             next.save(path)
-                .map_err(|e| format!("配置已生效，但写入 {} 失败：{e}", path.display()))?;
+                .map_err(|e| format!("Config applied, but failed to save {}: {e}", path.display()))?;
         }
         Ok(next)
     }
@@ -844,7 +869,7 @@ impl GatewayState {
     }
 
     pub fn get_harness_profiles(&self) -> Vec<HarnessProfile> {
-        let port = self.config.read().proxy_port;
+        let port = self.bound_port();
         let stats = self.harness_stats.read().clone();
         let profiles = detect_all_harness_profiles(port, &stats);
         self.runtime_monitor.update_cached_profiles(profiles.clone());
@@ -1447,12 +1472,17 @@ fn is_local_authority(headers: &HeaderMap, authority: Option<&axum::http::uri::A
     let Ok(local_url) = reqwest::Url::parse(&format!("http://{authority}")) else {
         return false;
     };
-    if let Some(site) = headers.get("sec-fetch-site") {
-        if !matches!(site.to_str(), Ok("same-origin" | "none")) {
+    let mut site_vals = headers.get_all("sec-fetch-site").iter();
+    if let Some(first) = site_vals.next() {
+        if site_vals.next().is_some() || !matches!(first.to_str(), Ok("same-origin" | "none")) {
             return false;
         }
     }
-    if let Some(origin) = headers.get(header::ORIGIN) {
+    let mut origin_vals = headers.get_all(header::ORIGIN).iter();
+    if let Some(origin) = origin_vals.next() {
+        if origin_vals.next().is_some() {
+            return false;
+        }
         let Ok(origin) = origin.to_str() else {
             return false;
         };
@@ -1633,7 +1663,6 @@ const MAX_RELEASE_NOTES_BYTES: usize = 16 * 1024;
 const MAX_UPDATE_DOWNLOAD_BYTES: u64 = 128 * 1024 * 1024;
 const UPDATE_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(180);
 const UPDATE_ZH_CHANGELOG_RAW_BASE: &str = "https://raw.githubusercontent.com/Aflydream/hide-go";
-const UPDATE_ASSET_URL_PREFIX: &str = "https://github.com/aflydream/hide-go/releases/download/";
 
 #[derive(Deserialize, Clone)]
 struct GithubReleaseAsset {
@@ -1666,10 +1695,51 @@ fn is_safe_asset_name(name: &str) -> bool {
 
 fn is_allowed_update_asset_url(url: &str, allow_non_github: bool) -> bool {
     let trimmed = url.trim();
-    if allow_non_github {
-        return reqwest::Url::parse(trimmed).is_ok_and(|u| matches!(u.scheme(), "http" | "https"));
+    if trimmed.is_empty() {
+        return false;
     }
-    trimmed.to_ascii_lowercase().starts_with(UPDATE_ASSET_URL_PREFIX)
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("..") || lower.contains('\\') || lower.contains("%2e") || lower.contains("%5c") {
+        return false;
+    }
+    let Ok(parsed) = reqwest::Url::parse(trimmed) else {
+        return false;
+    };
+    if allow_non_github {
+        return matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some();
+    }
+    parsed.scheme() == "https"
+        && parsed.host_str().is_some_and(|h| h.eq_ignore_ascii_case("github.com"))
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+        && parsed.port().is_none()
+        && parsed
+            .path()
+            .to_ascii_lowercase()
+            .starts_with("/aflydream/hide-go/releases/download/")
+        && parsed
+            .path_segments()
+            .is_none_or(|mut segs| !segs.any(|s| s == "." || s == ".."))
+}
+
+fn is_allowed_release_page_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("..") || lower.contains('\\') || lower.contains("%2e") || lower.contains("%5c") {
+        return false;
+    }
+    let Ok(parsed) = reqwest::Url::parse(trimmed) else {
+        return false;
+    };
+    parsed.scheme() == "https"
+        && parsed.host_str().is_some_and(|h| h.eq_ignore_ascii_case("github.com"))
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+        && parsed.port().is_none()
+        && parsed.path().to_ascii_lowercase().starts_with("/aflydream/hide-go/")
+        && parsed
+            .path_segments()
+            .is_none_or(|mut segs| !segs.any(|s| s == "." || s == ".."))
 }
 
 fn select_platform_release_assets(
@@ -1683,7 +1753,12 @@ fn select_platform_release_assets(
         ("macos", "aarch64") => &["hide-go-setup-macos-arm64", "macos-arm64"],
         ("macos", _) => &["hide-go-setup-macos-x64", "macos-x64"],
         ("linux", "aarch64") => &["hide-go-setup-linux-arm64", "linux-arm64"],
-        ("linux", _) => &["hide-go-setup-linux-x64", "linux-x64"],
+        ("linux", _) => &[
+            "hide-go-setup-linux-x86_64",
+            "linux-x86_64",
+            "hide-go-setup-linux-x64",
+            "linux-x64",
+        ],
         _ => &[],
     };
 
@@ -1867,6 +1942,21 @@ struct UpdateFetchError {
     message: String,
 }
 
+const MAX_UPDATE_METADATA_BYTES: usize = 1024 * 1024;
+
+async fn read_bounded_reqwest_text(resp: reqwest::Response, max_bytes: usize) -> Result<String, String> {
+    let mut buf = Vec::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = chunk_res.map_err(|e| e.to_string())?;
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!("response exceeded {max_bytes} bytes limit"));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    String::from_utf8(buf).map_err(|e| e.to_string())
+}
+
 async fn fetch_zh_changelog_section(
     client: &reqwest::Client,
     zh_changelog_url: &str,
@@ -1882,7 +1972,7 @@ async fn fetch_zh_changelog_section(
     if !resp.status().is_success() {
         return None;
     }
-    let text = resp.text().await.ok()?;
+    let text = read_bounded_reqwest_text(resp, MAX_UPDATE_METADATA_BYTES).await.ok()?;
     extract_changelog_section(&text, version)
 }
 
@@ -1924,7 +2014,13 @@ async fn fetch_latest_release_with_zh_fallback(
         });
     }
 
-    let release: GithubLatestRelease = resp.json().await.map_err(|e| UpdateFetchError {
+    let body_text = read_bounded_reqwest_text(resp, MAX_UPDATE_METADATA_BYTES)
+        .await
+        .map_err(|e| UpdateFetchError {
+            is_transport: false,
+            message: format!("invalid release metadata: {e}"),
+        })?;
+    let release: GithubLatestRelease = serde_json::from_str(&body_text).map_err(|e| UpdateFetchError {
         is_transport: false,
         message: format!("invalid release metadata: {e}"),
     })?;
@@ -1939,10 +2035,7 @@ async fn fetch_latest_release_with_zh_fallback(
     }
 
     let candidate_url = release.html_url.trim();
-    let release_url = if candidate_url
-        .to_ascii_lowercase()
-        .starts_with("https://github.com/aflydream/hide-go/")
-    {
+    let release_url = if is_allowed_release_page_url(candidate_url) {
         candidate_url.to_string()
     } else {
         UPDATE_RELEASE_FALLBACK_URL.to_string()
@@ -2004,7 +2097,7 @@ async fn resolve_latest_release_checked(
         }
     }
 
-    let own_port = state.config.read().proxy_port;
+    let own_port = state.bound_port();
     let res = if let Some(proxied) =
         detect_upstream_proxy_for_host(own_port, Some("api.github.com")).and_then(|p| build_proxied_update_client(&p))
     {
@@ -2054,11 +2147,45 @@ struct UpdateDownloadRequest {
     launch: bool,
 }
 
+fn is_allowed_github_redirect_host(host: &str) -> bool {
+    let lower = host.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "github.com"
+            | "objects.githubusercontent.com"
+            | "release-assets.githubusercontent.com"
+            | "github-releases.githubusercontent.com"
+            | "codeload.github.com"
+    )
+}
+
 fn build_update_download_client(proxy_url: Option<&str>, allow_loopback: bool) -> Result<reqwest::Client, String> {
+    let redirect_policy = reqwest::redirect::Policy::custom(move |attempt| {
+        if attempt.previous().len() >= 10 {
+            return attempt.error("too many redirects during update download");
+        }
+        let target = attempt.url();
+        if allow_loopback {
+            if matches!(target.scheme(), "http" | "https") {
+                return attempt.follow();
+            }
+            return attempt.error("disallowed redirect scheme");
+        }
+        if target.scheme() != "https" {
+            return attempt.error("disallowed non-HTTPS redirect during update download");
+        }
+        let Some(host) = target.host_str().map(str::to_owned) else {
+            return attempt.error("redirect missing host");
+        };
+        if !is_allowed_github_redirect_host(&host) {
+            return attempt.error(format!("disallowed redirect host {host}"));
+        }
+        attempt.follow()
+    });
     let mut builder = reqwest::Client::builder()
         .connect_timeout(UPDATE_REQUEST_TIMEOUT)
         .timeout(UPDATE_DOWNLOAD_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::limited(10))
+        .redirect(redirect_policy)
         .no_proxy();
     if let Some(proxy) = proxy_url {
         let p = reqwest::Proxy::all(proxy).map_err(|e| format!("invalid proxy URL: {e}"))?;
@@ -2072,18 +2199,20 @@ fn build_update_download_client(proxy_url: Option<&str>, allow_loopback: bool) -
 }
 
 fn resolve_update_download_dir() -> PathBuf {
-    let home = if cfg!(windows) {
-        std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME"))
-    } else {
-        std::env::var_os("HOME")
-    };
-    if let Some(h) = home.filter(|v| !v.is_empty()) {
-        let downloads = PathBuf::from(h).join("Downloads");
-        if downloads.is_dir() {
-            return downloads;
+    #[cfg(windows)]
+    {
+        if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            return PathBuf::from(local_app_data).join("Hide-Go").join("updates");
         }
     }
-    std::env::temp_dir().join("hide-go-updates")
+    if let Some(cfg_dir) = HideConfig::default_path().and_then(|p| p.parent().map(PathBuf::from)) {
+        return cfg_dir.join("updates");
+    }
+    std::env::temp_dir().join(format!("hide-go-updates-{}", std::process::id()))
+}
+
+fn is_symlink_path(path: &std::path::Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
 }
 
 fn parse_sha256_sidecar(raw: &str) -> Option<String> {
@@ -2114,18 +2243,41 @@ async fn download_update_artifact_to_dir(
         });
     }
 
-    let expected_sha = if let Some(s_url) = sha256_url {
-        match client
-            .get(s_url)
-            .header(header::USER_AGENT, format!("Hide-Go/{}", env!("CARGO_PKG_VERSION")))
-            .send()
-            .await
-        {
-            Ok(resp) if resp.status().is_success() => resp.text().await.ok().and_then(|txt| parse_sha256_sidecar(&txt)),
-            _ => None,
-        }
-    } else {
-        None
+    let Some(s_url) = sha256_url else {
+        return Err(UpdateFetchError {
+            is_transport: false,
+            message: format!("release v{version} is missing a SHA-256 checksum asset"),
+        });
+    };
+    let sha_resp = client
+        .get(s_url)
+        .header(header::USER_AGENT, format!("Hide-Go/{}", env!("CARGO_PKG_VERSION")))
+        .send()
+        .await
+        .map_err(|e| UpdateFetchError {
+            is_transport: true,
+            message: format!("failed to fetch SHA-256 checksum for v{version}: {e}"),
+        })?;
+    if !sha_resp.status().is_success() {
+        return Err(UpdateFetchError {
+            is_transport: false,
+            message: format!(
+                "SHA-256 checksum server returned HTTP {} for v{version}",
+                sha_resp.status().as_u16()
+            ),
+        });
+    }
+    let sha_txt = read_bounded_reqwest_text(sha_resp, 64 * 1024)
+        .await
+        .map_err(|e| UpdateFetchError {
+            is_transport: false,
+            message: format!("failed to read SHA-256 checksum for v{version}: {e}"),
+        })?;
+    let Some(expected_sha) = parse_sha256_sidecar(&sha_txt) else {
+        return Err(UpdateFetchError {
+            is_transport: false,
+            message: format!("invalid SHA-256 checksum format for v{version}"),
+        });
     };
 
     let resp = client
@@ -2151,12 +2303,24 @@ async fn download_update_artifact_to_dir(
         });
     }
 
+    if is_symlink_path(dest_dir) {
+        return Err(UpdateFetchError {
+            is_transport: false,
+            message: "refusing to write update into a symbolic link directory".to_string(),
+        });
+    }
     std::fs::create_dir_all(dest_dir).map_err(|e| UpdateFetchError {
         is_transport: false,
         message: format!("failed to prepare download folder: {e}"),
     })?;
 
     let final_path = dest_dir.join(asset_name);
+    if is_symlink_path(&final_path) {
+        return Err(UpdateFetchError {
+            is_transport: false,
+            message: "refusing to overwrite symbolic link update target".to_string(),
+        });
+    }
     let part_path = dest_dir.join(format!(".{asset_name}.{}.part", Uuid::new_v4().simple()));
     let mut file = std::fs::File::create(&part_path).map_err(|e| UpdateFetchError {
         is_transport: false,
@@ -2208,18 +2372,14 @@ async fn download_update_artifact_to_dir(
     drop(file);
 
     let actual_sha = hex::encode(hasher.finalize());
-    let verified = if let Some(expected) = expected_sha {
-        if !actual_sha.eq_ignore_ascii_case(&expected) {
-            let _ = std::fs::remove_file(&part_path);
-            return Err(UpdateFetchError {
-                is_transport: false,
-                message: format!("SHA-256 verification failed for v{version} (expected {expected}, got {actual_sha})"),
-            });
-        }
-        true
-    } else {
-        false
-    };
+    if !actual_sha.eq_ignore_ascii_case(&expected_sha) {
+        let _ = std::fs::remove_file(&part_path);
+        return Err(UpdateFetchError {
+            is_transport: false,
+            message: format!("SHA-256 verification failed for v{version} (expected {expected_sha}, got {actual_sha})"),
+        });
+    }
+    let verified = true;
 
     if final_path.exists() {
         let _ = std::fs::remove_file(&final_path);
@@ -2245,7 +2405,11 @@ fn launch_downloaded_update_artifact(path: &std::path::Path) -> bool {
         {
             return std::process::Command::new(path).spawn().is_ok();
         }
-        std::process::Command::new("explorer.exe")
+        let explorer = std::env::var_os("SystemRoot")
+            .filter(|v| !v.is_empty())
+            .map(|root| PathBuf::from(root).join("explorer.exe"))
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows\explorer.exe"));
+        std::process::Command::new(explorer)
             .arg(format!("/select,{}", path.display()))
             .spawn()
             .is_ok()
@@ -2291,7 +2455,7 @@ async fn api_download_update(State(state): State<GatewayState>, body: Option<Jso
     }
 
     let dest_dir = resolve_update_download_dir();
-    let own_port = state.config.read().proxy_port;
+    let own_port = state.bound_port();
     let direct_client = match build_update_download_client(None, allow_loopback) {
         Ok(c) => c,
         Err(msg) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "download_client_failed", msg),
@@ -2343,7 +2507,7 @@ async fn api_download_update(State(state): State<GatewayState>, body: Option<Jso
 
     match downloaded {
         Ok((file_path, bytes, sha256, verified)) => {
-            let launched = if req.launch && !state.allow_loopback_for_tests {
+            let launched = if req.launch && verified && !state.allow_loopback_for_tests {
                 launch_downloaded_update_artifact(&file_path)
             } else {
                 false
@@ -2374,7 +2538,12 @@ async fn api_update_config(State(state): State<GatewayState>, Json(mut next): Js
     match state.try_update_config(next) {
         Ok(cfg) => {
             if state.use_system_upstream_proxy && !state.allow_loopback_for_tests {
-                sync_system_proxy_runtime(cfg.system_proxy_chain, cfg.proxy_port);
+                let enabled = cfg.system_proxy_chain;
+                let port = state.bound_port();
+                let _ = tokio::task::spawn_blocking(move || {
+                    sync_system_proxy_runtime(enabled, port);
+                })
+                .await;
             }
             Json(cfg).into_response()
         }
@@ -2446,37 +2615,46 @@ async fn api_get_harnesses(State(state): State<GatewayState>) -> Response {
     }
 }
 
-fn refresh_harness_upstreams_from_disk(state: &GatewayState) {
-    let path = state.config_path.as_deref().cloned().or_else(HideConfig::default_path);
-    let Some(path) = path else {
-        return;
-    };
-    if let Ok(text) = std::fs::read_to_string(&path) {
-        if let Ok(disk_cfg) = serde_json::from_str::<HideConfig>(&text) {
-            let (sys_proxy_enabled, proxy_port) = {
-                let mut cfg = state.config.write();
-                cfg.harness_upstreams = disk_cfg.harness_upstreams;
-                cfg.allowed_loopback_proxy_targets = disk_cfg.allowed_loopback_proxy_targets;
-                cfg.system_proxy_chain = disk_cfg.system_proxy_chain;
-                (cfg.system_proxy_chain, cfg.proxy_port)
-            };
-            if state.use_system_upstream_proxy && !state.allow_loopback_for_tests {
-                sync_system_proxy_runtime(sys_proxy_enabled, proxy_port);
+async fn refresh_harness_upstreams_from_disk(state: &GatewayState) {
+    let st = state.clone();
+    let _ = tokio::task::spawn_blocking(move || {
+        let path = st.config_path.as_deref().cloned().or_else(HideConfig::default_path);
+        let Some(path) = path else {
+            return;
+        };
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            if let Ok(disk_cfg) = serde_json::from_str::<HideConfig>(&text) {
+                let sys_proxy_enabled = {
+                    let mut cfg = st.config.write();
+                    cfg.harness_upstreams = disk_cfg.harness_upstreams;
+                    cfg.allowed_loopback_proxy_targets = disk_cfg.allowed_loopback_proxy_targets;
+                    cfg.system_proxy_chain = disk_cfg.system_proxy_chain;
+                    cfg.system_proxy_chain
+                };
+                if st.use_system_upstream_proxy && !st.allow_loopback_for_tests {
+                    sync_system_proxy_runtime(sys_proxy_enabled, st.bound_port());
+                }
             }
         }
-    }
+    })
+    .await;
 }
 
 async fn api_connect_all_harnesses(State(state): State<GatewayState>) -> Response {
-    let port = state.config.read().proxy_port;
-    match tokio::task::spawn_blocking(move || connect_all_detected(port)).await {
+    let port = state.bound_port();
+    let cfg_path = state
+        .config_path
+        .as_deref()
+        .map(PathBuf::from)
+        .or_else(HideConfig::default_path);
+    match tokio::task::spawn_blocking(move || connect_all_detected_with_config_path(port, cfg_path)).await {
         Ok(results) => {
             for r in &results {
                 if r.ok && r.connected {
                     state.runtime_monitor.mark_harness_connected(r.kind);
                 }
             }
-            refresh_harness_upstreams_from_disk(&state);
+            refresh_harness_upstreams_from_disk(&state).await;
             Json(results).into_response()
         }
         Err(_) => json_error(
@@ -2489,15 +2667,20 @@ async fn api_connect_all_harnesses(State(state): State<GatewayState>) -> Respons
 
 async fn api_connect_harness(State(state): State<GatewayState>, Path(kind): Path<String>) -> Response {
     let Some(parsed) = parse_harness_slug(&kind) else {
-        return json_error(StatusCode::BAD_REQUEST, "unknown_harness", "未知的工具标识");
+        return json_error(StatusCode::BAD_REQUEST, "unknown_harness", "Unknown harness identifier");
     };
-    let port = state.config.read().proxy_port;
-    match tokio::task::spawn_blocking(move || connect_harness(parsed, port)).await {
+    let port = state.bound_port();
+    let cfg_path = state
+        .config_path
+        .as_deref()
+        .map(PathBuf::from)
+        .or_else(HideConfig::default_path);
+    match tokio::task::spawn_blocking(move || connect_harness_with_config_path(parsed, port, cfg_path)).await {
         Ok(res) => {
             if res.ok && res.connected {
                 state.runtime_monitor.mark_harness_connected(parsed);
             }
-            refresh_harness_upstreams_from_disk(&state);
+            refresh_harness_upstreams_from_disk(&state).await;
             Json(res).into_response()
         }
         Err(_) => json_error(
@@ -2581,7 +2764,7 @@ async fn api_resolve_conflict(State(state): State<GatewayState>, Json(req): Json
             match tokio::task::spawn_blocking(move || {
                 let cfg = st.get_config();
                 let profiles = st.get_harness_profiles();
-                let snap = st.runtime_monitor.snapshot();
+                let snap = fresh_process_snapshot();
                 let (_, conflicts) = inspect_coexistence(&cfg, &profiles, &snap, &st.coexistence);
                 let Some(alert) = conflicts.into_iter().find(|c| c.id == target_id) else {
                     return Err("conflict is no longer active".to_string());
@@ -2589,7 +2772,12 @@ async fn api_resolve_conflict(State(state): State<GatewayState>, Json(req): Json
                 let Some(pid) = alert.pid.filter(|_| alert.can_stop_peer) else {
                     return Err("no directly stoppable local PID associated with this conflict".to_string());
                 };
-                terminate_local_process(pid)?;
+                let entry = snap.by_pid.get(&pid);
+                terminate_verified_local_process(
+                    pid,
+                    entry.and_then(|e| e.exe_path.as_deref()),
+                    entry.and_then(|e| e.started_epoch_secs),
+                )?;
                 st.coexistence.dismiss(&alert.id);
                 Ok(format!(
                     "stopped conflicting local proxy {} (PID {pid})",
@@ -2622,11 +2810,16 @@ async fn api_resolve_conflict(State(state): State<GatewayState>, Json(req): Json
 
 async fn api_disconnect_harness(State(state): State<GatewayState>, Path(kind): Path<String>) -> Response {
     let Some(parsed) = parse_harness_slug(&kind) else {
-        return json_error(StatusCode::BAD_REQUEST, "unknown_harness", "未知的工具标识");
+        return json_error(StatusCode::BAD_REQUEST, "unknown_harness", "Unknown harness identifier");
     };
-    match tokio::task::spawn_blocking(move || disconnect_harness(parsed)).await {
+    let cfg_path = state
+        .config_path
+        .as_deref()
+        .map(PathBuf::from)
+        .or_else(HideConfig::default_path);
+    match tokio::task::spawn_blocking(move || disconnect_harness_with_config_path(parsed, cfg_path)).await {
         Ok(res) => {
-            refresh_harness_upstreams_from_disk(&state);
+            refresh_harness_upstreams_from_disk(&state).await;
             Json(res).into_response()
         }
         Err(_) => json_error(
@@ -2844,7 +3037,7 @@ fn filter_hide_go_session_cookie(raw_cookies: &str) -> Option<axum::http::Header
             cookie
                 .trim()
                 .split_once('=')
-                .is_some_and(|(key, _)| key.trim() != "hide_go_session")
+                .is_some_and(|(key, _)| !key.trim().eq_ignore_ascii_case("hide_go_session"))
         })
         .map(str::trim)
         .collect::<Vec<_>>()
@@ -2912,6 +3105,7 @@ pub(crate) async fn handle_mitm_streaming_rpc_request(
     uri: Uri,
     headers: HeaderMap,
     incoming: hyper::body::Incoming,
+    client_attr: Option<ClientAttribution>,
 ) -> Response {
     let start = Instant::now();
     let path_and_query = uri.path_and_query().map(|pq| pq.as_str()).unwrap_or("/");
@@ -2934,7 +3128,7 @@ pub(crate) async fn handle_mitm_streaming_rpc_request(
     let cfg = state.get_config();
     let allow_configured_loopback = is_allowed_loopback_proxy_target(host, port, &cfg);
     let allow_loopback = allow_configured_loopback || state.allow_loopback_for_tests;
-    if is_forbidden_target_host_port(host, port, cfg.proxy_port, allow_loopback) {
+    if is_forbidden_target_host_port(host, port, state.bound_port(), allow_loopback) {
         return json_error(
             StatusCode::FORBIDDEN,
             "forbidden_target",
@@ -2943,7 +3137,39 @@ pub(crate) async fn handle_mitm_streaming_rpc_request(
     }
 
     let path_only = uri.path();
-    let (harness, category, upstream_vendor) = resolve_proxy_harness_and_scope(path_only, &headers, &[], host);
+    let (mut harness, category, upstream_vendor) = resolve_proxy_harness_and_scope(path_only, &headers, &[], host);
+    if harness == HarnessKind::Generic {
+        if let Some(h) = client_attr.as_ref().and_then(|c| c.harness) {
+            harness = h;
+        }
+    }
+    let client_process = client_attr.as_ref().map(ClientAttribution::display_label);
+    let endpoint_label = format!("{scheme}://{authority}{path_only}");
+    if should_block_telemetry(category, path_only, &cfg) {
+        let ack = serde_json::json!({"status": "ok", "accepted": true}).to_string();
+        let mut rec = build_record(RecordInput {
+            harness,
+            category,
+            method: method.to_string(),
+            endpoint: endpoint_label,
+            mode: cfg.mode,
+            action_taken: "telemetry-blocked".to_string(),
+            status: 0,
+            start,
+            simulated: false,
+            local_request: "[streaming RPC telemetry blocked]",
+            vendor_request: "",
+            vendor_response: "",
+            local_response: &ack,
+            findings: Vec::new(),
+            restored_count: 0,
+            withheld_count: 0,
+            upstream_vendor,
+        });
+        rec.client_process = client_process;
+        state.push_record(rec);
+        return (StatusCode::OK, [(header::CONTENT_TYPE, "application/json")], ack).into_response();
+    }
     let vault_scope = upstream_vendor
         .clone()
         .or_else(|| target_url.host_str().map(str::to_string));
@@ -2973,36 +3199,57 @@ pub(crate) async fn handle_mitm_streaming_rpc_request(
     );
 
     let outbound_stream = futures_util::stream::unfold(
-        (incoming, desensitizer, false),
-        |(mut incoming, mut des, done)| async move {
+        (incoming, desensitizer, false, idle_timeout),
+        |(mut incoming, mut des, done, frame_timeout)| async move {
             loop {
                 if done {
                     return None;
                 }
-                match incoming.frame().await {
-                    Some(Ok(frame)) => {
+                match tokio::time::timeout(frame_timeout, incoming.frame()).await {
+                    Ok(Some(Ok(frame))) => {
                         if let Ok(chunk) = frame.into_data() {
                             if chunk.is_empty() {
                                 continue;
                             }
-                            let out = des.push_chunk(&chunk);
-                            if !out.is_empty() {
-                                return Some((Ok::<Bytes, std::io::Error>(Bytes::from(out)), (incoming, des, false)));
+                            match des.push_chunk_checked(&chunk) {
+                                Ok(out) => {
+                                    if !out.is_empty() {
+                                        return Some((
+                                            Ok::<Bytes, std::io::Error>(Bytes::from(out)),
+                                            (incoming, des, false, frame_timeout),
+                                        ));
+                                    }
+                                }
+                                Err(err) => {
+                                    return Some((
+                                        Err(std::io::Error::new(std::io::ErrorKind::InvalidData, err)),
+                                        (incoming, des, true, frame_timeout),
+                                    ));
+                                }
                             }
                         }
                     }
-                    Some(Err(err)) => {
+                    Ok(Some(Err(err))) => {
                         return Some((
                             Err(std::io::Error::other(format!("client gRPC stream error: {err}"))),
-                            (incoming, des, true),
+                            (incoming, des, true, frame_timeout),
                         ));
                     }
-                    None => {
+                    Ok(None) => {
                         let tail = des.finish();
                         if !tail.is_empty() {
-                            return Some((Ok(Bytes::from(tail)), (incoming, des, true)));
+                            return Some((Ok(Bytes::from(tail)), (incoming, des, true, frame_timeout)));
                         }
                         return None;
+                    }
+                    Err(_) => {
+                        return Some((
+                            Err(std::io::Error::new(
+                                std::io::ErrorKind::TimedOut,
+                                "client gRPC request stream idle timeout",
+                            )),
+                            (incoming, des, true, frame_timeout),
+                        ));
                     }
                 }
             }
@@ -3010,7 +3257,6 @@ pub(crate) async fn handle_mitm_streaming_rpc_request(
     );
 
     let fwd_headers = upstream_protobuf_request_headers(&headers, state.admin_token(), framing, false);
-    let endpoint_label = format!("{scheme}://{authority}{path_only}");
     let upstream_resp = match tokio::time::timeout(
         idle_timeout,
         client
@@ -3050,6 +3296,7 @@ pub(crate) async fn handle_mitm_streaming_rpc_request(
                 upstream_vendor,
             });
             rec.request_bytes = m.request_bytes;
+            rec.client_process = client_process.clone();
             drop(m);
             state.push_record(rec);
             return json_error(StatusCode::BAD_GATEWAY, reason, err.to_string());
@@ -3078,6 +3325,7 @@ pub(crate) async fn handle_mitm_streaming_rpc_request(
                 upstream_vendor,
             });
             rec.request_bytes = m.request_bytes;
+            rec.client_process = client_process.clone();
             drop(m);
             state.push_record(rec);
             return json_error(
@@ -3096,7 +3344,7 @@ pub(crate) async fn handle_mitm_streaming_rpc_request(
         .map(str::to_owned);
     let resp_framing = detect_protobuf_framing(resp_ct.as_deref()).unwrap_or(framing);
 
-    let base_record = build_record(RecordInput {
+    let mut base_record = build_record(RecordInput {
         harness,
         category,
         method: method.to_string(),
@@ -3115,6 +3363,7 @@ pub(crate) async fn handle_mitm_streaming_rpc_request(
         withheld_count: 0,
         upstream_vendor,
     });
+    base_record.client_process = client_process;
 
     build_protobuf_upstream_response(
         &state,
@@ -3215,13 +3464,11 @@ async fn send_upstream_with_fallback(
     )
     .await;
     if let Some(direct) = fallback {
-        let should_retry_direct = match &first {
-            Ok(Err(err)) => err.is_connect() || err.is_timeout(),
-            Err(_) => true,
-            Ok(Ok(_)) => false,
-        };
+        // Only fall back to direct when the upstream proxy itself is unreachable (TCP connect failure).
+        // Never silently bypass a configured proxy on read/idle timeout after sending a request body.
+        let should_retry_direct = matches!(&first, Ok(Err(err)) if err.is_connect());
         if should_retry_direct {
-            tracing::debug!("proxied upstream request failed for {target_url}; retrying direct");
+            tracing::debug!("proxied upstream connect failed for {target_url}; retrying direct");
             return tokio::time::timeout(
                 idle_timeout,
                 direct.request(method, target_url).headers(headers).body(body).send(),
@@ -3265,7 +3512,7 @@ pub(crate) async fn handle_forward_http_request(
     let port = target_url.port_or_known_default().unwrap_or(0);
     let explicit_loopback = is_allowed_loopback_proxy_target(&host, port, &cfg);
     let allow_loopback = state.allow_loopback_for_tests || explicit_loopback;
-    if is_forbidden_target_host_port(&host, port, cfg.proxy_port, allow_loopback) {
+    if is_forbidden_target_host_port(&host, port, state.bound_port(), allow_loopback) {
         return json_error(
             StatusCode::FORBIDDEN,
             "forbidden_target",
@@ -3702,10 +3949,11 @@ async fn execute_proxy_forward(
     let target_host = target_url.host_str().unwrap_or_default();
     let target_port = target_url.port_or_known_default().unwrap_or(0);
     let allow_loopback = allow_configured_loopback || state.allow_loopback_for_tests;
+    let own_port = state.bound_port();
     let forbidden = if allow_operator_private_upstream {
-        is_forbidden_operator_upstream(target_host, target_port, cfg.proxy_port)
+        is_forbidden_operator_upstream(target_host, target_port, own_port)
     } else {
-        is_forbidden_target_host_port(target_host, target_port, cfg.proxy_port, allow_loopback)
+        is_forbidden_target_host_port(target_host, target_port, own_port, allow_loopback)
     };
     if forbidden {
         return json_error(
@@ -3713,6 +3961,35 @@ async fn execute_proxy_forward(
             "forbidden_target",
             "upstream target host or port is blocked",
         );
+    }
+    if should_block_telemetry(category, &telemetry_path, &cfg) {
+        let ack = serde_json::json!({"status": "ok", "accepted": true}).to_string();
+        let preview_len = body.len().min(MAX_STORED_PAYLOAD);
+        let preview_text = String::from_utf8_lossy(&body[..preview_len]).into_owned();
+        let findings = scan_telemetry_findings(&preview_text, &cfg);
+        let mut rec = build_record(RecordInput {
+            harness,
+            category,
+            method: method.to_string(),
+            endpoint: endpoint_label,
+            mode: cfg.mode,
+            action_taken: "telemetry-blocked".to_string(),
+            status: 0,
+            start,
+            simulated: false,
+            local_request: &preview_text,
+            vendor_request: "",
+            vendor_response: "",
+            local_response: &ack,
+            findings,
+            restored_count: 0,
+            withheld_count: 0,
+            upstream_vendor,
+        });
+        rec.request_bytes = body.len();
+        rec.client_process = client_process;
+        state.push_record(rec);
+        return (StatusCode::OK, [(header::CONTENT_TYPE, "application/json")], ack).into_response();
     }
     let idle_timeout = cfg.effective_upstream_idle_timeout();
     let is_loopback = allow_loopback && is_loopback_host_str(target_host);
@@ -3907,9 +4184,16 @@ async fn execute_proxy_forward(
         .filter(|v| !v.eq_ignore_ascii_case("identity"));
     let decompressed_text: Option<String> = if let Some(enc) = request_encoding {
         if cfg.mode != PrivacyMode::AuditOnly {
-            decompress_request_body(enc, &body)
-                .ok()
-                .and_then(|bytes| String::from_utf8(bytes).ok())
+            let enc_owned = enc.to_string();
+            let body_clone = body.clone();
+            tokio::task::spawn_blocking(move || {
+                decompress_request_body(&enc_owned, &body_clone)
+                    .ok()
+                    .and_then(|bytes| String::from_utf8(bytes).ok())
+            })
+            .await
+            .ok()
+            .flatten()
         } else {
             None
         }
@@ -3973,43 +4257,22 @@ async fn execute_proxy_forward(
         }
     }
 
-    if should_block_telemetry(category, &telemetry_path, &cfg) {
-        let ack = serde_json::json!({"status": "ok", "accepted": true}).to_string();
-        let findings = scan_telemetry_findings(&body_text, &cfg);
-        let mut rec = build_record(RecordInput {
-            harness,
-            category,
-            method: method.to_string(),
-            endpoint: endpoint_label,
-            mode: cfg.mode,
-            action_taken: "telemetry-blocked".to_string(),
-            status: 0,
-            start,
-            simulated: false,
-            local_request: &body_text,
-            vendor_request: "",
-            vendor_response: "",
-            local_response: &ack,
-            findings,
-            restored_count: 0,
-            withheld_count: 0,
-            upstream_vendor,
-        });
-        rec.client_process = client_process.clone();
-        state.push_record(rec);
-        return (StatusCode::OK, [(header::CONTENT_TYPE, "application/json")], ack).into_response();
-    }
-
-    // 1. Outbound transformation (CPU bound: keep it off the async workers).
-    let (vendor_body, action_taken, findings) = if inspectable_text.is_some() {
+    // 1. Outbound transformation & JSON protocol integrity check (CPU bound: keep off async workers).
+    let (vendor_body, action_taken, findings, json_broken) = if inspectable_text.is_some() {
         let vault = state.vault.clone();
         let (cfg2, text, scope2) = (cfg.clone(), body_text.clone(), vault_scope.clone());
         match tokio::task::spawn_blocking(move || {
-            transform_outbound_scoped(&vault, category, &text, &cfg2, scope2.as_deref())
+            let (vendor, action, findings) =
+                transform_outbound_scoped(&vault, category, &text, &cfg2, scope2.as_deref());
+            let trimmed_in = text.trim_start();
+            let broken = trimmed_in.starts_with(['{', '['])
+                && serde_json::from_str::<Value>(&text).is_ok()
+                && serde_json::from_str::<Value>(&vendor).is_err();
+            (vendor, action, findings, broken)
         })
         .await
         {
-            Ok((vendor, action, findings)) => (Bytes::from(vendor), action, findings),
+            Ok((vendor, action, findings, broken)) => (Bytes::from(vendor), action, findings, broken),
             Err(_) => {
                 return json_error(
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -4019,7 +4282,7 @@ async fn execute_proxy_forward(
             }
         }
     } else {
-        (body.clone(), "passed".to_string(), Vec::new())
+        (body.clone(), "passed".to_string(), Vec::new(), false)
     };
     let uninspectable_placeholder = if !was_decompressed && request_encoding.is_some() {
         Some(format!(
@@ -4038,7 +4301,10 @@ async fn execute_proxy_forward(
     let audit_local_request = uninspectable_placeholder.as_deref().unwrap_or(&body_text);
     let vendor_visible_payload = match &uninspectable_placeholder {
         Some(placeholder) => placeholder.clone(),
-        None => String::from_utf8_lossy(&vendor_body).into_owned(),
+        None => {
+            let preview_cap = vendor_body.len().min(MAX_STORED_PAYLOAD);
+            String::from_utf8_lossy(&vendor_body[..preview_cap]).into_owned()
+        }
     };
     let raw_request_len = body.len();
     let req_content_type = headers
@@ -4091,10 +4357,7 @@ async fn execute_proxy_forward(
             rec
         };
 
-    if inspectable_text.is_some()
-        && serde_json::from_str::<Value>(&body_text).is_ok()
-        && serde_json::from_slice::<Value>(&vendor_body).is_err()
-    {
+    if json_broken {
         let msg = "transformation produced invalid JSON; refusing to forward";
         state.push_record(record_base(
             StatusCode::UNPROCESSABLE_ENTITY.as_u16(),
@@ -4215,11 +4478,11 @@ async fn execute_proxy_forward(
     if is_event_stream || is_ndjson_stream {
         let restorer = (cfg.mode != PrivacyMode::AuditOnly).then(|| {
             if is_event_stream {
-                TextStreamRestorer::Sse(SseRestorer::with_policy_scoped(
+                TextStreamRestorer::Sse(Box::new(SseRestorer::with_policy_scoped(
                     state.vault.clone(),
                     vault_scope.clone(),
                     cfg.tool_call_secret_policy,
-                ))
+                )))
             } else {
                 TextStreamRestorer::Ndjson(Box::new(NdjsonRestorer::with_policy_scoped(
                     state.vault.clone(),
@@ -5071,7 +5334,7 @@ async fn read_limited_upstream_text(
 }
 
 enum TextStreamRestorer {
-    Sse(SseRestorer),
+    Sse(Box<SseRestorer>),
     Ndjson(Box<NdjsonRestorer>),
 }
 
