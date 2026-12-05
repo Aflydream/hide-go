@@ -392,6 +392,13 @@ fn looks_like_placeholder_value(raw: &str, entity: GuardEntity) -> bool {
                 || lower.starts_with("198.18.")
                 || lower.starts_with("198.19.")
         }
+        GuardEntity::Phone => {
+            if lower.starts_with("+1-555-01") || lower.starts_with("+1 555-01") || lower.starts_with("199-00") {
+                return true;
+            }
+            let digits: String = trimmed.chars().filter(char::is_ascii_digit).collect();
+            digits.starts_with("155501") || digits.starts_with("19900")
+        }
         GuardEntity::Person => matches!(
             lower.as_str(),
             "john doe" | "jane doe" | "foo bar" | "test user" | "admin user" | "张三" | "李四" | "王五"
@@ -883,7 +890,14 @@ fn extract_span_features(
     } else {
         0.0
     };
-    let code_ident_shape = if entity == GuardEntity::Secret && is_code_identifier_shape(raw) {
+    let is_quoted_span = start > 0
+        && matches!(text.as_bytes()[start - 1], b'"' | b'\'')
+        && text.as_bytes().get(end) == Some(&text.as_bytes()[start - 1]);
+    let code_ident_shape = if entity == GuardEntity::Secret
+        && !is_quoted_span
+        && !crate::scanner::has_strong_api_key_prefix(raw)
+        && is_code_identifier_shape(raw)
+    {
         1.0
     } else {
         0.0
@@ -1147,25 +1161,7 @@ impl SpanGuardModel {
             FindingKind::DatabaseUrl => (GuardEntity::Secret, true, 4),
             FindingKind::ProjectPath => (GuardEntity::Other, true, 4),
             FindingKind::ApiKey => {
-                let strong_prefix = raw.starts_with("sk-ant-")
-                    || raw.starts_with("sk-proj-")
-                    || raw.starts_with("sk-")
-                    || raw.starts_with("AKIA")
-                    || raw.starts_with("ASIA")
-                    || raw.starts_with("ghp_")
-                    || raw.starts_with("gho_")
-                    || raw.starts_with("github_pat_")
-                    || raw.starts_with("glpat-")
-                    || raw.starts_with("AIza")
-                    || raw.starts_with("xox")
-                    || raw.starts_with("eyJ")
-                    || raw.starts_with("hf_")
-                    || raw.starts_with("npm_")
-                    || raw.starts_with("pypi-")
-                    || raw.starts_with("LTAI")
-                    || raw.starts_with("AKID")
-                    || raw.starts_with("SG.")
-                    || raw.starts_with("https://");
+                let strong_prefix = crate::scanner::has_strong_api_key_prefix(raw);
                 (GuardEntity::Secret, strong_prefix, 4)
             }
             FindingKind::EnvSecret => {
@@ -1244,7 +1240,13 @@ impl SpanGuardModel {
                         }
                         if let Some(m) = caps.get(1) {
                             let raw = m.as_str();
-                            if raw.len() >= 6 && !is_placeholder_token(raw) && !is_code_identifier_shape(raw) {
+                            let is_quoted = m.start() > 0
+                                && matches!(text.as_bytes()[m.start() - 1], b'"' | b'\'')
+                                && text.as_bytes().get(m.end()) == Some(&text.as_bytes()[m.start() - 1]);
+                            if raw.len() >= 6
+                                && !is_placeholder_token(raw)
+                                && (is_quoted || !is_code_identifier_shape(raw))
+                            {
                                 let conf = Self::score_span(text, m.start(), m.end(), GuardEntity::Secret, false);
                                 if conf >= threshold {
                                     proposed.push(ScoredSpan {
@@ -1591,12 +1593,21 @@ impl SpanGuardModel {
                 continue;
             }
 
+            if span.kind == FindingKind::ApiKey && exact {
+                if looks_like_placeholder_value(raw, GuardEntity::Secret) {
+                    continue;
+                }
+                fused.push(ScoredSpan {
+                    span,
+                    entity,
+                    confidence: 0.99,
+                    priority,
+                });
+                continue;
+            }
+
             let conf = Self::score_span(text, span.start, span.end, entity, exact);
-            let gate = if span.kind == FindingKind::ApiKey && exact {
-                (threshold - 0.15).max(0.50)
-            } else {
-                threshold
-            };
+            let gate = threshold;
             if conf >= gate {
                 fused.push(ScoredSpan {
                     span,

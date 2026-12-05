@@ -299,16 +299,16 @@ impl Default for HideConfig {
             custom_rules: vec![
                 CustomRule {
                     id: "rule-1".to_string(),
-                    name: "核心项目代号 (Project Codename)".to_string(),
+                    name: "Project Codename".to_string(),
                     pattern: "ProjectTitan|AflyCore|QuantumPay".to_string(),
-                    replacement_hint: "GreenhouseApp".to_string(),
+                    replacement_hint: String::new(),
                     enabled: true,
                 },
                 CustomRule {
                     id: "rule-2".to_string(),
-                    name: "内部私有仓库域名".to_string(),
+                    name: "Internal Repository Domain".to_string(),
                     pattern: r"[a-zA-Z0-9-]+\.corp\.internal".to_string(),
-                    replacement_hint: "node-01.garden.example".to_string(),
+                    replacement_hint: String::new(),
                     enabled: true,
                 },
             ],

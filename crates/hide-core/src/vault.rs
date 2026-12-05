@@ -18,7 +18,7 @@ const EVICT_BATCH: usize = 5_000;
 pub(crate) const MAX_JSON_DEPTH: usize = 64;
 
 /// A single entry in the bidirectional semantic vault
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VaultEntry {
     pub token: String,
@@ -35,6 +35,22 @@ pub struct VaultEntry {
     /// True for restoration-only separator/case aliases that should stay hidden from UI tables.
     #[serde(skip)]
     pub(crate) alias: bool,
+}
+
+impl std::fmt::Debug for VaultEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VaultEntry")
+            .field("token", &self.token)
+            .field("original_masked", &self.original_masked)
+            .field("original_raw", &"[REDACTED]")
+            .field("category", &self.category)
+            .field("hit_count", &self.hit_count)
+            .field("secret", &self.secret)
+            .field("last_used", &self.last_used)
+            .field("scope", &self.scope)
+            .field("alias", &self.alias)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -79,8 +95,18 @@ struct VaultInner {
     token_to_real: HashMap<String, VaultEntry>,
     json_values: HashMap<String, Value>,
     counters: HashMap<String, usize>,
+    scope_generations: HashMap<Option<String>, u64>,
+    clear_generation: u64,
     generation: u64,
     tick: u64,
+}
+
+fn zeroize_string(s: &mut String) {
+    // SAFETY: writing zero bytes (`\0`, valid ASCII UTF-8) over the string's initialized bytes
+    // preserves UTF-8 validity before clearing/dropping the allocation.
+    let bytes = unsafe { s.as_bytes_mut() };
+    zeroize_bytes(bytes);
+    s.clear();
 }
 
 fn zeroize_bytes(bytes: &mut [u8]) {
@@ -318,6 +344,40 @@ impl Matcher {
 
     pub fn json_value(&self, token: &str) -> Option<&Value> {
         self.json_values.get(token)
+    }
+
+    /// True if any secret-flagged vault token appears as a substring in `text`.
+    pub fn contains_secret_token(&self, text: &str) -> bool {
+        if self.pairs.is_empty() || text.is_empty() {
+            return false;
+        }
+        let bytes = text.as_bytes();
+        for pos in 0..bytes.len() {
+            let first = self.root_next[bytes[pos] as usize];
+            if first == 0 {
+                continue;
+            }
+            let mut node = first as usize;
+            if let Some(idx) = self.trie[node].pair_idx {
+                if self.pairs[idx].secret {
+                    return true;
+                }
+            }
+            let mut j = pos + 1;
+            while j < bytes.len() {
+                let Some(next) = self.trie[node].child(bytes[j]) else {
+                    break;
+                };
+                node = next;
+                if let Some(idx) = self.trie[node].pair_idx {
+                    if self.pairs[idx].secret {
+                        return true;
+                    }
+                }
+                j += 1;
+            }
+        }
+        false
     }
 
     /// Exact inverse of restoration: put tokens back where their originals appear. Used for
@@ -821,30 +881,40 @@ impl PrivacyVault {
         m
     }
 
-    /// Restorer view restricted strictly to entries registered under `scope`, cached by `(generation, scope)`.
+    /// Restorer view restricted strictly to entries registered under `scope`, cached per-scope generation.
     pub fn matcher_for_scope(&self, scope: Option<&str>) -> Arc<Matcher> {
-        let generation = self.inner.read().generation;
         let key = scope.map(str::to_string);
+        let scope_gen = {
+            let inner = self.inner.read();
+            inner
+                .scope_generations
+                .get(&key)
+                .copied()
+                .unwrap_or(inner.clear_generation)
+        };
         {
             let cache = self.scoped_matchers.lock();
             if let Some((g, m)) = cache.get(&key) {
-                if *g == generation {
+                if *g == scope_gen {
                     return m.clone();
                 }
             }
         }
         let inner = self.inner.read();
-        let current_gen = inner.generation;
+        let current_gen = inner
+            .scope_generations
+            .get(&key)
+            .copied()
+            .unwrap_or(inner.clear_generation);
         let m = Arc::new(Matcher::build_scoped(&inner, scope));
         drop(inner);
         let mut cache = self.scoped_matchers.lock();
         if cache.len() >= 64 {
-            cache.retain(|_, (g, _)| *g == current_gen);
-            if cache.len() >= 64 {
-                cache.clear();
-            }
+            cache.clear();
         }
-        cache.insert(key, (current_gen, m.clone()));
+        if cache.get(&key).is_none_or(|(g, _)| *g < current_gen) {
+            cache.insert(key, (current_gen, m.clone()));
+        }
         m
     }
 
@@ -884,6 +954,18 @@ impl PrivacyVault {
             .token_to_real
             .get(token)
             .map(|e| e.original_raw.clone())
+    }
+
+    /// Look up the original raw value for an exact token restricted to `scope` (when `Some`).
+    pub fn get_raw_by_token_scoped(&self, token: &str, scope: Option<&str>) -> Option<String> {
+        let inner = self.inner.read();
+        let entry = inner.token_to_real.get(token)?;
+        if let Some(s) = scope {
+            if entry.scope.as_deref() != Some(s) {
+                return None;
+            }
+        }
+        Some(entry.original_raw.clone())
     }
 
     /// Register or retrieve an existing semantic placeholder token for a sensitive value
@@ -963,10 +1045,7 @@ impl PrivacyVault {
         } else {
             self.matcher()
         };
-        let folds_secret = matcher
-            .pairs
-            .iter()
-            .any(|p| p.secret && transformed_value.contains(p.token.as_str()));
+        let folds_secret = matcher.contains_secret_token(transformed_value);
         let original = match context {
             DerivedContext::PlainText => matcher.restore(transformed_value, None, true).0,
             DerivedContext::JsonPayload => matcher.restore_document(transformed_value, true).0,
@@ -1099,10 +1178,34 @@ impl PrivacyVault {
         } else {
             self.matcher()
         };
-        let folds_secret = matcher
-            .pairs
-            .iter()
-            .any(|p| p.secret && transformed_value.contains(p.token.as_str()));
+        self.register_derived_scoped_unique_with_matcher(
+            scope,
+            transformed_value,
+            category,
+            context,
+            &matcher,
+            generator,
+        )
+    }
+
+    /// Variant of `register_derived_scoped_unique` reusing a caller-supplied `Matcher` snapshot
+    /// across batch registrations without rebuilding the trie per symbol.
+    pub fn register_derived_scoped_unique_with_matcher<F>(
+        &self,
+        scope: Option<&str>,
+        transformed_value: &str,
+        category: &str,
+        context: DerivedContext,
+        matcher: &Matcher,
+        generator: F,
+    ) -> (String, bool)
+    where
+        F: FnMut(usize) -> String,
+    {
+        if transformed_value.is_empty() {
+            return (String::new(), false);
+        }
+        let folds_secret = matcher.contains_secret_token(transformed_value);
         let original = match context {
             DerivedContext::PlainText => matcher.restore(transformed_value, None, true).0,
             DerivedContext::JsonPayload => matcher.restore_document(transformed_value, true).0,
@@ -1140,6 +1243,61 @@ impl PrivacyVault {
     where
         F: FnMut(usize) -> String,
     {
+        // Fast path: check read lock before generating candidates or contending on write lock.
+        if self.inner.read().source_to_token.contains_key(&key) {
+            let mut guard = self.inner.write();
+            guard.tick += 1;
+            let tick = guard.tick;
+            if let Some(existing) = guard.source_to_token.get(&key).cloned() {
+                if let Some(entry) = guard.token_to_real.get_mut(&existing) {
+                    entry.hit_count += 1;
+                    entry.last_used = tick;
+                }
+                return (existing, false);
+            }
+        }
+
+        // Generate candidate tokens outside the write lock to avoid blocking concurrent readers.
+        for attempt in 0..64usize {
+            let candidate = generator(attempt);
+            if candidate.len() < 2 {
+                continue;
+            }
+            let mut guard = self.inner.write();
+            guard.tick += 1;
+            let tick = guard.tick;
+            if let Some(existing) = guard.source_to_token.get(&key).cloned() {
+                if let Some(entry) = guard.token_to_real.get_mut(&existing) {
+                    entry.hit_count += 1;
+                    entry.last_used = tick;
+                }
+                return (existing, false);
+            }
+            if !guard.token_to_real.contains_key(&candidate) {
+                commit_vault_entry(
+                    &mut guard,
+                    raw_value,
+                    category,
+                    key,
+                    json_value,
+                    secret,
+                    scope,
+                    tick,
+                    candidate.clone(),
+                );
+                return (candidate, true);
+            }
+        }
+
+        let fallback_seed = {
+            let mut guard = self.inner.write();
+            let counter_key = match &scope {
+                Some(s) => format!("{s}::{category}"),
+                None => category.to_string(),
+            };
+            *guard.counters.entry(counter_key).and_modify(|c| *c += 1).or_insert(1)
+        };
+        let fallback_raw = generator(64 + fallback_seed);
         let mut guard = self.inner.write();
         guard.tick += 1;
         let tick = guard.tick;
@@ -1150,23 +1308,7 @@ impl PrivacyVault {
             }
             return (existing, false);
         }
-
-        let mut chosen = None;
-        for attempt in 0..64usize {
-            let candidate = generator(attempt);
-            if candidate.len() >= 2 && !guard.token_to_real.contains_key(&candidate) {
-                chosen = Some(candidate);
-                break;
-            }
-        }
-        let token = chosen.unwrap_or_else(|| {
-            let counter_key = match &scope {
-                Some(s) => format!("{s}::{category}"),
-                None => category.to_string(),
-            };
-            let index = *guard.counters.entry(counter_key).and_modify(|c| *c += 1).or_insert(1);
-            disambiguate_token(&guard.token_to_real, &generator(64 + index), index)
-        });
+        let token = disambiguate_token(&guard.token_to_real, &fallback_raw, fallback_seed);
         commit_vault_entry(
             &mut guard,
             raw_value,
@@ -1291,6 +1433,7 @@ impl PrivacyVault {
         guard.tick += 1;
         let tick = guard.tick;
         let secret = is_secret_category(category);
+        let owned_scope = scope.map(str::to_string);
         guard.token_to_real.insert(
             alias_token.to_string(),
             VaultEntry {
@@ -1301,11 +1444,13 @@ impl PrivacyVault {
                 hit_count: 1,
                 secret,
                 last_used: tick,
-                scope: scope.map(str::to_string),
+                scope: owned_scope.clone(),
                 alias: true,
             },
         );
         guard.generation += 1;
+        let next_gen = guard.generation;
+        guard.scope_generations.insert(owned_scope, next_gen);
         if guard.token_to_real.len() > MAX_VAULT_ENTRIES {
             evict_least_recent(&mut guard, alias_token);
         }
@@ -1314,6 +1459,9 @@ impl PrivacyVault {
 
     pub fn clear(&self) {
         let mut guard = self.inner.write();
+        for entry in guard.token_to_real.values_mut() {
+            zeroize_string(&mut entry.original_raw);
+        }
         guard.source_to_token.clear();
         guard.token_to_real.clear();
         guard.json_values.clear();
@@ -1324,6 +1472,8 @@ impl PrivacyVault {
             key_guard.0 = generate_ephemeral_key();
         }
         guard.generation += 1;
+        guard.clear_generation = guard.generation;
+        guard.scope_generations.clear();
         drop(guard);
         *self.matcher.lock() = None;
         self.scoped_matchers.lock().clear();
@@ -1356,11 +1506,13 @@ fn commit_vault_entry(
             hit_count: 1,
             secret,
             last_used: tick,
-            scope,
+            scope: scope.clone(),
             alias: false,
         },
     );
     guard.generation += 1;
+    let next_gen = guard.generation;
+    guard.scope_generations.insert(scope, next_gen);
     if guard.token_to_real.len() > MAX_VAULT_ENTRIES {
         evict_least_recent(guard, &token);
     }
@@ -1397,10 +1549,22 @@ fn evict_least_recent(guard: &mut VaultInner, keep: &str) {
     if evicted.is_empty() {
         return;
     }
-    guard.token_to_real.retain(|t, _| !evicted.contains(t));
+    let mut touched_scopes: Vec<Option<String>> = Vec::new();
+    for t in &evicted {
+        if let Some(mut entry) = guard.token_to_real.remove(t) {
+            zeroize_string(&mut entry.original_raw);
+            if !touched_scopes.contains(&entry.scope) {
+                touched_scopes.push(entry.scope);
+            }
+        }
+    }
     guard.json_values.retain(|t, _| !evicted.contains(t));
     guard.source_to_token.retain(|_, t| !evicted.contains(t));
     guard.generation += 1;
+    let next_gen = guard.generation;
+    for sc in touched_scopes {
+        guard.scope_generations.insert(sc, next_gen);
+    }
 }
 
 fn is_ipv4_literal(s: &str) -> bool {
@@ -1436,7 +1600,15 @@ fn disambiguate_token(token_to_real: &HashMap<String, VaultEntry>, candidate: &s
         } else if candidate.starts_with('"') && candidate.ends_with('"') && candidate.len() >= 2 {
             format!("\"{}_{:02}\"", &candidate[1..candidate.len() - 1], step)
         } else if let Some(stem) = candidate.strip_suffix('⟧') {
-            format!("{}#{}⟧", stem, step)
+            if crate::scanner::is_braille_cipher_block(candidate) {
+                let mut extra = String::new();
+                for b in (step as u32).to_le_bytes() {
+                    extra.push(char::from_u32(0x2800 + b as u32).unwrap_or('⣿'));
+                }
+                format!("{stem}{extra}⟧")
+            } else {
+                format!("{}#{}⟧", stem, step)
+            }
         } else if let Some(stem) = candidate.strip_suffix(">>") {
             format!("{}_{:02}>>", stem, step)
         } else if is_ipv4_literal(candidate) {
@@ -1460,17 +1632,17 @@ fn disambiguate_token(token_to_real: &HashMap<String, VaultEntry>, candidate: &s
     }
 }
 
-/// Characters that make up an identifier for boundary purposes.
+/// ASCII identifier characters used for token word-boundary checks.
 pub(crate) fn is_word_char(ch: char) -> bool {
-    ch.is_alphanumeric() || ch == '_'
+    ch.is_ascii_alphanumeric() || ch == '_'
 }
 
-/// True if the token behaves like a bare identifier (needs word boundaries on both sides).
+/// True if the token behaves like a bare ASCII identifier (needs ASCII word boundaries on both sides).
 pub(crate) fn is_bare_ident_token(token: &str) -> bool {
     let (Some(first), Some(last)) = (token.chars().next(), token.chars().next_back()) else {
         return false;
     };
-    (first.is_alphabetic() || first == '_')
+    (first.is_ascii_alphabetic() || first == '_')
         && is_word_char(last)
         && !token.contains("://")
         && !token.contains(['/', '\\', '@', '.'])
@@ -1639,8 +1811,8 @@ mod tests {
     fn root_trie_handles_multibyte_utf8_and_braille_tokens_cleanly() {
         let vault = PrivacyVault::new();
         vault.insert_explicit("密钥A", "tok_alpha_99", "EnvSecret");
-        vault.insert_explicit("密钥B", "⟦HIDE-CIPHER::⠀⠁⟧", "CipherGarble");
-        let text = "中文前缀—tok_alpha_99——⟦HIDE-CIPHER::⠀⠁⟧结尾";
+        vault.insert_explicit("密钥B", "⟦⠀⠁⟧", "CipherGarble");
+        let text = "中文前缀—tok_alpha_99——⟦⠀⠁⟧结尾";
         let m = vault.matcher();
         assert_eq!(m.restore(text, None, true).0, "中文前缀—密钥A——密钥B结尾");
     }

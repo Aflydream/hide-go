@@ -325,11 +325,70 @@ pub fn compile_custom_regex(pattern: &str) -> Result<Regex, String> {
 pub fn validate_custom_rules(rules: &[CustomRule]) -> Result<(), String> {
     for rule in rules {
         if rule.pattern.trim().is_empty() {
-            return Err(format!("规则「{}」的正则表达式为空", rule.name));
+            return Err(format!("Rule '{}': pattern is empty", rule.name));
         }
-        compile_custom_regex(&rule.pattern).map_err(|e| format!("规则「{}」无法编译：{}", rule.name, e))?;
+        compile_custom_regex(&rule.pattern).map_err(|e| format!("Rule '{}': invalid regex ({})", rule.name, e))?;
     }
     Ok(())
+}
+
+/// Shared high-specificity API key / webhook prefix table synchronized with `BUILTIN_RULES`.
+pub fn has_strong_api_key_prefix(raw: &str) -> bool {
+    raw.starts_with("sk-ant-")
+        || raw.starts_with("sk-proj-")
+        || raw.starts_with("sk-")
+        || raw.starts_with("sk_live_")
+        || raw.starts_with("sk_test_")
+        || raw.starts_with("rk_live_")
+        || raw.starts_with("rk_test_")
+        || raw.starts_with("AKIA")
+        || raw.starts_with("ASIA")
+        || raw.starts_with("ghp_")
+        || raw.starts_with("gho_")
+        || raw.starts_with("ghu_")
+        || raw.starts_with("ghs_")
+        || raw.starts_with("ghr_")
+        || raw.starts_with("github_pat_")
+        || raw.starts_with("glpat-")
+        || raw.starts_with("glrt-")
+        || raw.starts_with("glptt-")
+        || raw.starts_with("gloass-")
+        || raw.starts_with("AIza")
+        || raw.starts_with("xox")
+        || raw.starts_with("eyJ")
+        || raw.starts_with("hf_")
+        || raw.starts_with("npm_")
+        || raw.starts_with("pypi-")
+        || raw.starts_with("gsk_")
+        || raw.starts_with("pplx-")
+        || raw.starts_with("r8_")
+        || raw.starts_with("LTAI")
+        || raw.starts_with("AKID")
+        || raw.starts_with("SG.")
+        || raw.starts_with("xai-")
+        || raw.starts_with("https://hooks.slack.com/")
+        || raw.starts_with("https://oapi.dingtalk.com/")
+        || raw.starts_with("https://open.feishu.cn/")
+        || raw.starts_with("https://qyapi.weixin.qq.com/")
+        || raw.starts_with("https://discord.com/api/webhooks/")
+        || raw.starts_with("https://discordapp.com/api/webhooks/")
+        || raw.starts_with("https://ptb.discord.com/api/webhooks/")
+        || raw.starts_with("https://canary.discord.com/api/webhooks/")
+}
+
+/// True when `val` is a Braille cipher block (`⟦...⟧` with Braille-only payload).
+pub fn is_braille_cipher_block(val: &str) -> bool {
+    let Some(inner) = val.strip_prefix('⟦').and_then(|s| s.strip_suffix('⟧')) else {
+        return false;
+    };
+    let mut count = 0usize;
+    for ch in inner.chars() {
+        if !('\u{2800}'..='\u{28FF}').contains(&ch) {
+            return false;
+        }
+        count += 1;
+    }
+    count >= 2
 }
 
 fn normalize_key_snake(key: &str) -> String {
@@ -546,11 +605,11 @@ fn is_work_tag_path(s: &str) -> bool {
     false
 }
 
-/// Check if a value is already a Hide-Go placeholder token
+/// Check if a value is a reserved non-routable placeholder format (live vault tokens are
+/// tracked authoritatively via `PrivacyVault::contains_token_in_scope` and `Matcher::token_ranges`).
 pub fn is_placeholder_token(val: &str) -> bool {
     let trimmed = val.trim();
-    (trimmed.starts_with("<<") && trimmed.ends_with(">>"))
-        || trimmed.starts_with("⟦HIDE-CIPHER::")
+    is_braille_cipher_block(trimmed)
         || trimmed.starts_with("sk-sem-")
         || trimmed.contains("db_pass_placeholder_")
         || trimmed.contains(".db.example:")
@@ -559,18 +618,6 @@ pub fn is_placeholder_token(val: &str) -> bool {
         || trimmed.contains("workspace\\user_")
         || trimmed.contains("workspace\\\\user_")
         || is_work_tag_path(trimmed)
-        || trimmed
-            .strip_prefix("key_ref_")
-            .is_some_and(|t| looks_like_generated_tag(t, 20, false))
-        || trimmed
-            .strip_prefix("sec_")
-            .is_some_and(|t| looks_like_generated_tag(t, 18, false))
-        || trimmed
-            .strip_prefix("tok_")
-            .is_some_and(|t| looks_like_generated_tag(t, 24, false))
-        || trimmed
-            .strip_prefix("ref_")
-            .is_some_and(|t| looks_like_generated_tag(t, 10, true))
         || trimmed.ends_with(".example.internal")
         || trimmed.ends_with("@sandbox.example.org")
         || trimmed.starts_with("git-ref-placeholder-")
