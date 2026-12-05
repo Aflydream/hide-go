@@ -446,6 +446,12 @@ fn transform_pb_outbound_recursive(bytes: &[u8], st: &mut OutboundWalkState<'_>,
                 PrivacyMode::AllHide => {
                     if is_all_hide_pb_metadata(text, st.cfg) {
                         (text.to_string(), Vec::new())
+                    } else if st.category == TrafficCategory::CodebaseIndexing
+                        && st.cfg.all_hide.enable_telemetry_chaff
+                        && text.len() < 32
+                    {
+                        let res = SemanticDesensitizer::process_with_scope(text, st.cfg, st.vault, st.scope);
+                        (res.transformed_payload, res.findings)
                     } else {
                         let out = AllHideEngine::process_with_scope(text, st.category, st.cfg, st.vault, st.scope);
                         (out.vendor_payload, out.findings)
