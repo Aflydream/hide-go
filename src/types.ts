@@ -334,10 +334,17 @@ export interface ConflictAlert {
   canStopPeer: boolean;
 }
 
+export interface HarnessConfigDrift {
+  kind: HarnessKind;
+  currentTarget?: string | null;
+  driftKind: 'direct-upstream' | 'official-default' | 'loopback-peer' | string;
+}
+
 export interface RuntimeHealthResponse {
   runningHarnesses: RunningHarnessNotice[];
   peerRelays: PeerRelayInfo[];
   conflicts: ConflictAlert[];
+  configDrifts?: HarnessConfigDrift[];
 }
 
 export type ConflictResolutionAction = 'stop-peer' | 'switch-hidego-audit' | 'dismiss';
