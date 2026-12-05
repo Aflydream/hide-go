@@ -279,6 +279,59 @@ function RestartReminderBanner() {
   );
 }
 
+function ConfigDriftBanner() {
+  const { runtimeHealth, refreshHarnesses, refreshRuntimeHealth, refreshConfig, navigate } = useStore();
+  const { locale, t } = useI18n();
+  const toast = useToast();
+  const [reconnecting, setReconnecting] = useState(false);
+  const drifts = runtimeHealth?.configDrifts ?? [];
+  if (drifts.length === 0) return null;
+  const sep = locale === 'zh-CN' ? '、' : ', ';
+  const names = drifts.map((d) => getHarnessLabel(d.kind, locale)).join(sep);
+
+  const handleReconnectAll = async () => {
+    setReconnecting(true);
+    try {
+      const results = await Promise.all(drifts.map((d) => api.connectHarness(d.kind)));
+      await Promise.all([refreshHarnesses(), refreshRuntimeHealth(), refreshConfig()]);
+      const okCount = results.filter((r) => r.ok).length;
+      toast.push({
+        tone: okCount === results.length ? 'brand' : 'warn',
+        title: t('shell.driftReconnectDone', { count: okCount }),
+      });
+    } catch (e) {
+      toast.push({ tone: 'danger', title: t('integrations.connectFailedToast'), body: (e as Error).message });
+    } finally {
+      setReconnecting(false);
+    }
+  };
+
+  return (
+    <div role="status" className="mx-5 mt-3 flex items-center gap-2.5 rounded-xl border border-warn/25 bg-warn/10 px-4 py-2 text-xs">
+      <WarningCircle aria-hidden="true" size={14} weight="bold" className="shrink-0 text-warn" />
+      <span className="font-semibold text-warn">{t('shell.driftBannerTitle', { tools: names })}</span>
+      <span className="truncate text-fg-muted">{t('shell.driftBannerBody')}</span>
+      <div className="ml-auto flex shrink-0 items-center gap-3">
+        <button
+          type="button"
+          onClick={() => navigate('integrations', { tool: drifts[0]!.kind })}
+          className="cursor-pointer font-medium text-fg-muted underline-offset-2 hover:text-fg hover:underline"
+        >
+          {t('shell.driftBannerInspect')}
+        </button>
+        <button
+          type="button"
+          disabled={reconnecting}
+          onClick={() => void handleReconnectAll()}
+          className="cursor-pointer font-medium text-fg underline-offset-2 hover:underline disabled:opacity-50"
+        >
+          {t('shell.driftBannerReconnect')}
+        </button>
+      </div>
+    </div>
+  );
+}
+
 function ConflictResolutionModal() {
   const { config, runtimeHealth, resolveConflict } = useStore();
   const { t } = useI18n();
@@ -417,6 +470,7 @@ function Shell() {
             <TopBar navItems={navItems} />
             <ConnectionBanner />
             <AuditWarning />
+            <ConfigDriftBanner />
             <RestartReminderBanner />
             <Main />
           </div>
