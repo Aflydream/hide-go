@@ -76,9 +76,33 @@ pub fn is_schema_key(key: &str) -> bool {
     )
 }
 
+/// Keys that transition from top-level API request envelope into user/tool content.
+/// Schema-container skipping only applies outside these subtrees.
+pub fn is_content_entry_key(key: &str) -> bool {
+    matches!(
+        key,
+        "messages"
+            | "contents"
+            | "input"
+            | "prompt"
+            | "content"
+            | "parts"
+            | "arguments"
+            | "args"
+            | "partial_json"
+            | "output"
+            | "result"
+            | "response"
+            | "functionResponse"
+            | "function_response"
+            | "functionCall"
+            | "function_call"
+    )
+}
+
 /// API-surface schema/config containers whose keys and strings describe protocol
 /// definitions (e.g. tool definitions, parameter schemas, generation settings) rather
-/// than user content. Semantic desensitizer leaves them verbatim.
+/// than user content. Semantic desensitizer leaves them verbatim at envelope level.
 pub fn is_api_schema_container_key(key: &str) -> bool {
     matches!(
         key,
@@ -145,8 +169,12 @@ pub fn is_opaque_block(map: &Map<String, Value>) -> bool {
     match map.get("type").and_then(Value::as_str) {
         Some("thinking") => map.contains_key("thinking") || map.contains_key("signature"),
         Some("redacted_thinking") => map.contains_key("data"),
-        Some("reasoning") => map.contains_key("encrypted_content") || map.contains_key("summary"),
-        Some("image" | "document") => map.contains_key("source"),
+        Some("reasoning") => map.contains_key("encrypted_content"),
+        Some("image") => map.contains_key("source"),
+        Some("document") => map
+            .get("source")
+            .and_then(Value::as_object)
+            .is_some_and(|src| src.get("type").and_then(Value::as_str) != Some("text")),
         Some("input_image" | "input_file") => {
             map.contains_key("image_url")
                 || map.contains_key("file_data")

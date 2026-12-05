@@ -173,7 +173,8 @@ pub fn verify_margin_liquidation(wallet_signature: &str) -> bool {
         let secret_text = "Confidential algorithm in /Users/dev/AflyCore/engine.rs";
 
         let cipher_out = AllHideEngine::process(secret_text, TrafficCategory::InteractivePrompt, &cfg, &vault);
-        assert!(cipher_out.vendor_payload.starts_with("⟦HIDE-CIPHER::"));
+        assert!(crate::scanner::is_braille_cipher_block(&cipher_out.vendor_payload));
+        assert!(!cipher_out.vendor_payload.contains("HIDE-CIPHER"));
         assert!(!cipher_out.vendor_payload.contains("Confidential"));
 
         let decoded =
@@ -188,7 +189,7 @@ pub fn verify_margin_liquidation(wallet_signature: &str) -> bool {
     }
 
     #[test]
-    fn test_audit_3_full_pem_private_key_block_masking() {
+    fn test_full_pem_private_key_block_masking() {
         let cfg = HideConfig::default();
         let vault = PrivacyVault::new();
         let pem_payload = "Here is the key:\n-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA99887766554433221100aabbccddeeff\nSuperSecretPrivateKeyBodyLine2==\n-----END RSA PRIVATE KEY-----\nEnd.";
@@ -207,7 +208,7 @@ pub fn verify_margin_liquidation(wallet_signature: &str) -> bool {
     }
 
     #[test]
-    fn test_audit_4_json_desensitization_escaped_windows_path_password_and_quoted_db_url() {
+    fn test_json_desensitization_escaped_windows_path_password_and_quoted_db_url() {
         let cfg = HideConfig::default();
         let vault = PrivacyVault::new();
 
@@ -240,7 +241,7 @@ pub fn verify_margin_liquidation(wallet_signature: &str) -> bool {
     }
 
     #[test]
-    fn test_audit_5_strict_literal_masking_and_keyed_cipher_protection() {
+    fn test_strict_literal_masking_and_keyed_cipher_protection() {
         let mut cfg = HideConfig::default();
         cfg.mode = PrivacyMode::AllHide;
         cfg.all_hide.strict_literal_masking = true;
@@ -278,7 +279,7 @@ pub fn verify_margin_liquidation(wallet_signature: &str) -> bool {
     }
 
     #[test]
-    fn test_audit_6_vault_collision_prevention_comments_and_symbols() {
+    fn test_vault_collision_prevention_comments_and_symbols() {
         let mut cfg = HideConfig::default();
         cfg.mode = PrivacyMode::AllHide;
         cfg.all_hide.enable_isomorphic_camouflage = true;
@@ -315,7 +316,7 @@ pub fn verify_margin_liquidation(wallet_signature: &str) -> bool {
     }
 
     #[test]
-    fn test_audit_8_stream_restorer_prefix_token_chunk_boundary() {
+    fn test_stream_restorer_prefix_token_chunk_boundary() {
         let vault = PrivacyVault::new();
         vault.insert_explicit("10.0.0.10", "10.254.100.1", "InternalIp");
         vault.insert_explicit("10.0.0.19", "10.254.100.19", "InternalIp");
@@ -332,7 +333,7 @@ pub fn verify_margin_liquidation(wallet_signature: &str) -> bool {
     }
 
     #[tokio::test]
-    async fn test_audit_1_and_2_real_upstream_proxy_streaming_and_admin_auth() {
+    async fn test_real_upstream_proxy_streaming_and_admin_auth() {
         use axum::{
             body::Bytes,
             http::{HeaderMap, StatusCode},
@@ -412,7 +413,7 @@ pub fn verify_margin_liquidation(wallet_signature: &str) -> bool {
 
         let client = reqwest::Client::builder().no_proxy().build().unwrap();
 
-        // 3. Verify Audit #2: Unauthenticated /api/vault and cross-origin requests are rejected
+        // 3. Unauthenticated /api/vault and cross-origin requests are rejected
         let unauth_res = client
             .get(format!("http://{}/api/vault", gateway_addr))
             .send()
@@ -437,7 +438,7 @@ pub fn verify_margin_liquidation(wallet_signature: &str) -> bool {
             .unwrap();
         assert_eq!(auth_res.status(), StatusCode::OK);
 
-        // 4. Verify Audit #1: Real upstream forwarding (non-streaming JSON)
+        // 4. Real upstream forwarding (non-streaming JSON)
         let req_body = serde_json::json!({
             "model": "claude-3-7-sonnet",
             "stream": false,
@@ -461,7 +462,7 @@ pub fn verify_margin_liquidation(wallet_signature: &str) -> bool {
         assert_eq!(proxy_json["id"], "upstream_real_msg");
         assert_eq!(proxy_json["echo"], "Use key sk-ant-api03-real-secret-key-9999999999");
 
-        // 5. Verify Audit #1: Real upstream forwarding with `stream: true` SSE
+        // 5. Real upstream forwarding with `stream: true` SSE
         let stream_req_body = serde_json::json!({
             "model": "claude-3-7-sonnet",
             "stream": true,

@@ -454,7 +454,8 @@ fn s06_braille_ciphertext_tampering_rejected_by_hmac() {
     let salt = "test-project-salt-2026";
     let plaintext = "TOP_SECRET_VALUE_2026";
     let cipher = AllHideEngine::encode_keyed_braille_cipher(plaintext, salt, &vault);
-    assert!(cipher.starts_with("⟦HIDE-CIPHER::"));
+    assert!(hide_core::scanner::is_braille_cipher_block(&cipher));
+    assert!(!cipher.contains("HIDE-CIPHER"));
     assert!(cipher.ends_with('⟧'));
 
     // Untouched ciphertext authenticates and decrypts cleanly.

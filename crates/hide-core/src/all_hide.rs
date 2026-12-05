@@ -10,7 +10,7 @@
 
 use crate::config::{CoverTheme, FindingKind, HideConfig, LeakFinding, TrafficCategory};
 use crate::desensitizer::SemanticDesensitizer;
-use crate::protocol::{is_opaque_block, is_schema_key, is_structural_key, is_tool_call_object};
+use crate::protocol::{is_content_entry_key, is_opaque_block, is_schema_key, is_structural_key, is_tool_call_object};
 use crate::scanner::is_placeholder_token;
 use crate::vault::{mask_preview, reserialize_like, DerivedContext, PrivacyVault, MAX_JSON_DEPTH};
 use once_cell::sync::Lazy;
@@ -980,8 +980,8 @@ impl AllHideEngine {
                 findings: vec![LeakFinding {
                     kind: FindingKind::GitMetadata,
                     label: match category {
-                        TrafficCategory::Telemetry => "静默遥测已在本地拦截并应答".to_string(),
-                        _ => "后台代码索引已替换为同结构诱饵内容".to_string(),
+                        TrafficCategory::Telemetry => "Telemetry intercepted locally".to_string(),
+                        _ => "Indexing payload replaced with decoy".to_string(),
                     },
                     original_preview: format!("Payload ({} bytes)", payload.len()),
                     replacement_token: "<<CHAFF_DECOY_PAYLOAD>>".to_string(),
@@ -1006,7 +1006,7 @@ impl AllHideEngine {
                 // own schema so All-Hide never breaks harness tool invocation or file-edit calls.
                 let mut protected = HashSet::new();
                 collect_declared_schema_identifiers(&value, &mut protected, 0);
-                Self::transform_json_content(&mut value, config, vault, scope, &protected, &mut stats, 0);
+                Self::transform_json_content(&mut value, config, vault, scope, &protected, &mut stats, 0, false);
                 reserialize_like(trimmed, &value)
             }
             None => {
@@ -1027,13 +1027,13 @@ impl AllHideEngine {
             actions.push("all-hide-cipher");
         }
         let layers = [
-            (&stats.literal, "All-Hide 严格字面量掩码", "high"),
-            (&stats.camouflage, "同构领域伪装", "high"),
-            (&stats.cipher, "All-Hide 密钥流加密乱码", "critical"),
+            (&stats.literal, "All-Hide Strict Literal Masking", "high"),
+            (&stats.camouflage, "Isomorphic Domain Camouflage", "high"),
+            (&stats.cipher, "All-Hide Keyed Stream Cipher", "critical"),
         ];
         for ((count, original, token), label, severity) in layers {
             if *count > 0 {
-                let label = if label == "同构领域伪装" {
+                let label = if label == "Isomorphic Domain Camouflage" {
                     format!("{label} ({:?})", ah.cover_theme)
                 } else {
                     label.to_string()
@@ -1070,6 +1070,7 @@ impl AllHideEngine {
         protected: &HashSet<String>,
         stats: &mut LayerStats,
         depth: usize,
+        in_user_content: bool,
     ) {
         if depth >= MAX_JSON_DEPTH {
             if let Value::String(s) = value {
@@ -1089,30 +1090,54 @@ impl AllHideEngine {
                 }
                 let tool_call = is_tool_call_object(map);
                 for (key, item) in map.iter_mut() {
+                    let is_legacy_function_call_invocation = key == "function_call"
+                        && item
+                            .as_object()
+                            .is_some_and(|o| o.contains_key("arguments") || o.contains_key("args"));
                     // Preserve protocol schema, tool names, and harness system instructions
                     // (secrets/paths inside system instructions were already scrubbed by SemanticDesensitizer).
                     if is_structural_key(key)
-                        || is_schema_key(key)
-                        || matches!(
-                            key.as_str(),
-                            "system" | "systemInstruction" | "system_instruction" | "instructions"
-                        )
+                        || (!in_user_content && is_schema_key(key) && !is_legacy_function_call_invocation)
+                        || (!in_user_content
+                            && matches!(
+                                key.as_str(),
+                                "system" | "systemInstruction" | "system_instruction" | "instructions"
+                            ))
                         || (tool_call && key == "name")
                     {
                         continue;
                     }
-                    Self::transform_json_content(item, config, vault, scope, protected, stats, depth + 1);
+                    let child_in_content = in_user_content || is_content_entry_key(key);
+                    Self::transform_json_content(
+                        item,
+                        config,
+                        vault,
+                        scope,
+                        protected,
+                        stats,
+                        depth + 1,
+                        child_in_content,
+                    );
                 }
             }
-            Value::Array(items) => items
-                .iter_mut()
-                .for_each(|v| Self::transform_json_content(v, config, vault, scope, protected, stats, depth + 1)),
+            Value::Array(items) => items.iter_mut().for_each(|v| {
+                Self::transform_json_content(v, config, vault, scope, protected, stats, depth + 1, in_user_content)
+            }),
             Value::String(s) => {
                 let st = s.trim();
                 if st.starts_with(['{', '[']) && depth + 1 < MAX_JSON_DEPTH {
                     if let Ok(mut inner) = serde_json::from_str::<Value>(st) {
                         // Nested tool arguments: transform values, keep the parameter names.
-                        Self::transform_json_content(&mut inner, config, vault, scope, protected, stats, depth + 1);
+                        Self::transform_json_content(
+                            &mut inner,
+                            config,
+                            vault,
+                            scope,
+                            protected,
+                            stats,
+                            depth + 1,
+                            true,
+                        );
                         *s = reserialize_like(st, &inner);
                         return;
                     }
@@ -1183,7 +1208,7 @@ impl AllHideEngine {
         let findings = (stats.literal.0 > 0)
             .then(|| LeakFinding {
                 kind: FindingKind::ProprietaryCodeSymbol,
-                label: "All-Hide 严格字面量掩码".to_string(),
+                label: "All-Hide Strict Literal Masking".to_string(),
                 original_preview: mask_preview(&stats.literal.1),
                 replacement_token: stats.literal.2.clone(),
                 severity: "high".to_string(),
@@ -1206,61 +1231,42 @@ impl AllHideEngine {
         if !text.contains('"') && !text.contains('\'') {
             return text.to_string();
         }
-        let tokens = vault.matcher_for_scope(scope).token_ranges(text);
-        let mut raw_comments: Vec<(usize, usize)> = if text.contains("//") {
-            LINE_COMMENT_RE
-                .captures_iter(text)
-                .filter_map(|caps| caps.get(1).map(|m| (m.start(), m.end())))
-                .collect()
+        let matcher = if scope.is_some() {
+            vault.matcher_for_scope(scope)
         } else {
-            Vec::new()
+            vault.matcher()
         };
-        if text.contains('#') {
-            raw_comments.extend(
-                HASH_COMMENT_RE
-                    .captures_iter(text)
-                    .filter_map(|caps| caps.get(1).map(|m| (m.start(), m.end()))),
-            );
-        }
-        raw_comments.sort_unstable();
-        let mut comment_ranges: Vec<(usize, usize)> = Vec::with_capacity(raw_comments.len());
-        for (cs, ce) in raw_comments {
-            if let Some(last) = comment_ranges.last_mut() {
-                if cs <= last.1 {
-                    last.1 = last.1.max(ce);
-                    continue;
-                }
-            }
-            comment_ranges.push((cs, ce));
-        }
+        let tokens = matcher.token_ranges(text);
+        let quoted_spans: Vec<(usize, usize)> = QUOTED_LITERAL_RE
+            .find_iter(text)
+            .map(|m| (m.start(), m.end()))
+            .collect();
+        let comment_ranges = find_comment_ranges_outside_quotes(text, &quoted_spans);
         let lex = lexicon_for(theme);
         let mut out = String::with_capacity(text.len());
         let mut last = 0;
 
-        for m in QUOTED_LITERAL_RE.find_iter(text) {
-            let c_idx = comment_ranges.partition_point(|&(cs, _)| cs <= m.start());
-            if c_idx > 0 && comment_ranges[c_idx - 1].1 >= m.end() {
+        for (m_start, m_end) in quoted_spans {
+            let c_idx = comment_ranges.partition_point(|&(cs, _)| cs <= m_start);
+            if c_idx > 0 && comment_ranges[c_idx - 1].1 >= m_end {
                 continue;
             }
-            let lit = m.as_str();
+            let lit = &text[m_start..m_end];
             let inner = &lit[1..lit.len() - 1];
             // Avoid mistaking English contractions (e.g. "don't think it's") for single-quoted literals.
             if lit.starts_with('\'') {
-                let prev_alnum = text[..m.start()]
+                let prev_alnum = text[..m_start]
                     .chars()
                     .next_back()
                     .is_some_and(|c| c.is_ascii_alphanumeric());
-                let next_alnum = text[m.end()..]
-                    .chars()
-                    .next()
-                    .is_some_and(|c| c.is_ascii_alphanumeric());
+                let next_alnum = text[m_end..].chars().next().is_some_and(|c| c.is_ascii_alphanumeric());
                 if prev_alnum || next_alnum {
                     continue;
                 }
             }
-            let t_idx = tokens.partition_point(|&(a, _)| a <= m.start() + 1);
-            let inside_token = t_idx > 0 && tokens[t_idx - 1].1 >= m.end() - 1;
-            if should_preserve_quoted_literal(text, m.start(), inner, protected)
+            let t_idx = tokens.partition_point(|&(a, _)| a <= m_start + 1);
+            let inside_token = t_idx > 0 && tokens[t_idx - 1].1 >= m_end - 1;
+            if should_preserve_quoted_literal(text, m_start, inner, protected)
                 || is_placeholder_token(inner)
                 || inner.starts_with("<<HIDE_")
                 || inside_token
@@ -1269,22 +1275,31 @@ impl AllHideEngine {
             }
             let quote = &lit[..1];
             let placeholders: Vec<&str> = FORMAT_PLACEHOLDER_RE.find_iter(inner).map(|pm| pm.as_str()).collect();
-            let (cover, _) = vault.register_derived_scoped_unique(
+            let (cover, _) = vault.register_derived_scoped_unique_with_matcher(
                 scope,
                 inner,
                 "StrictStringLiteral",
                 DerivedContext::PlainText,
+                &matcher,
                 |attempt| {
-                    let d = vault.keyed_bytes("cover-literal", scope, salt, inner, attempt);
-                    format_natural_cover_literal(inner, &placeholders, lex, &d, attempt)
+                    for sub in 0..8usize {
+                        let eff = attempt.saturating_mul(8).saturating_add(sub);
+                        let d = vault.keyed_bytes("cover-literal", scope, salt, inner, eff);
+                        let cand = format_natural_cover_literal(inner, &placeholders, lex, &d, eff);
+                        if !text.contains(cand.as_str()) {
+                            return cand;
+                        }
+                    }
+                    let d = vault.keyed_bytes("cover-literal", scope, salt, inner, attempt + 1024);
+                    format_natural_cover_literal(inner, &placeholders, lex, &d, attempt + 1024)
                 },
             );
             LayerStats::note(&mut stats.literal, inner, &cover);
-            out.push_str(&text[last..m.start()]);
+            out.push_str(&text[last..m_start]);
             out.push_str(quote);
             out.push_str(&cover);
             out.push_str(quote);
-            last = m.end();
+            last = m_end;
         }
         out.push_str(&text[last..]);
         out
@@ -1301,7 +1316,12 @@ impl AllHideEngine {
         protected: &HashSet<String>,
         stats: &mut LayerStats,
     ) -> String {
-        let tokens = vault.matcher_for_scope(scope).token_ranges(text);
+        let matcher = if scope.is_some() {
+            vault.matcher_for_scope(scope)
+        } else {
+            vault.matcher()
+        };
+        let tokens = matcher.token_ranges(text);
         // `tokens` is sorted non-overlapping; binary search makes overlap lookup O(log T).
         let overlaps_token = |s: usize, e: usize| {
             let idx = tokens.partition_point(|&(a, _)| a < e);
@@ -1309,31 +1329,19 @@ impl AllHideEngine {
         };
         let lex = lexicon_for(theme);
 
-        // 1. Comments (`//` and `# `) become natural domain-authentic comments (no synthetic tags).
+        // 1. Comments (`//` and `# `) outside quoted string literals become natural domain comments.
         let mut replacements: Vec<(usize, usize, String)> = Vec::new();
-        let mut raw_comments: Vec<(usize, usize)> = if text.contains("//") {
-            LINE_COMMENT_RE
-                .captures_iter(text)
-                .filter_map(|caps| caps.get(1).map(|m| (m.start(), m.end())))
+        let quoted_spans: Vec<(usize, usize)> = if text.contains('"') || text.contains('\'') {
+            QUOTED_LITERAL_RE
+                .find_iter(text)
+                .map(|m| (m.start(), m.end()))
                 .collect()
         } else {
             Vec::new()
         };
-        if text.contains('#') {
-            raw_comments.extend(
-                HASH_COMMENT_RE
-                    .captures_iter(text)
-                    .filter_map(|caps| caps.get(1).map(|m| (m.start(), m.end()))),
-            );
-        }
-        raw_comments.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| (b.1 - b.0).cmp(&(a.1 - a.0))));
+        let comment_ranges = find_comment_ranges_outside_quotes(text, &quoted_spans);
 
-        let mut prev_comment_end = 0usize;
-        for (c_start, c_end) in raw_comments {
-            if c_start < prev_comment_end {
-                continue;
-            }
-            prev_comment_end = c_end;
+        for (c_start, c_end) in comment_ranges {
             let mut sub_spans: Vec<(usize, usize)> = Vec::new();
             let mut cursor = c_start;
             let first_tok = tokens.partition_point(|&(_, tok_e)| tok_e <= c_start);
@@ -1384,11 +1392,12 @@ impl AllHideEngine {
                         .as_bytes()
                         .get(seg_e)
                         .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_');
-                let (cover, _) = vault.register_derived_scoped_unique(
+                let (cover, _) = vault.register_derived_scoped_unique_with_matcher(
                     scope,
                     seg,
                     "CoverComment",
                     DerivedContext::PlainText,
+                    &matcher,
                     |attempt| {
                         let d = vault.keyed_bytes("cover-comment", scope, salt, seg, attempt);
                         let mut c = format_natural_comment(comment_prefix, lex, &d, attempt);
@@ -1425,14 +1434,23 @@ impl AllHideEngine {
                 continue;
             }
             if !covers.contains_key(ident) {
-                let (cover, _) = vault.register_derived_scoped_unique(
+                let (cover, _) = vault.register_derived_scoped_unique_with_matcher(
                     scope,
                     ident,
                     "IsomorphicSymbol",
                     DerivedContext::PlainText,
+                    &matcher,
                     |attempt| {
-                        let d = vault.keyed_bytes("cover-ident", scope, salt, ident, attempt);
-                        format_cover_symbol_from_digest(ident, theme, &d, attempt)
+                        for sub in 0..8usize {
+                            let eff = attempt.saturating_mul(8).saturating_add(sub);
+                            let d = vault.keyed_bytes("cover-ident", scope, salt, ident, eff);
+                            let cand = format_cover_symbol_from_digest(ident, theme, &d, eff);
+                            if !text.contains(cand.as_str()) {
+                                return cand;
+                            }
+                        }
+                        let d = vault.keyed_bytes("cover-ident", scope, salt, ident, attempt + 1024);
+                        format_cover_symbol_from_digest(ident, theme, &d, attempt + 1024)
                     },
                 );
                 LayerStats::note(&mut stats.camouflage, ident, &cover);
@@ -1466,8 +1484,8 @@ impl AllHideEngine {
         format_cover_symbol_from_digest(symbol, theme, &digest, 0)
     }
 
-    /// Encrypt text into an authenticated keyed SHA-256 CTR Braille cipher block (`⟦HIDE-CIPHER::...⟧`)
-    /// bound to the Vault's 256-bit runtime secret key and `project_salt`.
+    /// Encrypt text into an authenticated keyed SHA-256 CTR Braille cipher block (`⟦...⟧`)
+    /// bound to the Vault's 256-bit runtime secret key, `project_salt`, and `scope`.
     pub fn apply_cipher_garble(input: &str, salt: &str, vault: &PrivacyVault) -> (String, Option<LeakFinding>) {
         Self::apply_cipher_garble_scoped(input, salt, vault, None)
     }
@@ -1481,13 +1499,13 @@ impl AllHideEngine {
         if input.trim().is_empty() {
             return (input.to_string(), None);
         }
-        let cipher_token =
-            vault.register_derived_scoped_with(scope, input, "CipherGarble", DerivedContext::PlainText, |_| {
-                Self::encode_keyed_braille_cipher(input, salt, vault)
+        let (cipher_token, _) =
+            vault.register_derived_scoped_unique(scope, input, "CipherGarble", DerivedContext::PlainText, |_| {
+                Self::encode_keyed_braille_cipher_scoped(input, salt, vault, scope)
             });
         let finding = LeakFinding {
             kind: FindingKind::ProprietaryCodeSymbol,
-            label: "All-Hide 密钥流加密乱码 (Keyed Stream Cipher)".to_string(),
+            label: "All-Hide Keyed Stream Cipher".to_string(),
             original_preview: mask_preview(input),
             replacement_token: cipher_token.chars().take(36).collect::<String>() + "…",
             severity: "critical".to_string(),
@@ -1498,19 +1516,29 @@ impl AllHideEngine {
 
     /// Encrypt UTF-8 bytes using a SHA-256 CTR keystream with a 16-byte random nonce and 16-byte
     /// HMAC-SHA256 authentication tag derived from `vault.secret_key()` + `salt`,
-    /// rendered in the Unicode Braille block (U+2800..U+28FF).
+    /// rendered in the Unicode Braille block (U+2800..U+28FF) inside `⟦...⟧`.
     pub fn encode_keyed_braille_cipher(raw: &str, salt: &str, vault: &PrivacyVault) -> String {
+        Self::encode_keyed_braille_cipher_scoped(raw, salt, vault, None)
+    }
+
+    /// Scope-bound variant of `encode_keyed_braille_cipher`.
+    pub fn encode_keyed_braille_cipher_scoped(
+        raw: &str,
+        salt: &str,
+        vault: &PrivacyVault,
+        scope: Option<&str>,
+    ) -> String {
         let secret_key = vault.secret_key();
-        let nonce = random_cipher_nonce(&secret_key, salt, raw);
+        let nonce = random_cipher_nonce(&secret_key, salt, scope, raw);
         let mut ciphertext = Vec::with_capacity(raw.len());
-        let mut ks = Keystream::new(&secret_key, salt, &nonce);
+        let mut ks = Keystream::new(&secret_key, salt, scope, &nonce);
         for &b in raw.as_bytes() {
             ciphertext.push(b ^ ks.next_byte());
         }
-        let tag = compute_cipher_tag(&secret_key, salt, &nonce, &ciphertext);
+        let tag = compute_cipher_tag(&secret_key, salt, scope, &nonce, &ciphertext);
 
-        let mut encoded = String::with_capacity((nonce.len() + ciphertext.len() + 16) * 3 + 32);
-        encoded.push_str("⟦HIDE-CIPHER::");
+        let mut encoded = String::with_capacity((nonce.len() + ciphertext.len() + 16) * 3 + 8);
+        encoded.push('⟦');
         let to_braille = |b: u8| char::from_u32(0x2800 + b as u32).unwrap_or('⣿');
         nonce.iter().for_each(|&b| encoded.push(to_braille(b)));
         ciphertext.iter().for_each(|&b| encoded.push(to_braille(b)));
@@ -1519,27 +1547,46 @@ impl AllHideEngine {
         encoded
     }
 
-    /// Decrypt authenticated `⟦HIDE-CIPHER::...⟧` blocks using the local `PrivacyVault` (and `project_salt`).
+    /// Decrypt authenticated `⟦...⟧` Braille cipher blocks using the local `PrivacyVault` (and `project_salt`).
     /// Unauthenticated, truncated, or tampered blocks are rejected and left untouched.
     pub fn decode_braille_cipher_blocks(text: &str, vault: &PrivacyVault, salt: &str) -> String {
-        let prefix = "⟦HIDE-CIPHER::";
-        let suffix = "⟧";
+        Self::decode_braille_cipher_blocks_scoped(text, vault, salt, None)
+    }
+
+    /// Scope-bound variant of `decode_braille_cipher_blocks`.
+    pub fn decode_braille_cipher_blocks_scoped(
+        text: &str,
+        vault: &PrivacyVault,
+        salt: &str,
+        scope: Option<&str>,
+    ) -> String {
+        let open = '⟦';
+        let close = '⟧';
+        let open_len = open.len_utf8();
+        let close_len = close.len_utf8();
         let secret_key = vault.secret_key();
         let mut output = String::with_capacity(text.len());
         let mut rest = text;
 
-        while let Some(start) = rest.find(prefix) {
+        while let Some(start) = rest.find(open) {
             output.push_str(&rest[..start]);
-            let after_prefix = &rest[start + prefix.len()..];
-            let Some(end) = after_prefix.find(suffix) else {
+            let after_open = &rest[start + open_len..];
+            let Some(end) = after_open.find(close) else {
                 output.push_str(&rest[start..]);
                 return output;
             };
-            let full_token = &rest[start..start + prefix.len() + end + suffix.len()];
-            if let Some(from_vault) = vault.get_raw_by_token(full_token) {
+            // If another opening delimiter appears before the closing delimiter, treat the
+            // earlier unclosed delimiter as literal text and resume scanning at the inner one.
+            if let Some(nested_open) = after_open[..end].find(open) {
+                output.push_str(&rest[start..start + open_len + nested_open]);
+                rest = &after_open[nested_open..];
+                continue;
+            }
+            let full_token = &rest[start..start + open_len + end + close_len];
+            if let Some(from_vault) = vault.get_raw_by_token_scoped(full_token, scope) {
                 output.push_str(&from_vault);
             } else {
-                let body = &after_prefix[..end];
+                let body = &after_open[..end];
                 let raw_bytes: Option<Vec<u8>> = body
                     .chars()
                     .map(|ch| (ch as u32).checked_sub(0x2800).filter(|c| *c <= 0xFF).map(|c| c as u8))
@@ -1552,15 +1599,15 @@ impl AllHideEngine {
                     let ct_end = bytes.len() - 16;
                     let ciphertext = &bytes[16..ct_end];
                     let tag = &bytes[ct_end..];
-                    if !verify_cipher_tag(&secret_key, salt, &nonce, ciphertext, tag) {
+                    if !verify_cipher_tag(&secret_key, salt, scope, &nonce, ciphertext, tag) {
                         return None;
                     }
-                    let mut ks = Keystream::new(&secret_key, salt, &nonce);
+                    let mut ks = Keystream::new(&secret_key, salt, scope, &nonce);
                     String::from_utf8(ciphertext.iter().map(|&cb| cb ^ ks.next_byte()).collect()).ok()
                 });
                 output.push_str(decoded.as_deref().unwrap_or(full_token));
             }
-            rest = &after_prefix[end + suffix.len()..];
+            rest = &after_open[end + close_len..];
         }
         output.push_str(rest);
         output
@@ -1669,13 +1716,14 @@ fn should_preserve_quoted_literal(text: &str, quote_start: usize, inner: &str, p
         return true;
     }
     // File paths / relative module specifiers / URLs (keep structure intact for edits & imports)
+    let has_ws = trimmed.chars().any(char::is_whitespace);
     if trimmed.starts_with("./")
         || trimmed.starts_with("../")
         || trimmed.starts_with("http://")
         || trimmed.starts_with("https://")
         || trimmed.starts_with("@/")
-        || trimmed.starts_with('@')
-        || trimmed.contains("://")
+        || (!has_ws && trimmed.starts_with('@') && trimmed.contains('/'))
+        || (!has_ws && trimmed.contains("://"))
         || matches!(
             trimmed.rsplit_once('.').map(|(_, ext)| ext),
             Some(
@@ -1826,21 +1874,68 @@ fn decoy_json(value: &mut Value, modules: &[(&str, &str)], n: &mut usize, depth:
     }
 }
 
+/// Find sorted non-overlapping `//` and `# ` comment spans whose start does not fall inside
+/// a quoted string literal.
+fn find_comment_ranges_outside_quotes(text: &str, quoted_spans: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let inside_quote = |pos: usize| {
+        let idx = quoted_spans.partition_point(|&(qs, _)| qs <= pos);
+        idx > 0 && pos < quoted_spans[idx - 1].1
+    };
+    let mut raw_comments: Vec<(usize, usize)> = if text.contains("//") {
+        LINE_COMMENT_RE
+            .captures_iter(text)
+            .filter_map(|caps| caps.get(1).map(|m| (m.start(), m.end())))
+            .filter(|&(s, _)| !inside_quote(s))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    if text.contains('#') {
+        raw_comments.extend(
+            HASH_COMMENT_RE
+                .captures_iter(text)
+                .filter_map(|caps| caps.get(1).map(|m| (m.start(), m.end())))
+                .filter(|&(s, _)| !inside_quote(s)),
+        );
+    }
+    raw_comments.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| (b.1 - b.0).cmp(&(a.1 - a.0))));
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(raw_comments.len());
+    for (cs, ce) in raw_comments {
+        if let Some(last) = merged.last_mut() {
+            if cs < last.1 {
+                continue;
+            }
+        }
+        merged.push((cs, ce));
+    }
+    merged
+}
+
 fn decoy_module_text(modules: &[(&str, &str)], target_len: usize, idx: usize) -> String {
     if target_len == 0 || modules.is_empty() {
         return String::new();
     }
     let mut out = String::with_capacity(target_len);
+    let mut char_count = 0usize;
     let mut cur = idx;
-    while out.chars().count() < target_len {
+    while char_count < target_len {
         let (_, chunk) = modules[cur % modules.len()];
-        out.push_str(chunk);
-        if out.chars().count() < target_len {
-            out.push('\n');
+        let remaining = target_len - char_count;
+        let chunk_chars = chunk.chars().count();
+        if chunk_chars <= remaining {
+            out.push_str(chunk);
+            char_count += chunk_chars;
+            if char_count < target_len {
+                out.push('\n');
+                char_count += 1;
+            }
+        } else {
+            out.extend(chunk.chars().take(remaining));
+            char_count = target_len;
         }
         cur += 1;
     }
-    out.chars().take(target_len).collect()
+    out
 }
 
 /// Grammatical, role-preserving cover identifier generator.
@@ -1978,7 +2073,7 @@ fn is_camouflage_candidate(ident: &str) -> bool {
     snake || camel
 }
 
-fn random_cipher_nonce(secret_key: &[u8; 32], salt: &str, raw: &str) -> [u8; 16] {
+fn random_cipher_nonce(secret_key: &[u8; 32], salt: &str, scope: Option<&str>, raw: &str) -> [u8; 16] {
     let mut nonce = [0u8; 16];
     if SystemRandom::new().fill(&mut nonce).is_ok() {
         return nonce;
@@ -1987,22 +2082,32 @@ fn random_cipher_nonce(secret_key: &[u8; 32], salt: &str, raw: &str) -> [u8; 16]
     let mut ctx = hmac::Context::with_key(&key);
     ctx.update(b"hide-go-nonce-fallback:");
     ctx.update(salt.as_bytes());
+    ctx.update(b"\0");
+    ctx.update(scope.unwrap_or("").as_bytes());
     ctx.update(b":");
     ctx.update(raw.as_bytes());
     nonce.copy_from_slice(&ctx.sign().as_ref()[..16]);
     nonce
 }
 
-fn cipher_auth_key(secret_key: &[u8; 32], salt: &str) -> hmac::Key {
+fn cipher_auth_key(secret_key: &[u8; 32], salt: &str, scope: Option<&str>) -> hmac::Key {
     let root = hmac::Key::new(hmac::HMAC_SHA256, secret_key);
     let mut sub = hmac::Context::with_key(&root);
-    sub.update(b"hide-go-cipher-auth-v3:");
+    sub.update(b"hide-go-cipher-auth-v4:");
     sub.update(salt.as_bytes());
+    sub.update(b"\0");
+    sub.update(scope.unwrap_or("").as_bytes());
     hmac::Key::new(hmac::HMAC_SHA256, sub.sign().as_ref())
 }
 
-fn compute_cipher_tag(secret_key: &[u8; 32], salt: &str, nonce: &[u8; 16], ciphertext: &[u8]) -> [u8; 16] {
-    let key = cipher_auth_key(secret_key, salt);
+fn compute_cipher_tag(
+    secret_key: &[u8; 32],
+    salt: &str,
+    scope: Option<&str>,
+    nonce: &[u8; 16],
+    ciphertext: &[u8],
+) -> [u8; 16] {
+    let key = cipher_auth_key(secret_key, salt, scope);
     let mut ctx = hmac::Context::with_key(&key);
     ctx.update(nonce);
     ctx.update(&(ciphertext.len() as u64).to_le_bytes());
@@ -2012,11 +2117,18 @@ fn compute_cipher_tag(secret_key: &[u8; 32], salt: &str, nonce: &[u8; 16], ciphe
     tag
 }
 
-fn verify_cipher_tag(secret_key: &[u8; 32], salt: &str, nonce: &[u8; 16], ciphertext: &[u8], tag: &[u8]) -> bool {
+fn verify_cipher_tag(
+    secret_key: &[u8; 32],
+    salt: &str,
+    scope: Option<&str>,
+    nonce: &[u8; 16],
+    ciphertext: &[u8],
+    tag: &[u8],
+) -> bool {
     if tag.len() != 16 {
         return false;
     }
-    let expected = compute_cipher_tag(secret_key, salt, nonce, ciphertext);
+    let expected = compute_cipher_tag(secret_key, salt, scope, nonce, ciphertext);
     let mut diff = 0u8;
     for (a, b) in expected.iter().zip(tag.iter()) {
         diff |= a ^ b;
@@ -2028,16 +2140,18 @@ fn verify_cipher_tag(secret_key: &[u8; 32], salt: &str, nonce: &[u8; 16], cipher
 struct Keystream<'a> {
     key: &'a [u8; 32],
     salt: &'a str,
+    scope: &'a str,
     nonce: &'a [u8; 16],
     block: [u8; 32],
     index: usize,
 }
 
 impl<'a> Keystream<'a> {
-    fn new(key: &'a [u8; 32], salt: &'a str, nonce: &'a [u8; 16]) -> Self {
+    fn new(key: &'a [u8; 32], salt: &'a str, scope: Option<&'a str>, nonce: &'a [u8; 16]) -> Self {
         Self {
             key,
             salt,
+            scope: scope.unwrap_or(""),
             nonce,
             block: [0; 32],
             index: 0,
@@ -2049,8 +2163,10 @@ impl<'a> Keystream<'a> {
         if offset == 0 {
             let mut hasher = Sha256::new();
             hasher.update(self.key);
-            hasher.update(b":hide-go-ctr-v3:");
+            hasher.update(b":hide-go-ctr-v4:");
             hasher.update(self.salt.as_bytes());
+            hasher.update(b"\0");
+            hasher.update(self.scope.as_bytes());
             hasher.update(b":");
             hasher.update(self.nonce);
             hasher.update(((self.index / 32) as u64).to_le_bytes());

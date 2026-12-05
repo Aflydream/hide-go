@@ -1,5 +1,7 @@
 use crate::config::{FindingKind, HideConfig, LeakFinding};
-use crate::protocol::{is_api_schema_container_key, is_opaque_block, is_structural_key, is_tool_call_object};
+use crate::protocol::{
+    is_api_schema_container_key, is_content_entry_key, is_opaque_block, is_structural_key, is_tool_call_object,
+};
 use crate::scanner::{
     decode_inline_unicode, is_placeholder_or_template_secret, is_placeholder_token, is_sensitive_secret_key,
     resolve_overlaps, scan_spans_with_scanner, source_span, CompiledScanner, Span,
@@ -100,7 +102,7 @@ impl SemanticDesensitizer {
         let trimmed = payload.trim();
         if trimmed.starts_with(['{', '[', '"']) {
             if let Ok(mut json_val) = serde_json::from_str::<Value>(trimmed) {
-                Self::desensitize_json_value_depth(&mut json_val, &mut dctx, 0);
+                Self::desensitize_json_value_depth(&mut json_val, &mut dctx, 0, false);
                 let transformed_payload = if dctx.mutated || !findings.is_empty() {
                     reserialize_like(trimmed, &json_val)
                 } else {
@@ -119,7 +121,12 @@ impl SemanticDesensitizer {
         }
     }
 
-    fn desensitize_json_value_depth(val: &mut Value, dctx: &mut DesensitizeCtx<'_>, depth: usize) {
+    fn desensitize_json_value_depth(
+        val: &mut Value,
+        dctx: &mut DesensitizeCtx<'_>,
+        depth: usize,
+        in_user_content: bool,
+    ) {
         if depth >= MAX_JSON_DEPTH {
             if let Value::String(s) = val {
                 let next = Self::desensitize_text_ctx(s, dctx);
@@ -160,20 +167,27 @@ impl SemanticDesensitizer {
                 }
                 let tool_call = is_tool_call_object(map);
                 let protect_secrets = dctx.config.protect_secrets_and_keys;
-                for (key, mut value) in std::mem::take(map) {
-                    if is_api_schema_container_key(&key)
-                        || (is_structural_key(&key) && value.is_string())
-                        || (tool_call && key == "name" && value.is_string())
+                for (orig_key, mut value) in std::mem::take(map) {
+                    let is_legacy_function_call_invocation = orig_key == "function_call"
+                        && value
+                            .as_object()
+                            .is_some_and(|o| o.contains_key("arguments") || o.contains_key("args"));
+                    if (!in_user_content
+                        && is_api_schema_container_key(&orig_key)
+                        && !is_legacy_function_call_invocation)
+                        || (is_structural_key(&orig_key) && value.is_string())
+                        || (tool_call && orig_key == "name" && value.is_string())
                     {
-                        map.insert(key, value);
+                        map.insert(orig_key, value);
                         continue;
                     }
-                    let sensitive_field = protect_secrets && is_sensitive_secret_key(&key);
-                    let new_key = Self::desensitize_text_ctx(&key, dctx);
-                    if new_key != key {
+                    let sensitive_field = protect_secrets && is_sensitive_secret_key(&orig_key);
+                    let child_in_content = in_user_content || is_content_entry_key(&orig_key);
+                    let new_key = Self::desensitize_text_ctx(&orig_key, dctx);
+                    if new_key != orig_key {
                         dctx.mutated = true;
                     }
-                    let key = new_key;
+                    let mut key = new_key;
                     let secret = match &value {
                         Value::String(raw)
                             if sensitive_field
@@ -181,11 +195,11 @@ impl SemanticDesensitizer {
                                 && !is_placeholder_token(raw)
                                 && !is_placeholder_or_template_secret(raw)
                                 && !dctx.vault.contains_token_in_scope(raw, dctx.scope)
-                                && (!key.eq_ignore_ascii_case("token") || raw.trim().len() >= 6) =>
+                                && (!orig_key.eq_ignore_ascii_case("token") || raw.trim().len() >= 6) =>
                         {
                             Some(raw.clone())
                         }
-                        Value::Number(_) if sensitive_field && !key.eq_ignore_ascii_case("token") => {
+                        Value::Number(_) if sensitive_field && !orig_key.eq_ignore_ascii_case("token") => {
                             Some(value.to_string())
                         }
                         _ => None,
@@ -203,21 +217,29 @@ impl SemanticDesensitizer {
                         dctx.mutated = true;
                         value = Value::String(token);
                     } else {
-                        Self::desensitize_json_value_depth(&mut value, dctx, depth + 1);
+                        Self::desensitize_json_value_depth(&mut value, dctx, depth + 1, child_in_content);
+                    }
+                    if map.contains_key(&key) {
+                        let base = key.clone();
+                        let mut suffix = 2usize;
+                        while map.contains_key(&key) {
+                            key = format!("{base}_{suffix}");
+                            suffix += 1;
+                        }
                     }
                     map.insert(key, value);
                 }
             }
             Value::Array(arr) => arr
                 .iter_mut()
-                .for_each(|item| Self::desensitize_json_value_depth(item, dctx, depth + 1)),
+                .for_each(|item| Self::desensitize_json_value_depth(item, dctx, depth + 1, in_user_content)),
             Value::String(s) => {
                 let st = s.trim();
                 if st.starts_with(['{', '[']) && depth + 1 < MAX_JSON_DEPTH {
                     if let Ok(mut inner) = serde_json::from_str::<Value>(st) {
                         let prev_mutated = dctx.mutated;
                         dctx.mutated = false;
-                        Self::desensitize_json_value_depth(&mut inner, dctx, depth + 1);
+                        Self::desensitize_json_value_depth(&mut inner, dctx, depth + 1, true);
                         let inner_mutated = dctx.mutated;
                         dctx.mutated = prev_mutated || inner_mutated;
                         if inner_mutated {
@@ -264,7 +286,7 @@ impl SemanticDesensitizer {
         } else {
             spans.retain(|s| !overlaps_sorted(&existing, s.start, s.end));
             for span in &mut spans {
-                Self::extend_to_token_boundary(text, span, dctx.config);
+                Self::extend_to_token_boundary(text, span, dctx.config, dctx.scanner);
             }
             spans.retain(|s| !overlaps_sorted(&existing, s.start, s.end));
 
@@ -341,9 +363,9 @@ impl SemanticDesensitizer {
 
     /// A match glued to identifier characters (`ProjectTitanConfig`) would produce a token the
     /// restorer refuses to match. Mask the whole enclosing identifier instead.
-    fn extend_to_token_boundary(text: &str, span: &mut Span, config: &HideConfig) {
+    fn extend_to_token_boundary(text: &str, span: &mut Span, config: &HideConfig, scanner: &CompiledScanner) {
         let raw = &text[span.start..span.end];
-        let sample = Self::format_token(span.kind, raw, &[0u8; 32], config);
+        let sample = Self::format_token(span.kind, raw, &[0u8; 32], config, Some(scanner));
         if !is_bare_ident_token(&sample) {
             return;
         }
@@ -368,6 +390,7 @@ impl SemanticDesensitizer {
         let domain = format!("sem:{kind:?}");
         let vault = dctx.vault;
         let config = dctx.config;
+        let scanner = dctx.scanner;
         let scope = dctx.scope;
         let raw_payload = dctx.raw_payload;
 
@@ -376,7 +399,7 @@ impl SemanticDesensitizer {
             for sub in 0..8usize {
                 let effective_attempt = attempt.saturating_mul(8).saturating_add(sub);
                 let digest = vault.keyed_bytes(&domain, scope, &config.project_salt, raw_val, effective_attempt);
-                let token = Self::format_token(kind, raw_val, &digest, config);
+                let token = Self::format_token(kind, raw_val, &digest, config, Some(scanner));
                 if !raw_payload.contains(token.as_str()) {
                     return token;
                 }
@@ -410,7 +433,8 @@ impl SemanticDesensitizer {
         replacement_token
     }
 
-    /// Generate a deterministic format-preserving placeholder using HMAC/SHA-256 keyed material.
+    /// Generate a deterministic format-preserving preview placeholder using unkeyed SHA-256
+    /// over `project_salt` and `raw_val` (runtime gateway tokens use `PrivacyVault::keyed_bytes`).
     pub fn generate_semantic_token(kind: FindingKind, raw_val: &str, idx: usize, config: &HideConfig) -> String {
         let mut hasher = Sha256::new();
         hasher.update(b"hide-go-preview:");
@@ -419,10 +443,16 @@ impl SemanticDesensitizer {
         hasher.update(raw_val.as_bytes());
         hasher.update(idx.to_le_bytes());
         let digest: [u8; 32] = hasher.finalize().into();
-        Self::format_token(kind, raw_val, &digest, config)
+        Self::format_token(kind, raw_val, &digest, config, None)
     }
 
-    fn format_token(kind: FindingKind, raw_val: &str, digest: &[u8; 32], config: &HideConfig) -> String {
+    fn format_token(
+        kind: FindingKind,
+        raw_val: &str,
+        digest: &[u8; 32],
+        config: &HideConfig,
+        scanner: Option<&CompiledScanner>,
+    ) -> String {
         match kind {
             FindingKind::ApiKey => format_api_key_token(raw_val, digest),
             FindingKind::PrivateKey => format!("key_ref_{}", encode_from_digest(digest, 20, BASE62, b"pk")),
@@ -487,18 +517,31 @@ impl SemanticDesensitizer {
             FindingKind::GitMetadata => format!("ref_{}", encode_from_digest(digest, 10, LOWER_ALNUM, b"gm")),
             FindingKind::EnvSecret => format!("sec_{}", encode_from_digest(digest, 18, BASE62, b"es")),
             FindingKind::CustomKeyword => {
-                for rule in config
-                    .custom_rules
-                    .iter()
-                    .filter(|r| r.enabled && !r.replacement_hint.trim().is_empty())
-                {
-                    if crate::scanner::compile_custom_regex(&rule.pattern).is_ok_and(|re| re.is_match(raw_val)) {
-                        let hint = rule.replacement_hint.trim();
-                        let tag = encode_from_digest(digest, 8, LOWER_ALNUM, b"ck");
-                        if let Some((first_label, rest)) = hint.split_once('.') {
-                            return format!("{first_label}-{tag}.{rest}");
+                if let Some(sc) = scanner {
+                    for rule in sc.custom_rules.iter().filter(|r| !r.replacement_hint.trim().is_empty()) {
+                        if rule.regex.is_match(raw_val) {
+                            let hint = rule.replacement_hint.trim();
+                            let tag = encode_from_digest(digest, 8, LOWER_ALNUM, b"ck");
+                            if let Some((first_label, rest)) = hint.split_once('.') {
+                                return format!("{first_label}-{tag}.{rest}");
+                            }
+                            return format!("{hint}_{tag}");
                         }
-                        return format!("{hint}_{tag}");
+                    }
+                } else {
+                    for rule in config
+                        .custom_rules
+                        .iter()
+                        .filter(|r| r.enabled && !r.replacement_hint.trim().is_empty())
+                    {
+                        if crate::scanner::compile_custom_regex(&rule.pattern).is_ok_and(|re| re.is_match(raw_val)) {
+                            let hint = rule.replacement_hint.trim();
+                            let tag = encode_from_digest(digest, 8, LOWER_ALNUM, b"ck");
+                            if let Some((first_label, rest)) = hint.split_once('.') {
+                                return format!("{first_label}-{tag}.{rest}");
+                            }
+                            return format!("{hint}_{tag}");
+                        }
                     }
                 }
                 format!("ref_{}", encode_from_digest(digest, 10, LOWER_ALNUM, b"cr"))
