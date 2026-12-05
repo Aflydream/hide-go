@@ -4,8 +4,7 @@
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine as _;
 use chrono::{DateTime, Datelike, Duration as ChronoDuration, NaiveDate, NaiveDateTime, TimeZone, Timelike, Utc};
-#[cfg(windows)]
-use once_cell::sync::OnceCell;
+use once_cell::sync::Lazy;
 use parking_lot::{Mutex, RwLock};
 use ring::rand::SystemRandom;
 use ring::signature::{EcdsaKeyPair, KeyPair, ECDSA_P256_SHA256_ASN1_SIGNING};
@@ -73,32 +72,34 @@ fn hidden_system_command(rel_path: &str) -> Command {
 }
 
 #[cfg(windows)]
-fn current_windows_user_sid() -> Result<&'static str, String> {
-    static SID_CACHE: OnceCell<Result<String, String>> = OnceCell::new();
-    let res = SID_CACHE.get_or_init(|| {
-        let mut cmd = hidden_system_command("whoami.exe");
-        cmd.args(["/user", "/fo", "csv", "/nh"]);
-        let out = run_command_with_timeout(cmd, Duration::from_secs(5))?;
-        if !out.status.success() {
-            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            return Err(format!("whoami /user failed: {stderr}"));
-        }
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        for line in stdout.lines() {
-            let trimmed = line.trim();
-            if let Some(last_comma) = trimmed.rfind(',') {
-                let sid = trimmed[last_comma + 1..].trim().trim_matches('"').trim();
-                if sid.starts_with("S-1-")
-                    && sid.len() <= 128
-                    && sid.bytes().all(|b| b.is_ascii_digit() || b == b'-' || b == b'S')
-                {
-                    return Ok(sid.to_string());
-                }
+fn current_windows_user_sid() -> Result<String, String> {
+    static SID_CACHE: Lazy<Mutex<Option<String>>> = Lazy::new(|| Mutex::new(None));
+    if let Some(cached) = SID_CACHE.lock().clone() {
+        return Ok(cached);
+    }
+    let mut cmd = hidden_system_command("whoami.exe");
+    cmd.args(["/user", "/fo", "csv", "/nh"]);
+    let out = run_command_with_timeout(cmd, Duration::from_secs(5))?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(format!("whoami /user failed: {stderr}"));
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if let Some(last_comma) = trimmed.rfind(',') {
+            let sid = trimmed[last_comma + 1..].trim().trim_matches('"').trim();
+            if sid.starts_with("S-1-")
+                && sid.len() <= 128
+                && sid.bytes().all(|b| b.is_ascii_digit() || b == b'-' || b == b'S')
+            {
+                let owned = sid.to_string();
+                *SID_CACHE.lock() = Some(owned.clone());
+                return Ok(owned);
             }
         }
-        Err("could not parse current Windows user SID from whoami output".to_string())
-    });
-    res.as_deref().map_err(Clone::clone)
+    }
+    Err("could not parse current Windows user SID from whoami output".to_string())
 }
 
 const MAX_COMMAND_OUTPUT_BYTES: u64 = 16 * 1024 * 1024;
@@ -133,8 +134,10 @@ fn run_command_with_timeout(mut cmd: Command, timeout: Duration) -> Result<std::
                 if start.elapsed() >= timeout {
                     let _ = child.kill();
                     let _ = child.wait();
-                    let _ = stdout_handle.join();
-                    let _ = stderr_handle.join();
+                    // Detach pipe reader threads on timeout so grandchild processes that inherited
+                    // stdout/stderr handles cannot deadlock `TRUST_CMD_LOCK`.
+                    drop(stdout_handle);
+                    drop(stderr_handle);
                     return Err(format!("command timed out after {}s", timeout.as_secs()));
                 }
                 std::thread::sleep(Duration::from_millis(25));
@@ -142,8 +145,8 @@ fn run_command_with_timeout(mut cmd: Command, timeout: Duration) -> Result<std::
             Err(e) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                let _ = stdout_handle.join();
-                let _ = stderr_handle.join();
+                drop(stdout_handle);
+                drop(stderr_handle);
                 return Err(format!("failed waiting for command: {e}"));
             }
         }
@@ -339,10 +342,22 @@ impl CaTrustAdapter for RealCaTrustAdapter {
             }
             if let Some(nss) = linux_nss_db_dir() {
                 let mut cmd = Command::new("certutil");
-                cmd.args(["-L", "-d", &format!("sql:{}", nss.display()), "-n", CA_COMMON_NAME]);
+                cmd.args([
+                    "-L",
+                    "-d",
+                    &format!("sql:{}", nss.display()),
+                    "-n",
+                    CA_COMMON_NAME,
+                    "-a",
+                ]);
                 if let Ok(out) = run_command_with_timeout(cmd, TRUST_CMD_TIMEOUT) {
                     if out.status.success() {
-                        return Ok(true);
+                        let pem = String::from_utf8_lossy(&out.stdout);
+                        if let Ok(der) = decode_pem(&pem, "CERTIFICATE") {
+                            if sha1_hex(&der).eq_ignore_ascii_case(sha1_thumbprint) {
+                                return Ok(true);
+                            }
+                        }
                     }
                 }
             }
@@ -359,14 +374,16 @@ impl CaTrustAdapter for RealCaTrustAdapter {
             let mut cmd = hidden_system_command("certutil.exe");
             cmd.args(["-user", "-addstore", "Root", &cert_str]);
             let out =
-                run_command_with_timeout(cmd, TRUST_CMD_TIMEOUT).map_err(|e| format!("无法执行 certutil: {e}"))?;
+                run_command_with_timeout(cmd, TRUST_CMD_TIMEOUT).map_err(|e| format!("failed to run certutil: {e}"))?;
             if !out.status.success() {
                 let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
                 let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
                 let detail = if !stderr.is_empty() { stderr } else { stdout };
-                return Err(format!("导入 Windows 当前用户根证书失败: {detail}"));
+                return Err(format!(
+                    "failed to import root CA into Windows CurrentUser store: {detail}"
+                ));
             }
-            Ok("已安装到 Windows 当前用户“受信任的根证书颁发机构”".to_string())
+            Ok("Installed in Windows CurrentUser Trusted Root Certification Authorities".to_string())
         }
         #[cfg(target_os = "macos")]
         {
@@ -383,12 +400,12 @@ impl CaTrustAdapter for RealCaTrustAdapter {
                 cert_path.to_string_lossy().as_ref(),
             ]);
             let out =
-                run_command_with_timeout(cmd, TRUST_CMD_TIMEOUT).map_err(|e| format!("无法执行 security: {e}"))?;
+                run_command_with_timeout(cmd, TRUST_CMD_TIMEOUT).map_err(|e| format!("failed to run security: {e}"))?;
             if !out.status.success() {
                 let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                return Err(format!("导入 macOS 登录钥匙串根证书失败: {stderr}"));
+                return Err(format!("failed to import root CA into macOS login keychain: {stderr}"));
             }
-            Ok("已安装到 macOS 登录钥匙串并设为始终信任".to_string())
+            Ok("Installed in macOS login keychain as trusted root".to_string())
         }
         #[cfg(all(not(windows), not(target_os = "macos")))]
         {
@@ -408,12 +425,12 @@ impl CaTrustAdapter for RealCaTrustAdapter {
                 ]);
                 if let Ok(out) = run_command_with_timeout(cmd, TRUST_CMD_TIMEOUT) {
                     if out.status.success() {
-                        return Ok("已安装到用户 NSS 证书库 (~/.pki/nssdb)".to_string());
+                        return Ok("Installed in user NSS database (~/.pki/nssdb)".to_string());
                     }
                 }
             }
             Err(format!(
-                "Linux 系统根证书需要管理员权限，请运行: sudo cp '{}' /usr/local/share/ca-certificates/hide-go-ca.crt && sudo update-ca-certificates",
+                "System root CA installation on Linux requires administrator privileges. Run: sudo cp '{}' /usr/local/share/ca-certificates/hide-go-ca.crt && sudo update-ca-certificates",
                 cert_path.display()
             ))
         }
@@ -427,14 +444,14 @@ impl CaTrustAdapter for RealCaTrustAdapter {
             let mut cmd = hidden_system_command("certutil.exe");
             cmd.args(["-user", "-delstore", "Root", sha1_thumbprint]);
             let out =
-                run_command_with_timeout(cmd, TRUST_CMD_TIMEOUT).map_err(|e| format!("无法执行 certutil: {e}"))?;
+                run_command_with_timeout(cmd, TRUST_CMD_TIMEOUT).map_err(|e| format!("failed to run certutil: {e}"))?;
             if !out.status.success() {
                 let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
                 let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
                 let detail = if !stderr.is_empty() { stderr } else { stdout };
-                return Err(format!("移除 Windows 根证书失败: {detail}"));
+                return Err(format!("failed to remove root CA from Windows store: {detail}"));
             }
-            Ok("已从 Windows 当前用户根证书存储移除".to_string())
+            Ok("Removed from Windows CurrentUser Root store".to_string())
         }
         #[cfg(target_os = "macos")]
         {
@@ -448,12 +465,12 @@ impl CaTrustAdapter for RealCaTrustAdapter {
                 keychain.to_string_lossy().as_ref(),
             ]);
             let out =
-                run_command_with_timeout(cmd, TRUST_CMD_TIMEOUT).map_err(|e| format!("无法执行 security: {e}"))?;
+                run_command_with_timeout(cmd, TRUST_CMD_TIMEOUT).map_err(|e| format!("failed to run security: {e}"))?;
             if !out.status.success() {
                 let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-                return Err(format!("移除 macOS 根证书失败: {stderr}"));
+                return Err(format!("failed to remove root CA from macOS login keychain: {stderr}"));
             }
-            Ok("已从 macOS 登录钥匙串移除".to_string())
+            Ok("Removed from macOS login keychain".to_string())
         }
         #[cfg(all(not(windows), not(target_os = "macos")))]
         {
@@ -463,11 +480,11 @@ impl CaTrustAdapter for RealCaTrustAdapter {
                 cmd.args(["-D", "-d", &format!("sql:{}", nss.display()), "-n", CA_COMMON_NAME]);
                 if let Ok(out) = run_command_with_timeout(cmd, TRUST_CMD_TIMEOUT) {
                     if out.status.success() {
-                        return Ok("已从用户 NSS 证书库移除".to_string());
+                        return Ok("Removed from user NSS database".to_string());
                     }
                 }
             }
-            Ok("未检测到用户 NSS 证书条目".to_string())
+            Ok("No user NSS certificate entry found".to_string())
         }
     }
 
@@ -477,6 +494,7 @@ impl CaTrustAdapter for RealCaTrustAdapter {
         {
             let script = r#"
 $seen = @{}
+$now = [DateTime]::UtcNow
 $sb = New-Object System.Text.StringBuilder
 foreach ($loc in @('LocalMachine', 'CurrentUser')) {
   $store = New-Object System.Security.Cryptography.X509Certificates.X509Store('Root', $loc)
@@ -484,6 +502,7 @@ foreach ($loc in @('LocalMachine', 'CurrentUser')) {
     $store.Open('ReadOnly')
     foreach ($c in $store.Certificates) {
       if ($c.Subject -like '*Hide-Go Local Privacy CA*') { continue }
+      if ($c.NotAfter.ToUniversalTime() -lt $now -or $c.NotBefore.ToUniversalTime() -gt $now) { continue }
       if (-not $seen.ContainsKey($c.Thumbprint)) {
         $seen[$c.Thumbprint] = $true
         [void]$sb.AppendLine('-----BEGIN CERTIFICATE-----')
@@ -623,6 +642,8 @@ impl CaManager {
 
     /// Load existing CA keypair/cert from `ca_dir`, or generate and persist a new one.
     pub fn load_or_create(ca_dir: PathBuf, trust_adapter: Arc<dyn CaTrustAdapter>) -> Result<Self, String> {
+        static CA_INIT_LOCK: Lazy<Mutex<()>> = Lazy::new(|| Mutex::new(()));
+        let _init_guard = CA_INIT_LOCK.lock();
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt;
@@ -756,7 +777,10 @@ impl CaManager {
             let write_key_res = atomic_write_private_file(&key_path, ca_key_pem.as_bytes());
             zeroize_string(&mut ca_key_pem);
             write_key_res?;
-            atomic_write_text_file(&cert_path, &ca_cert_pem)?;
+            if let Err(err) = atomic_write_text_file(&cert_path, &ca_cert_pem) {
+                let _ = std::fs::remove_file(&key_path);
+                return Err(err);
+            }
         } else {
             zeroize_string(&mut ca_key_pem);
         }
@@ -1440,8 +1464,8 @@ fn ext_key_usage_ca() -> Vec<u8> {
 }
 
 fn ext_key_usage_leaf() -> Vec<u8> {
-    // digitalSignature (bit 0 = 0x80) | keyEncipherment (bit 2 = 0x20) -> 0xA0, 5 unused trailing bits
-    let bits = der_bit_string(5, &[0xA0]);
+    // ECDSA P-256 leaf cert: digitalSignature (bit 0 = 0x80), 7 unused trailing bits (RFC 5480).
+    let bits = der_bit_string(7, &[0x80]);
     der_extension(&[2, 5, 29, 15], true, &bits)
 }
 

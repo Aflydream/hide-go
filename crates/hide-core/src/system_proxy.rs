@@ -52,6 +52,13 @@ pub struct SystemProxyBackup {
     pub active_port: u16,
     #[serde(default)]
     pub user_env_backup: BTreeMap<String, Option<String>>,
+    /// Exact managed user environment values written by Hide-Go so restore only touches
+    /// entries still owned by Hide-Go and never discards a user's own `NO_PROXY`.
+    #[serde(default)]
+    pub applied_user_env: BTreeMap<String, String>,
+    /// Managed user environment keys whose original Windows registry type was `REG_EXPAND_SZ`.
+    #[serde(default)]
+    pub user_env_expand_keys: Vec<String>,
 }
 
 /// Abstract OS system-proxy adapter so tests run completely isolated from the host registry.
@@ -62,8 +69,19 @@ pub trait SystemProxyAdapter {
     fn read_user_env(&self, _keys: &[&str]) -> Result<BTreeMap<String, Option<String>>, String> {
         Ok(BTreeMap::new())
     }
+    fn read_user_env_expand_keys(&self, _keys: &[&str]) -> Vec<String> {
+        Vec::new()
+    }
     fn write_user_env(&self, _updates: &BTreeMap<String, Option<String>>) -> Result<(), String> {
         Ok(())
+    }
+    fn write_user_env_with_options(
+        &self,
+        updates: &BTreeMap<String, Option<String>>,
+        _expand_keys: &[String],
+        _broadcast: bool,
+    ) -> Result<(), String> {
+        self.write_user_env(updates)
     }
 }
 
@@ -149,7 +167,7 @@ mod wininet_ffi {
     static CTRL_HANDLER_INSTALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
     unsafe extern "system" fn console_ctrl_restore_handler(_ctrl_type: u32) -> i32 {
-        let _ = super::restore_system_proxy();
+        let _ = super::restore_system_proxy_emergency();
         0
     }
 
@@ -181,7 +199,7 @@ mod wininet_ffi {
             .collect()
     }
 
-    fn read_sz(hkey: Hkey, name: &str) -> Option<String> {
+    fn read_sz_typed(hkey: Hkey, name: &str) -> Option<(String, u32)> {
         let wname = to_wide(name);
         let mut val_type: u32 = 0;
         let mut byte_len: u32 = 0;
@@ -222,10 +240,14 @@ mod wininet_ffi {
             .map(|&[lo, hi]| u16::from_le_bytes([lo, hi]))
             .take_while(|&c| c != 0)
             .collect();
-        String::from_utf16(&wide).ok()
+        String::from_utf16(&wide).ok().map(|s| (s, val_type))
     }
 
-    fn write_sz(hkey: Hkey, name: &str, value: Option<&str>) -> Result<(), String> {
+    fn read_sz(hkey: Hkey, name: &str) -> Option<String> {
+        read_sz_typed(hkey, name).map(|(s, _)| s)
+    }
+
+    fn write_sz_typed(hkey: Hkey, name: &str, value: Option<&str>, reg_type: u32) -> Result<(), String> {
         let wname = to_wide(name);
         match value {
             Some(v) => {
@@ -233,7 +255,7 @@ mod wininet_ffi {
                 let byte_len = (wide.len() * 2) as u32;
                 // SAFETY: `wide` is NUL-terminated UTF-16LE buffer of `byte_len` bytes.
                 let st =
-                    unsafe { RegSetValueExW(hkey, wname.as_ptr(), 0, REG_SZ, wide.as_ptr() as *const u8, byte_len) };
+                    unsafe { RegSetValueExW(hkey, wname.as_ptr(), 0, reg_type, wide.as_ptr() as *const u8, byte_len) };
                 if st != 0 {
                     return Err(format!("RegSetValueExW({name}) failed with Win32 error {st}"));
                 }
@@ -247,6 +269,10 @@ mod wininet_ffi {
             }
         }
         Ok(())
+    }
+
+    fn write_sz(hkey: Hkey, name: &str, value: Option<&str>) -> Result<(), String> {
+        write_sz_typed(hkey, name, value, REG_SZ)
     }
 
     pub fn read_wininet_snapshot() -> Result<WinInetSnapshot, String> {
@@ -337,7 +363,31 @@ mod wininet_ffi {
         Ok(out)
     }
 
-    pub fn write_user_env_values(updates: &std::collections::BTreeMap<String, Option<String>>) -> Result<(), String> {
+    pub fn read_user_env_expand_keys(keys: &[&str]) -> Vec<String> {
+        let subkey = to_wide(ENVIRONMENT_SUBKEY);
+        let mut hkey: Hkey = std::ptr::null_mut();
+        // SAFETY: opens HKCU\Environment for reading.
+        let st = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey) };
+        if st != 0 || hkey.is_null() {
+            return Vec::new();
+        }
+        let _guard = KeyGuard(hkey);
+        let mut expand_keys = Vec::new();
+        for &key in keys {
+            if let Some((_, ty)) = read_sz_typed(hkey, key) {
+                if ty == REG_EXPAND_SZ {
+                    expand_keys.push(key.to_string());
+                }
+            }
+        }
+        expand_keys
+    }
+
+    pub fn write_user_env_values(
+        updates: &std::collections::BTreeMap<String, Option<String>>,
+        expand_keys: &[String],
+        broadcast: bool,
+    ) -> Result<(), String> {
         if updates.is_empty() {
             return Ok(());
         }
@@ -350,21 +400,28 @@ mod wininet_ffi {
         }
         let _guard = KeyGuard(hkey);
         for (key, val) in updates {
-            write_sz(hkey, key, val.as_deref())?;
+            let reg_type = if expand_keys.iter().any(|k| k.eq_ignore_ascii_case(key)) {
+                REG_EXPAND_SZ
+            } else {
+                REG_SZ
+            };
+            write_sz_typed(hkey, key, val.as_deref(), reg_type)?;
         }
-        let env_wide = to_wide("Environment");
-        let mut result: usize = 0;
-        // SAFETY: broadcasts WM_SETTINGCHANGE("Environment") so explorer and newly spawned apps pick up updated user env.
-        unsafe {
-            let _ = SendMessageTimeoutW(
-                HWND_BROADCAST,
-                WM_SETTINGCHANGE,
-                0,
-                env_wide.as_ptr() as isize,
-                SMTO_ABORTIFHUNG,
-                1000,
-                &mut result,
-            );
+        if broadcast {
+            let env_wide = to_wide("Environment");
+            let mut result: usize = 0;
+            // SAFETY: broadcasts WM_SETTINGCHANGE("Environment") so explorer and newly spawned apps pick up updated user env.
+            unsafe {
+                let _ = SendMessageTimeoutW(
+                    HWND_BROADCAST,
+                    WM_SETTINGCHANGE,
+                    0,
+                    env_wide.as_ptr() as isize,
+                    SMTO_ABORTIFHUNG,
+                    1000,
+                    &mut result,
+                );
+            }
         }
         Ok(())
     }
@@ -410,14 +467,35 @@ impl SystemProxyAdapter for RealSystemProxyAdapter {
         }
     }
 
-    fn write_user_env(&self, updates: &BTreeMap<String, Option<String>>) -> Result<(), String> {
+    fn read_user_env_expand_keys(&self, keys: &[&str]) -> Vec<String> {
         #[cfg(windows)]
         {
-            wininet_ffi::write_user_env_values(updates)
+            wininet_ffi::read_user_env_expand_keys(keys)
         }
         #[cfg(not(windows))]
         {
-            let _ = updates;
+            let _ = keys;
+            Vec::new()
+        }
+    }
+
+    fn write_user_env(&self, updates: &BTreeMap<String, Option<String>>) -> Result<(), String> {
+        self.write_user_env_with_options(updates, &[], true)
+    }
+
+    fn write_user_env_with_options(
+        &self,
+        updates: &BTreeMap<String, Option<String>>,
+        expand_keys: &[String],
+        broadcast: bool,
+    ) -> Result<(), String> {
+        #[cfg(windows)]
+        {
+            wininet_ffi::write_user_env_values(updates, expand_keys, broadcast)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (updates, expand_keys, broadcast);
             Ok(())
         }
     }
@@ -496,7 +574,7 @@ fn value_looks_like_hidego_env(key: &str, value: &str, active_port: u16) -> bool
     let trimmed = value.trim();
     match key {
         "HTTPS_PROXY" | "HTTP_PROXY" => parse_proxy_server(trimmed).is_some_and(|u| is_self_proxy(&u, active_port)),
-        "NO_PROXY" => trimmed.eq_ignore_ascii_case(DEFAULT_ENV_NO_PROXY) || trimmed.contains("127.0.0.1"),
+        "NO_PROXY" => trimmed.eq_ignore_ascii_case(DEFAULT_ENV_NO_PROXY),
         "SSL_CERT_FILE" | "GRPC_DEFAULT_SSL_ROOTS_FILE_PATH" | "NODE_EXTRA_CA_CERTS" | "REQUESTS_CA_BUNDLE" => {
             let lower = trimmed.to_ascii_lowercase();
             lower.contains("hide-go-ca.crt") || lower.contains("hide-go-ca-bundle.pem")
@@ -549,14 +627,34 @@ pub fn activate_system_proxy_with(
             .is_some_and(|b| snapshot_points_to_port(&cur, b.active_port));
 
     let mut user_env_backup = existing.as_ref().map(|b| b.user_env_backup.clone()).unwrap_or_default();
+    let mut user_env_expand_keys = existing
+        .as_ref()
+        .map(|b| b.user_env_expand_keys.clone())
+        .unwrap_or_default();
+    for ek in adapter.read_user_env_expand_keys(MANAGED_USER_ENV_KEYS) {
+        if !user_env_expand_keys.iter().any(|k| k.eq_ignore_ascii_case(&ek)) {
+            user_env_expand_keys.push(ek);
+        }
+    }
     let prev_port = existing.as_ref().map(|b| b.active_port).unwrap_or(proxy_port);
+    let prev_applied = existing
+        .as_ref()
+        .map(|b| b.applied_user_env.clone())
+        .unwrap_or_default();
     for &key in MANAGED_USER_ENV_KEYS {
         user_env_backup.entry(key.to_string()).or_insert_with(|| {
             let val = cur_env.get(key).cloned().flatten();
             match val {
+                Some(ref v) if already_hidego && prev_applied.get(key).is_some_and(|a| a == v) => None,
                 Some(ref v)
-                    if value_looks_like_hidego_env(key, v, proxy_port)
-                        || value_looks_like_hidego_env(key, v, prev_port) =>
+                    if key != "NO_PROXY"
+                        && (value_looks_like_hidego_env(key, v, proxy_port)
+                            || value_looks_like_hidego_env(key, v, prev_port)) =>
+                {
+                    None
+                }
+                Some(ref v)
+                    if key == "NO_PROXY" && already_hidego && v.trim().eq_ignore_ascii_case(DEFAULT_ENV_NO_PROXY) =>
                 {
                     None
                 }
@@ -565,10 +663,19 @@ pub fn activate_system_proxy_with(
         });
     }
 
+    let prior_no_proxy = user_env_backup.get("NO_PROXY").and_then(|v| v.as_deref());
+    let env_updates = build_managed_user_env_updates(proxy_port, prior_no_proxy);
+    let applied_user_env: BTreeMap<String, String> = env_updates
+        .iter()
+        .filter_map(|(k, v)| v.as_ref().map(|s| (k.clone(), s.clone())))
+        .collect();
+
     let backup = if already_hidego {
         if let Some(mut prev) = existing {
             prev.active_port = proxy_port;
             prev.user_env_backup = user_env_backup;
+            prev.applied_user_env = applied_user_env;
+            prev.user_env_expand_keys = user_env_expand_keys;
             save_backup(backup_path, &prev)?;
             prev
         } else {
@@ -580,6 +687,8 @@ pub fn activate_system_proxy_with(
                 chained_upstream_proxy: None,
                 active_port: proxy_port,
                 user_env_backup,
+                applied_user_env,
+                user_env_expand_keys,
             };
             save_backup(backup_path, &fresh)?;
             fresh
@@ -600,6 +709,8 @@ pub fn activate_system_proxy_with(
             chained_upstream_proxy,
             active_port: proxy_port,
             user_env_backup,
+            applied_user_env,
+            user_env_expand_keys,
         };
         save_backup(backup_path, &fresh)?;
         fresh
@@ -611,9 +722,7 @@ pub fn activate_system_proxy_with(
         proxy_override: Some(merge_proxy_override(backup.proxy_override.as_deref())),
     };
     adapter.write_snapshot(&next_snap)?;
-    let prior_no_proxy = backup.user_env_backup.get("NO_PROXY").and_then(|v| v.as_deref());
-    let env_updates = build_managed_user_env_updates(proxy_port, prior_no_proxy);
-    if let Err(err) = adapter.write_user_env(&env_updates) {
+    if let Err(err) = adapter.write_user_env_with_options(&env_updates, &backup.user_env_expand_keys, true) {
         tracing::warn!("failed to write managed user proxy environment variables: {err}");
     }
     invalidate_chained_cache();
@@ -628,11 +737,33 @@ pub fn restore_system_proxy() -> Result<bool, String> {
     restore_system_proxy_with(&RealSystemProxyAdapter, &path)
 }
 
+/// Non-blocking emergency restore for Windows console control handlers: skips if lock is held
+/// and omits `SendMessageTimeoutW` broadcasts to avoid shutdown deadlocks.
+#[cfg(windows)]
+fn restore_system_proxy_emergency() -> Result<bool, String> {
+    let Some(path) = default_backup_path() else {
+        return Ok(false);
+    };
+    let Some(_guard) = SYS_PROXY_LOCK.try_lock() else {
+        return Ok(false);
+    };
+    restore_system_proxy_locked(&RealSystemProxyAdapter, &path, false)
+}
+
 pub fn restore_system_proxy_with(adapter: &dyn SystemProxyAdapter, backup_path: &Path) -> Result<bool, String> {
     let _guard = SYS_PROXY_LOCK.lock();
+    restore_system_proxy_locked(adapter, backup_path, true)
+}
+
+fn restore_system_proxy_locked(
+    adapter: &dyn SystemProxyAdapter,
+    backup_path: &Path,
+    broadcast: bool,
+) -> Result<bool, String> {
     let Some(backup) = load_backup(backup_path) else {
         return Ok(false);
     };
+    let mut env_restore_failed = false;
     if adapter.supported() {
         let cur = adapter.read_current()?;
         if snapshot_points_to_port(&cur, backup.active_port) {
@@ -647,21 +778,31 @@ pub fn restore_system_proxy_with(adapter: &dyn SystemProxyAdapter, backup_path: 
             let mut restores = BTreeMap::new();
             for (key, orig_val) in &backup.user_env_backup {
                 if let Some(cur_val) = cur_env.get(key).and_then(|v| v.as_deref()) {
-                    if value_looks_like_hidego_env(key, cur_val, backup.active_port) {
+                    let owned_by_hidego = backup
+                        .applied_user_env
+                        .get(key)
+                        .is_some_and(|applied| cur_val == applied)
+                        || value_looks_like_hidego_env(key, cur_val, backup.active_port);
+                    if owned_by_hidego {
                         restores.insert(key.clone(), orig_val.clone());
                     }
                 }
             }
             if !restores.is_empty() {
-                if let Err(err) = adapter.write_user_env(&restores) {
+                if let Err(err) =
+                    adapter.write_user_env_with_options(&restores, &backup.user_env_expand_keys, broadcast)
+                {
                     tracing::warn!("failed to restore managed user environment variables: {err}");
+                    env_restore_failed = true;
                 }
             }
         }
     }
-    let _ = std::fs::remove_file(backup_path);
+    if !env_restore_failed {
+        let _ = std::fs::remove_file(backup_path);
+    }
     invalidate_chained_cache();
-    Ok(true)
+    Ok(!env_restore_failed)
 }
 
 /// Synchronize OS system proxy chaining with the live runtime configuration.

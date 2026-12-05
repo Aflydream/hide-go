@@ -53,7 +53,7 @@ pub fn parse_proxy_server(raw: &str) -> Option<String> {
         format!("http://{candidate}")
     };
     let parsed = reqwest::Url::parse(&normalized).ok()?;
-    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+    if parsed.scheme() != "http" || parsed.host_str().is_none() {
         return None;
     }
     Some(parsed.to_string())
@@ -107,16 +107,55 @@ pub fn should_bypass_proxy_for_host(target_host: &str, bypass_list: Option<&str>
             }
             continue;
         }
-        // Strip optional `:port` from host rules (ignoring IPv6 bracket forms without port)
-        let rule_host = entry
-            .strip_prefix('[')
-            .and_then(|s| s.split(']').next())
-            .unwrap_or_else(|| entry.split(':').next().unwrap_or(&entry))
-            .trim_end_matches('.');
+        // CIDR block match (IPv4 or IPv6, e.g. `10.0.0.0/8`, `fd00::/8`).
+        if let Some((net_str, prefix_str)) = entry.split_once('/') {
+            if let (Ok(target_ip), Ok(net_ip), Ok(prefix_len)) = (
+                clean.parse::<IpAddr>(),
+                net_str.trim().trim_matches(['[', ']']).parse::<IpAddr>(),
+                prefix_str.trim().parse::<u8>(),
+            ) {
+                let matched = match (target_ip, net_ip) {
+                    (IpAddr::V4(t), IpAddr::V4(n)) if prefix_len <= 32 => {
+                        let mask = if prefix_len == 0 {
+                            0u32
+                        } else {
+                            u32::MAX.checked_shl(32 - u32::from(prefix_len)).unwrap_or(0)
+                        };
+                        (u32::from(t) & mask) == (u32::from(n) & mask)
+                    }
+                    (IpAddr::V6(t), IpAddr::V6(n)) if prefix_len <= 128 => {
+                        let mask = if prefix_len == 0 {
+                            0u128
+                        } else {
+                            u128::MAX.checked_shl(128 - u32::from(prefix_len)).unwrap_or(0)
+                        };
+                        (u128::from(t) & mask) == (u128::from(n) & mask)
+                    }
+                    _ => false,
+                };
+                if matched {
+                    return true;
+                }
+            }
+            continue;
+        }
+        // Strip optional `:port` from host rules while preserving bare IPv6 literals (`::1`, `fe80::1`).
+        let rule_host = if let Some(inner) = entry.strip_prefix('[').and_then(|s| s.split(']').next()) {
+            inner
+        } else if entry.matches(':').count() > 1 {
+            entry.as_str()
+        } else {
+            entry.split(':').next().unwrap_or(&entry)
+        }
+        .trim_end_matches('.');
         if rule_host.is_empty() {
             continue;
         }
-        if let Some(suffix) = rule_host.strip_prefix("*.") {
+        if let Some(prefix) = rule_host.strip_suffix('*') {
+            if !prefix.is_empty() && clean.starts_with(prefix) {
+                return true;
+            }
+        } else if let Some(suffix) = rule_host.strip_prefix("*.") {
             if clean == suffix || clean.ends_with(&format!(".{suffix}")) {
                 return true;
             }
@@ -351,6 +390,37 @@ pub fn detect_upstream_proxy_for_host(own_proxy_port: u16, target_host: Option<&
     None
 }
 
+/// Percent-decode a URL userinfo component (`%XX` -> byte).
+fn percent_decode_userinfo(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = ((bytes[i + 1] as char).to_digit(16), (bytes[i + 2] as char).to_digit(16)) {
+                out.push(((hi << 4) | lo) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| s.to_string())
+}
+
+/// Redact any embedded credentials from a proxy URL before logging.
+pub fn redact_proxy_url(raw: &str) -> String {
+    let Ok(mut parsed) = reqwest::Url::parse(raw) else {
+        return "<invalid-proxy-url>".to_string();
+    };
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        let _ = parsed.set_username("redacted");
+        let _ = parsed.set_password(Some("redacted"));
+    }
+    parsed.to_string()
+}
+
 /// Open a raw TCP tunnel to `target_host:target_port` via an upstream HTTP `CONNECT` proxy.
 pub async fn connect_via_http_proxy(
     proxy_url: &str,
@@ -358,6 +428,9 @@ pub async fn connect_via_http_proxy(
     target_port: u16,
     timeout: Duration,
 ) -> Result<TcpStream, String> {
+    if target_host.is_empty() || target_host.bytes().any(|b| b <= 0x20 || b == 0x7F) {
+        return Err("invalid target host for HTTP CONNECT".to_string());
+    }
     let parsed = reqwest::Url::parse(proxy_url).map_err(|e| format!("invalid upstream proxy URL: {e}"))?;
     if parsed.scheme() != "http" {
         return Err(format!(
@@ -384,7 +457,9 @@ pub async fn connect_via_http_proxy(
     };
     let mut req = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nProxy-Connection: Keep-Alive\r\n");
     if !parsed.username().is_empty() || parsed.password().is_some() {
-        let creds = format!("{}:{}", parsed.username(), parsed.password().unwrap_or_default());
+        let user = percent_decode_userinfo(parsed.username());
+        let pass = parsed.password().map(percent_decode_userinfo).unwrap_or_default();
+        let creds = format!("{user}:{pass}");
         req.push_str(&format!(
             "Proxy-Authorization: Basic {}\r\n",
             BASE64.encode(creds.as_bytes())
