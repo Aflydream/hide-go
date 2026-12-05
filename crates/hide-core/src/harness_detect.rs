@@ -44,8 +44,45 @@ const PI_MANAGED_PROVIDERS: &[(&str, &str)] = &[
     ("openrouter", "/pi/openrouter/v1"),
     ("xai", "/pi/xai/v1"),
 ];
+const CODEX_RESERVED_BUILTINS: &[&str] = &["openai", "ollama", "lmstudio"];
 const DEFAULT_NO_PROXY: &str = "localhost,127.0.0.1,::1";
 const VSCODE_HTTP_NO_PROXY: &[&str] = &["localhost", "127.0.0.1", "::1", ".local"];
+
+pub(crate) fn is_valid_provider_slug(slug: &str) -> bool {
+    !slug.is_empty()
+        && slug.len() <= 64
+        && slug
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+}
+
+pub(crate) fn is_local_inference_provider(provider_key: &str, base_url: &str) -> bool {
+    let key_l = provider_key.trim().to_ascii_lowercase();
+    if matches!(
+        key_l.as_str(),
+        "ollama" | "lmstudio" | "lm-studio" | "llamacpp" | "llama-cpp" | "llama.cpp" | "vllm" | "local"
+    ) {
+        return true;
+    }
+    extract_local_port_from_url(base_url).is_some_and(|p| matches!(p, 11434 | 1234))
+}
+
+fn normalize_provider_upstream(raw_url: &str, route_base: &str, proxy_url: &str) -> (String, String) {
+    let trimmed = raw_url.trim().trim_end_matches('/');
+    if let Some(stripped) = trimmed.strip_suffix("/v1beta") {
+        (
+            stripped.trim_end_matches('/').to_string(),
+            format!("{proxy_url}{route_base}/v1beta"),
+        )
+    } else if let Some(stripped) = trimmed.strip_suffix("/v1") {
+        (
+            stripped.trim_end_matches('/').to_string(),
+            format!("{proxy_url}{route_base}/v1"),
+        )
+    } else {
+        (trimmed.to_string(), format!("{proxy_url}{route_base}"))
+    }
+}
 
 fn ensure_not_symlink(path: &Path) -> Result<(), String> {
     match std::fs::symlink_metadata(path) {
@@ -1723,32 +1760,125 @@ fn list_toml_model_provider_urls(raw: &str) -> Vec<(String, String)> {
     found
 }
 
-/// Resolve which `[model_providers.<name>]` section in `~/.codex/config.toml` should be managed:
-/// explicit top-level `model_provider` first, otherwise an existing `[model_providers.*]` table
-/// defining `base_url` (preferring `"custom"`, then `"openai"`, then the first listed provider).
+/// Resolve which `[model_providers.<name>]` section in `~/.codex/config.toml` should be managed.
+/// Built-in provider names (`openai`, `ollama`, `lmstudio`) map to top-level `openai_base_url`
+/// because Codex rejects custom `[model_providers.<builtin>]` tables.
 fn resolve_codex_target_provider(raw: &str) -> Option<String> {
     if let Some(explicit) = read_toml_string_key(raw, &[], "model_provider")
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
     {
+        if CODEX_RESERVED_BUILTINS.iter().any(|b| explicit.eq_ignore_ascii_case(b)) {
+            return None;
+        }
         return Some(explicit);
     }
-    let providers = list_toml_model_provider_urls(raw);
+    let providers: Vec<(String, String)> = list_toml_model_provider_urls(raw)
+        .into_iter()
+        .filter(|(n, _)| !CODEX_RESERVED_BUILTINS.iter().any(|b| n.eq_ignore_ascii_case(b)))
+        .collect();
     if let Some((name, _)) = providers.iter().find(|(n, _)| n == "custom") {
         return Some(name.clone());
     }
-    if let Some((name, _)) = providers.iter().find(|(n, _)| n == "openai") {
-        return Some(name.clone());
+    if read_toml_string_key(raw, &[], "openai_base_url")
+        .as_deref()
+        .is_some_and(|u| !u.trim().is_empty())
+    {
+        return None;
     }
     providers.into_iter().next().map(|(n, _)| n)
 }
 
-fn normalize_codex_upstream(raw_url: &str) -> (String, bool) {
-    let trimmed = raw_url.trim().trim_end_matches('/');
-    if let Some(stripped) = trimmed.strip_suffix("/v1") {
-        (stripped.trim_end_matches('/').to_string(), true)
+/// Read the active base URL configured in `~/.codex/config.toml`.
+pub(crate) fn read_codex_active_base_url(raw: &str) -> Option<String> {
+    if let Some(provider) = resolve_codex_target_provider(raw) {
+        read_toml_string_key(raw, &["model_providers", &provider], "base_url")
     } else {
-        (trimmed.to_string(), false)
+        read_toml_string_key(raw, &[], "openai_base_url")
+    }
+}
+
+fn list_toml_grok_model_urls(raw: &str) -> Vec<(String, String)> {
+    let raw = raw.strip_prefix('\u{FEFF}').unwrap_or(raw);
+    let mut section: Option<Vec<String>> = Some(Vec::new());
+    let mut multiline_delim: Option<&str> = None;
+    let mut found = Vec::new();
+    for line in raw.lines() {
+        if let Some(delim) = multiline_delim {
+            if line.contains(delim) {
+                multiline_delim = None;
+            }
+            continue;
+        }
+        let code = strip_toml_comment(line).trim();
+        if code.is_empty() {
+            continue;
+        }
+        if let Some(header) = parse_toml_header(code) {
+            section = match header {
+                TomlHeader::Table(parts) => Some(parts),
+                TomlHeader::ArrayOfTables => None,
+            };
+            continue;
+        }
+        if let Some((_, v)) = code.split_once('=') {
+            let vt = v.trim();
+            if let Some(delim) = ["\"\"\"", "'''"].iter().copied().find(|d| vt.starts_with(d)) {
+                let after = &vt[delim.len()..];
+                if !after.contains(delim) {
+                    multiline_delim = Some(delim);
+                }
+                continue;
+            }
+        }
+        if let Some(sec) = section.as_deref() {
+            if sec.len() == 2 && sec[0] == "model" {
+                if let Some((k, v)) = code.split_once('=') {
+                    let key = k.trim().trim_matches('"').trim_matches('\'');
+                    if key == "base_url" {
+                        if let Some(val) = parse_toml_string_literal(v) {
+                            found.push((sec[1].clone(), val));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    found
+}
+
+/// Read the active model `base_url` configured in `~/.grok/config.toml`.
+pub(crate) fn read_grok_active_base_url(raw: &str) -> Option<String> {
+    let models = list_toml_grok_model_urls(raw);
+    if models.is_empty() {
+        return None;
+    }
+    if let Some(default_name) = read_toml_string_key(raw, &["models"], "default")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        if let Some((_, url)) = models.iter().find(|(name, _)| name == &default_name) {
+            if !url.trim().is_empty() {
+                return Some(url.clone());
+            }
+        }
+    }
+    models
+        .iter()
+        .find(|(_, u)| extract_local_port_from_url(u).is_some())
+        .or_else(|| models.first())
+        .map(|(_, u)| u.clone())
+        .filter(|u| !u.trim().is_empty())
+}
+
+fn normalize_codex_upstream(raw_url: &str) -> (String, &'static str) {
+    let trimmed = raw_url.trim().trim_end_matches('/');
+    if let Some(stripped) = trimmed.strip_suffix("/backend-api/codex") {
+        (stripped.trim_end_matches('/').to_string(), "/backend-api/codex")
+    } else if let Some(stripped) = trimmed.strip_suffix("/v1") {
+        (stripped.trim_end_matches('/').to_string(), "/v1")
+    } else {
+        (trimmed.to_string(), "")
     }
 }
 
@@ -1761,6 +1891,58 @@ fn antigravity_settings_candidates(host: &dyn HostAdapter) -> Vec<PathBuf> {
         out.push(appdata.join("Antigravity").join("User").join("settings.json"));
     }
     out
+}
+
+fn antigravity_gateway_candidates(host: &dyn HostAdapter) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Some(home) = host.home_dir() {
+        out.push(home.join(".gemini").join("config").join("config.json"));
+        out.push(home.join(".antigravity").join("settings.json"));
+    }
+    out
+}
+
+fn expand_home_dir(host: &dyn HostAdapter, raw_dir: &str) -> PathBuf {
+    if let Some(rest) = raw_dir.strip_prefix("~/").or_else(|| raw_dir.strip_prefix("~\\")) {
+        if let Some(home) = host.home_dir() {
+            return home.join(rest);
+        }
+    }
+    PathBuf::from(raw_dir)
+}
+
+fn grok_config_toml_path(host: &dyn HostAdapter) -> Option<PathBuf> {
+    let custom_dir = host
+        .process_env("GROK_HOME")
+        .or_else(|| host.user_env_get("GROK_HOME"))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if let Some(dir) = custom_dir {
+        return Some(expand_home_dir(host, &dir).join("config.toml"));
+    }
+    host.home_dir().map(|h| h.join(".grok").join("config.toml"))
+}
+
+fn qoder_cli_settings_candidates(host: &dyn HostAdapter) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for (env_var, default_rel) in [("QODER_CONFIG_DIR", ".qoder"), ("QODERCN_CONFIG_DIR", ".qoder-cn")] {
+        let dir = host
+            .process_env(env_var)
+            .or_else(|| host.user_env_get(env_var))
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(|d| expand_home_dir(host, &d))
+            .or_else(|| host.home_dir().map(|h| h.join(default_rel)));
+        if let Some(d) = dir {
+            out.push(d.join("settings.json"));
+        }
+    }
+    out
+}
+
+fn zcode_v2_config_paths(host: &dyn HostAdapter) -> Option<(PathBuf, PathBuf)> {
+    let v2 = host.home_dir()?.join(".zcode").join("v2");
+    Some((v2.join("config.json"), v2.join("provider_config.json")))
 }
 
 fn qoder_settings_candidates(host: &dyn HostAdapter) -> Vec<PathBuf> {
@@ -1890,6 +2072,26 @@ fn check_configured(
             }
         }
         HarnessKind::Antigravity => {
+            for gw_path in antigravity_gateway_candidates(host) {
+                if let Ok(raw) = std::fs::read_to_string(&gw_path) {
+                    if let Ok(val) = parse_jsonc_value(&raw) {
+                        let enabled = val.pointer("/gateway/enabled").and_then(Value::as_bool) == Some(true);
+                        if enabled {
+                            if let Some(url) = val
+                                .pointer("/gateway/url")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|u| !u.is_empty())
+                            {
+                                if points_to_local_gateway(url, "/antigravity", proxy_port) {
+                                    return (true, Some(gw_path.to_string_lossy().into_owned()));
+                                }
+                                return (false, None);
+                            }
+                        }
+                    }
+                }
+            }
             let sys_proxy_ok = if cfg!(windows) {
                 host.backup_dir()
                     .and_then(|d| d.parent().map(|p| p.join("config.json")))
@@ -1914,11 +2116,81 @@ fn check_configured(
             }
         }
         HarnessKind::Zcode => {
+            if let Some((cfg_path, rules_path)) = zcode_v2_config_paths(host) {
+                let mut found_external_loopback = false;
+                if let Ok(raw) = std::fs::read_to_string(&rules_path) {
+                    if let Ok(val) = parse_jsonc_value(&raw) {
+                        if let Some(rules) = val
+                            .pointer("/config/providerConfigRules/providerRules")
+                            .and_then(Value::as_array)
+                        {
+                            for rule in rules {
+                                let pid = rule.get("providerId").and_then(Value::as_str).unwrap_or("");
+                                if let Some(url) = rule.pointer("/config/api/baseUrl").and_then(Value::as_str) {
+                                    if points_to_local_gateway(url, "/zcode", proxy_port) {
+                                        return (true, Some(rules_path.to_string_lossy().into_owned()));
+                                    }
+                                    if !is_local_inference_provider(pid, url)
+                                        && extract_local_port_from_url(url).is_some()
+                                    {
+                                        found_external_loopback = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Ok(raw) = std::fs::read_to_string(&cfg_path) {
+                    if let Ok(val) = parse_jsonc_value(&raw) {
+                        if let Some(provs) = val.get("provider").and_then(Value::as_object) {
+                            for (pid, pval) in provs {
+                                if let Some(url) = pval.pointer("/options/baseURL").and_then(Value::as_str) {
+                                    if points_to_local_gateway(url, "/zcode", proxy_port) {
+                                        return (true, Some(cfg_path.to_string_lossy().into_owned()));
+                                    }
+                                    if !is_local_inference_provider(pid, url)
+                                        && extract_local_port_from_url(url).is_some()
+                                    {
+                                        found_external_loopback = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if found_external_loopback {
+                    return (false, None);
+                }
+            }
             if let Some(via) = check_env_either(host, "ZCODE_HTTP_PROXY", "", proxy_port) {
                 return (true, Some(via));
             }
         }
         HarnessKind::Qoder => {
+            let mut found_external_loopback = false;
+            for cli_path in qoder_cli_settings_candidates(host) {
+                if let Ok(raw) = std::fs::read_to_string(&cli_path) {
+                    if let Ok(val) = parse_jsonc_value(&raw) {
+                        if let Some(provs) = val.get("providers").and_then(Value::as_object) {
+                            for (pid, pval) in provs {
+                                if let Some(url) = pval.get("baseUrl").and_then(Value::as_str) {
+                                    if points_to_local_gateway(url, "/qoder", proxy_port) {
+                                        return (true, Some(cli_path.to_string_lossy().into_owned()));
+                                    }
+                                    if !is_local_inference_provider(pid, url)
+                                        && extract_local_port_from_url(url).is_some()
+                                    {
+                                        found_external_loopback = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if found_external_loopback {
+                return (false, None);
+            }
             for path in qoder_settings_candidates(host) {
                 if check_vscode_proxy_file(&path, proxy_port, true) {
                     return (true, Some(path.to_string_lossy().into_owned()));
@@ -1933,6 +2205,16 @@ fn check_configured(
             }
         }
         HarnessKind::GrokBuild => {
+            if let Some(toml_path) = grok_config_toml_path(host) {
+                if let Ok(raw) = std::fs::read_to_string(&toml_path) {
+                    if let Some(active_url) = read_grok_active_base_url(&raw) {
+                        if points_to_local_gateway(&active_url, "/grok-build", proxy_port) {
+                            return (true, Some(toml_path.to_string_lossy().into_owned()));
+                        }
+                        return (false, None);
+                    }
+                }
+            }
             for (var, route) in [
                 ("GROK_XAI_API_BASE_URL", "/grok-build/v1"),
                 ("GROK_CLI_CHAT_PROXY_BASE_URL", "/grok-build"),
@@ -1947,13 +2229,13 @@ fn check_configured(
             if let Some(models_path) = pi_models_path(host) {
                 if let Ok(raw) = std::fs::read_to_string(&models_path) {
                     if let Ok(val) = parse_jsonc_value(&raw) {
-                        let any_routed = PI_MANAGED_PROVIDERS.iter().any(|(provider, _)| {
-                            val.pointer(&format!("/providers/{provider}/baseUrl"))
-                                .and_then(Value::as_str)
-                                .is_some_and(|u| {
+                        let any_routed = val.get("providers").and_then(Value::as_object).is_some_and(|provs| {
+                            provs.values().any(|entry| {
+                                entry.get("baseUrl").and_then(Value::as_str).is_some_and(|u| {
                                     points_to_local_gateway(u, "/pi", proxy_port)
                                         || points_to_local_gateway(u, "/codex", proxy_port)
                                 })
+                            })
                         });
                         if any_routed {
                             return (true, Some(models_path.to_string_lossy().into_owned()));
@@ -2007,6 +2289,14 @@ pub fn detect_all_harness_profiles_with(
 fn backup_file_path(host: &dyn HostAdapter, kind: HarnessKind) -> Option<PathBuf> {
     host.backup_dir()
         .map(|d| d.join(format!("{}.json", harness_slug(kind))))
+}
+
+pub(crate) fn has_managed_backup_in(backup_dir: Option<&Path>, kind: HarnessKind) -> bool {
+    backup_dir.is_some_and(|d| d.join(format!("{}.json", harness_slug(kind))).is_file())
+}
+
+pub(crate) fn default_backup_dir() -> Option<PathBuf> {
+    RealHostAdapter.backup_dir()
 }
 
 fn shared_leases_path(backup_dir: &Path) -> PathBuf {
@@ -2251,7 +2541,7 @@ fn ensure_ca_ready_for_harness(
     })
 }
 
-fn extract_loopback_authority(raw_url: &str, own_proxy_port: u16) -> Option<String> {
+pub(crate) fn extract_loopback_authority(raw_url: &str, own_proxy_port: u16) -> Option<String> {
     let parsed = reqwest::Url::parse(raw_url.trim()).ok()?;
     if !matches!(parsed.scheme(), "http" | "https") {
         return None;
@@ -2268,6 +2558,94 @@ fn extract_loopback_authority(raw_url: &str, own_proxy_port: u16) -> Option<Stri
         Some(format!("[{host}]:{port}"))
     } else {
         Some(format!("{host}:{port}"))
+    }
+}
+
+fn prune_unused_loopback_targets(cfg: &mut HideConfig, backup: &mut HarnessBackup, own_proxy_port: u16) {
+    let active_authorities: BTreeSet<String> = cfg
+        .harness_upstreams
+        .values()
+        .filter_map(|u| extract_loopback_authority(u, own_proxy_port))
+        .map(|a| a.to_ascii_lowercase())
+        .collect();
+    if let Some(target) = backup.added_loopback_target.clone() {
+        if !active_authorities.contains(&target.to_ascii_lowercase()) {
+            cfg.allowed_loopback_proxy_targets
+                .retain(|existing| !existing.eq_ignore_ascii_case(&target));
+            backup.added_loopback_target = None;
+        }
+    }
+    backup.added_loopback_targets.retain(|target| {
+        if active_authorities.contains(&target.to_ascii_lowercase()) {
+            true
+        } else {
+            cfg.allowed_loopback_proxy_targets
+                .retain(|existing| !existing.eq_ignore_ascii_case(target));
+            false
+        }
+    });
+}
+
+fn sync_single_config_upstream(
+    backup: &mut HarnessBackup,
+    config_path: Option<&Path>,
+    slug: &str,
+    route_prefix: &str,
+    proxy_port: u16,
+    new_upstream: Option<String>,
+) -> Result<(), String> {
+    let Some(path) = config_path else {
+        return Ok(());
+    };
+    let clean_upstream =
+        new_upstream.filter(|u| !u.trim().is_empty() && !points_to_hidego_gateway(u, route_prefix, proxy_port));
+    let mut cfg = HideConfig::load_or_create(path);
+    match clean_upstream {
+        Some(upstream) => {
+            if let Some(target) = extract_loopback_authority(&upstream, proxy_port) {
+                if !cfg
+                    .allowed_loopback_proxy_targets
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(&target))
+                {
+                    cfg.allowed_loopback_proxy_targets.push(target.clone());
+                    if !backup
+                        .added_loopback_targets
+                        .iter()
+                        .any(|t| t.eq_ignore_ascii_case(&target))
+                    {
+                        backup.added_loopback_targets.push(target);
+                    }
+                }
+            }
+            let prev = cfg.harness_upstreams.insert(slug.to_string(), upstream);
+            if !backup.wrote_config_upstream {
+                backup.wrote_config_upstream = true;
+                backup.prev_config_upstream = prev;
+            }
+        }
+        None => {
+            cfg.harness_upstreams.remove(slug);
+        }
+    }
+    prune_unused_loopback_targets(&mut cfg, backup, proxy_port);
+    cfg.save(path).map_err(|e| format!("保存 HideConfig 失败: {e}"))
+}
+
+fn upsert_backup_file_entry(files: &mut Vec<FileBackupEntry>, entry: FileBackupEntry) {
+    if let Some(existing) = files.iter_mut().find(|f| Path::new(&f.path) == Path::new(&entry.path)) {
+        *existing = entry;
+    } else {
+        files.push(entry);
+    }
+}
+
+fn is_truthy_env_value(val: Option<&Value>) -> bool {
+    match val {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => n.as_i64().is_some_and(|v| v != 0),
+        Some(Value::String(s)) => matches!(s.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"),
+        _ => false,
     }
 }
 
@@ -2677,9 +3055,15 @@ pub fn connect_harness_with_deps(
     let is_fresh_connect = existing_backup.is_none();
     let mut backup = existing_backup.unwrap_or_default();
 
-    // Generate local Root CA + trust bundle without mutating OS Root CA stores / Registry automatically.
+    let install_os_trust = config_path
+        .as_deref()
+        .filter(|p| p.is_file())
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|raw| serde_json::from_str::<HideConfig>(&raw).ok())
+        .is_some_and(|c| c.auto_trust_ca);
+
     let ca_info = if spec.requires_ca_trust {
-        match ensure_ca_ready_for_harness(ca_dir, trust_adapter, false) {
+        match ensure_ca_ready_for_harness(ca_dir, trust_adapter, install_os_trust) {
             Ok(info) => info,
             Err(err) => return fail_action(kind, false, err),
         }
@@ -2705,6 +3089,7 @@ pub fn connect_harness_with_deps(
     };
 
     let mut targets_summary: Vec<String> = Vec::new();
+    let mut extra_warnings: Vec<String> = Vec::new();
 
     match kind {
         HarnessKind::ClaudeCode => {
@@ -2744,15 +3129,37 @@ pub fn connect_harness_with_deps(
                 .and_then(Value::as_object)
                 .and_then(|m| m.get("ANTHROPIC_BASE_URL"))
                 .and_then(Value::as_str)
-                .map(str::to_string);
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
             let prev_no_proxy = root_map
                 .get("env")
                 .and_then(Value::as_object)
                 .and_then(|m| m.get("NO_PROXY"))
                 .cloned();
+            let uses_bedrock = is_truthy_env_value(
+                root_map
+                    .get("env")
+                    .and_then(Value::as_object)
+                    .and_then(|m| m.get("CLAUDE_CODE_USE_BEDROCK")),
+            );
+            let uses_vertex = is_truthy_env_value(
+                root_map
+                    .get("env")
+                    .and_then(Value::as_object)
+                    .and_then(|m| m.get("CLAUDE_CODE_USE_VERTEX")),
+            );
+            if uses_bedrock || uses_vertex {
+                extra_warnings.push(
+                    "检测到当前配置启用了 AWS Bedrock / Google Vertex 模式，该模式不经过 ANTHROPIC_BASE_URL 且含请求体签名"
+                        .to_string(),
+                );
+            }
 
             let claude_url = format!("{proxy_url}/claude-code");
             let managed_env_anthropic = host.user_env_get("ANTHROPIC_BASE_URL");
+            let live_already_hidego = prev_anthropic
+                .as_deref()
+                .is_some_and(|u| points_to_hidego_gateway(u, &route_prefix, proxy_port));
             let effective_prev_anthropic = prev_anthropic
                 .as_deref()
                 .filter(|u| !u.trim().is_empty() && !points_to_hidego_gateway(u, &route_prefix, proxy_port))
@@ -2815,14 +3222,46 @@ pub fn connect_harness_with_deps(
                 });
 
                 if let Some(prev) = effective_prev_anthropic {
-                    match update_config_upstream(config_path.as_deref(), slug, &route_prefix, proxy_port, Some(prev)) {
-                        Ok((wrote, prev_cfg, added_loopback)) => {
-                            backup.wrote_config_upstream = wrote;
-                            backup.prev_config_upstream = prev_cfg;
-                            backup.added_loopback_target = added_loopback;
-                        }
-                        Err(e) => return fail_with_rollback(&backup, e),
+                    if let Err(e) = sync_single_config_upstream(
+                        &mut backup,
+                        config_path.as_deref(),
+                        slug,
+                        &route_prefix,
+                        proxy_port,
+                        Some(prev),
+                    ) {
+                        return fail_with_rollback(&backup, e);
                     }
+                }
+            } else if !live_already_hidego {
+                // Live settings drifted away from Hide-Go (e.g. external switcher changed provider or
+                // switched back to official): refresh the recorded upstream and restore target.
+                backup.prev_value = prev_anthropic.clone();
+                if let Some(entry) = backup.files.first_mut() {
+                    entry.prev_keys.insert(
+                        "ANTHROPIC_BASE_URL".to_string(),
+                        prev_anthropic.clone().map(Value::String),
+                    );
+                    if let (Some(bdir), Some(raw)) = (&backup_dir, &raw_original) {
+                        let rel = entry
+                            .raw_snapshot_rel
+                            .clone()
+                            .unwrap_or_else(|| format!("snapshots/{slug}__0.raw"));
+                        if let Err(e) = write_raw_snapshot(bdir, &rel, raw.as_bytes()) {
+                            return fail_with_rollback(&backup, e);
+                        }
+                        entry.raw_snapshot_rel = Some(rel);
+                    }
+                }
+                if let Err(e) = sync_single_config_upstream(
+                    &mut backup,
+                    config_path.as_deref(),
+                    slug,
+                    &route_prefix,
+                    proxy_port,
+                    effective_prev_anthropic,
+                ) {
+                    return fail_with_rollback(&backup, e);
                 }
             }
 
@@ -2878,7 +3317,12 @@ pub fn connect_harness_with_deps(
                 read_toml_string_key(&raw_toml, &["model_providers", p], "base_url")
             } else {
                 read_toml_string_key(&raw_toml, &[], "openai_base_url")
-            };
+            }
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+            let live_already_hidego = orig_toml_url
+                .as_deref()
+                .is_some_and(|u| points_to_hidego_gateway(u, &route_prefix, proxy_port));
             let orig_env_url = host.user_env_get("OPENAI_BASE_URL");
             let effective_orig = orig_toml_url
                 .as_deref()
@@ -2891,18 +3335,14 @@ pub fn connect_harness_with_deps(
 
             let (codex_local_url, upstream_to_save) = match effective_orig {
                 Some(orig) => {
-                    let (base, had_v1) = normalize_codex_upstream(orig);
-                    let local = if had_v1 {
-                        format!("{proxy_url}/codex/v1")
-                    } else {
-                        format!("{proxy_url}/codex")
-                    };
+                    let (base, suffix) = normalize_codex_upstream(orig);
+                    let local = format!("{proxy_url}/codex{suffix}");
                     (local, Some(base))
                 }
                 None => (format!("{proxy_url}/codex/v1"), None),
             };
 
-            if is_fresh_connect {
+            if is_fresh_connect || !live_already_hidego {
                 let snap_rel = if had_toml {
                     if let Some(bdir) = &backup_dir {
                         let rel = format!("snapshots/{slug}__0.raw");
@@ -2937,23 +3377,44 @@ pub fn connect_harness_with_deps(
                     Some(Value::String(codex_local_url.clone())),
                 );
 
-                backup.files.push(FileBackupEntry {
-                    path: toml_path.to_string_lossy().into_owned(),
-                    had_file: had_toml,
-                    had_env_object: false,
-                    raw_snapshot_rel: snap_rel,
-                    prev_keys,
-                    ..Default::default()
-                });
-                if let Some(up) = upstream_to_save {
-                    match update_config_upstream(config_path.as_deref(), slug, &route_prefix, proxy_port, Some(up)) {
-                        Ok((wrote, prev_cfg, added_loopback)) => {
-                            backup.wrote_config_upstream = wrote;
-                            backup.prev_config_upstream = prev_cfg;
-                            backup.added_loopback_target = added_loopback;
+                let had_original_file = if is_fresh_connect {
+                    had_toml
+                } else {
+                    backup.files.first().map_or(had_toml, |f| f.had_file)
+                };
+                upsert_backup_file_entry(
+                    &mut backup.files,
+                    FileBackupEntry {
+                        path: toml_path.to_string_lossy().into_owned(),
+                        had_file: had_original_file,
+                        had_env_object: false,
+                        raw_snapshot_rel: snap_rel,
+                        prev_keys,
+                        ..Default::default()
+                    },
+                );
+                if is_fresh_connect {
+                    if let Some(up) = upstream_to_save {
+                        if let Err(e) = sync_single_config_upstream(
+                            &mut backup,
+                            config_path.as_deref(),
+                            slug,
+                            &route_prefix,
+                            proxy_port,
+                            Some(up),
+                        ) {
+                            return fail_with_rollback(&backup, e);
                         }
-                        Err(e) => return fail_with_rollback(&backup, e),
                     }
+                } else if let Err(e) = sync_single_config_upstream(
+                    &mut backup,
+                    config_path.as_deref(),
+                    slug,
+                    &route_prefix,
+                    proxy_port,
+                    upstream_to_save,
+                ) {
+                    return fail_with_rollback(&backup, e);
                 }
             }
 
@@ -3021,6 +3482,80 @@ pub fn connect_harness_with_deps(
                 }
                 targets_summary.push(path.to_string_lossy().into_owned());
             }
+
+            // Chain Antigravity Enterprise Gateway (`~/.gemini/config/config.json`, `~/.antigravity/settings.json`)
+            // when enabled, so direct or loopback gateways do not bypass Hide-Go.
+            let mut any_gateway_enabled = false;
+            let mut synced_gateway_upstream = false;
+            for gw_path in antigravity_gateway_candidates(host) {
+                if !gw_path.is_file() {
+                    continue;
+                }
+                if let Ok(raw) = std::fs::read_to_string(&gw_path) {
+                    if let Ok(val) = parse_jsonc_value(&raw) {
+                        if val.pointer("/gateway/enabled").and_then(Value::as_bool) == Some(true)
+                            && val
+                                .pointer("/gateway/url")
+                                .and_then(Value::as_str)
+                                .is_some_and(|u| !u.trim().is_empty())
+                        {
+                            any_gateway_enabled = true;
+                        }
+                    }
+                }
+                let snap_idx = backup.files.len();
+                match apply_antigravity_gateway_file(
+                    &gw_path,
+                    slug,
+                    snap_idx,
+                    backup_dir.as_deref(),
+                    true,
+                    &proxy_url,
+                    proxy_port,
+                ) {
+                    Ok(Some((entry, upstream_base))) => {
+                        upsert_backup_file_entry(&mut backup.files, entry);
+                        if let Some(up) = upstream_base {
+                            if !synced_gateway_upstream {
+                                if let Err(e) = sync_single_config_upstream(
+                                    &mut backup,
+                                    config_path.as_deref(),
+                                    slug,
+                                    &route_prefix,
+                                    proxy_port,
+                                    Some(up),
+                                ) {
+                                    return fail_with_rollback(&backup, e);
+                                }
+                                synced_gateway_upstream = true;
+                            }
+                        }
+                        targets_summary.push(gw_path.to_string_lossy().into_owned());
+                    }
+                    Ok(None) => {}
+                    Err(e) => return fail_with_rollback(&backup, e),
+                }
+            }
+            if !any_gateway_enabled && !is_fresh_connect {
+                backup.files.retain(|f| {
+                    f.prev_keys
+                        .get("file_kind")
+                        .and_then(|v| v.as_ref())
+                        .and_then(Value::as_str)
+                        != Some("antigravity_gateway")
+                });
+                if let Err(e) = sync_single_config_upstream(
+                    &mut backup,
+                    config_path.as_deref(),
+                    slug,
+                    &route_prefix,
+                    proxy_port,
+                    None,
+                ) {
+                    return fail_with_rollback(&backup, e);
+                }
+            }
+
             if let Err(e) = apply_shared_proxy_and_ca_leases(
                 host,
                 &mut backup,
@@ -3042,6 +3577,66 @@ pub fn connect_harness_with_deps(
             targets_summary.push("System Proxy + User Env (HTTPS_PROXY, CA)".to_string());
         }
         HarnessKind::Zcode => {
+            if let Some((cfg_path, rules_path)) = zcode_v2_config_paths(host) {
+                if rules_path.is_file() {
+                    let snap_idx = backup.files.len();
+                    match apply_zcode_provider_config_file(
+                        &rules_path,
+                        slug,
+                        snap_idx,
+                        backup_dir.as_deref(),
+                        true,
+                        &proxy_url,
+                        proxy_port,
+                    ) {
+                        Ok(Some((entry, upstreams))) => {
+                            upsert_backup_file_entry(&mut backup.files, entry);
+                            if let Err(e) = record_provider_upstreams(
+                                &mut backup,
+                                config_path.as_deref(),
+                                "zcode",
+                                &route_prefix,
+                                proxy_port,
+                                upstreams,
+                            ) {
+                                return fail_with_rollback(&backup, e);
+                            }
+                            targets_summary.push(rules_path.to_string_lossy().into_owned());
+                        }
+                        Ok(None) => {}
+                        Err(e) => return fail_with_rollback(&backup, e),
+                    }
+                }
+                if cfg_path.is_file() {
+                    let snap_idx = backup.files.len();
+                    match apply_zcode_config_file(
+                        &cfg_path,
+                        slug,
+                        snap_idx,
+                        backup_dir.as_deref(),
+                        true,
+                        &proxy_url,
+                        proxy_port,
+                    ) {
+                        Ok(Some((entry, upstreams))) => {
+                            upsert_backup_file_entry(&mut backup.files, entry);
+                            if let Err(e) = record_provider_upstreams(
+                                &mut backup,
+                                config_path.as_deref(),
+                                "zcode",
+                                &route_prefix,
+                                proxy_port,
+                                upstreams,
+                            ) {
+                                return fail_with_rollback(&backup, e);
+                            }
+                            targets_summary.push(cfg_path.to_string_lossy().into_owned());
+                        }
+                        Ok(None) => {}
+                        Err(e) => return fail_with_rollback(&backup, e),
+                    }
+                }
+            }
             if let Err(e) = set_harness_env_var(host, &mut backup, "ZCODE_HTTP_PROXY", &proxy_url) {
                 return fail_with_rollback(&backup, e);
             }
@@ -3105,6 +3700,38 @@ pub fn connect_harness_with_deps(
                 }
                 targets_summary.push(path.to_string_lossy().into_owned());
             }
+            for cli_path in qoder_cli_settings_candidates(host) {
+                if !cli_path.is_file() {
+                    continue;
+                }
+                let snap_idx = backup.files.len();
+                match apply_qoder_cli_providers_file(
+                    &cli_path,
+                    slug,
+                    snap_idx,
+                    backup_dir.as_deref(),
+                    true,
+                    &proxy_url,
+                    proxy_port,
+                ) {
+                    Ok(Some((entry, upstreams))) => {
+                        upsert_backup_file_entry(&mut backup.files, entry);
+                        if let Err(e) = record_provider_upstreams(
+                            &mut backup,
+                            config_path.as_deref(),
+                            "qoder",
+                            &route_prefix,
+                            proxy_port,
+                            upstreams,
+                        ) {
+                            return fail_with_rollback(&backup, e);
+                        }
+                        targets_summary.push(cli_path.to_string_lossy().into_owned());
+                    }
+                    Ok(None) => {}
+                    Err(e) => return fail_with_rollback(&backup, e),
+                }
+            }
             if let Err(e) = apply_shared_proxy_and_ca_leases(
                 host,
                 &mut backup,
@@ -3149,6 +3776,31 @@ pub fn connect_harness_with_deps(
             }
             targets_summary.push(settings_path.to_string_lossy().into_owned());
 
+            // Chain Cursor local/private inference endpoint (e.g. Magpie CURSOR_LOCAL_AGENT_BASE_URL).
+            if let Some(orig_local_agent) = host
+                .user_env_get("CURSOR_LOCAL_AGENT_BASE_URL")
+                .or_else(|| host.process_env("CURSOR_LOCAL_AGENT_BASE_URL"))
+                .filter(|u| !u.trim().is_empty() && !points_to_hidego_gateway(u, &route_prefix, proxy_port))
+            {
+                let (upstream_base, local_url) = normalize_provider_upstream(&orig_local_agent, "/cursor", &proxy_url);
+                if let Err(e) = sync_single_config_upstream(
+                    &mut backup,
+                    config_path.as_deref(),
+                    slug,
+                    &route_prefix,
+                    proxy_port,
+                    Some(upstream_base),
+                ) {
+                    return fail_with_rollback(&backup, e);
+                }
+                backup
+                    .prev_env_vars
+                    .insert("CURSOR_LOCAL_AGENT_BASE_URL".to_string(), Some(orig_local_agent));
+                if let Err(e) = host.user_env_set("CURSOR_LOCAL_AGENT_BASE_URL", &local_url) {
+                    return fail_with_rollback(&backup, e);
+                }
+            }
+
             if let Err(e) = apply_shared_proxy_and_ca_leases(
                 host,
                 &mut backup,
@@ -3162,6 +3814,63 @@ pub fn connect_harness_with_deps(
             targets_summary.push("Managed Env (HTTPS_PROXY, NODE_EXTRA_CA_CERTS)".to_string());
         }
         HarnessKind::GrokBuild => {
+            if let Some(toml_path) = grok_config_toml_path(host) {
+                let live_grok_url = toml_path
+                    .is_file()
+                    .then(|| std::fs::read_to_string(&toml_path).ok())
+                    .flatten()
+                    .and_then(|raw| read_grok_active_base_url(&raw));
+                if toml_path.is_file() {
+                    let snap_idx = backup.files.len();
+                    match apply_grok_config_toml_file(
+                        &toml_path,
+                        slug,
+                        snap_idx,
+                        backup_dir.as_deref(),
+                        true,
+                        &proxy_url,
+                        proxy_port,
+                    ) {
+                        Ok(Some((entry, upstream_base))) => {
+                            upsert_backup_file_entry(&mut backup.files, entry);
+                            if let Some(up) = upstream_base {
+                                if let Err(e) = sync_single_config_upstream(
+                                    &mut backup,
+                                    config_path.as_deref(),
+                                    slug,
+                                    &route_prefix,
+                                    proxy_port,
+                                    Some(up),
+                                ) {
+                                    return fail_with_rollback(&backup, e);
+                                }
+                            }
+                            targets_summary.push(toml_path.to_string_lossy().into_owned());
+                        }
+                        Ok(None) => {}
+                        Err(e) => return fail_with_rollback(&backup, e),
+                    }
+                }
+                if live_grok_url.is_none() && !is_fresh_connect {
+                    backup.files.retain(|f| {
+                        f.prev_keys
+                            .get("file_kind")
+                            .and_then(|v| v.as_ref())
+                            .and_then(Value::as_str)
+                            != Some("grok_toml")
+                    });
+                    if let Err(e) = sync_single_config_upstream(
+                        &mut backup,
+                        config_path.as_deref(),
+                        slug,
+                        &route_prefix,
+                        proxy_port,
+                        None,
+                    ) {
+                        return fail_with_rollback(&backup, e);
+                    }
+                }
+            }
             let xai_base = format!("{proxy_url}/grok-build/v1");
             let cli_base = format!("{proxy_url}/grok-build");
             if let Err(e) = set_harness_env_var(host, &mut backup, "GROK_XAI_API_BASE_URL", &xai_base) {
@@ -3217,7 +3926,8 @@ pub fn connect_harness_with_deps(
 
             let had_providers = root_map.get("providers").is_some_and(Value::is_object);
             let mut prev_keys = HashMap::new();
-            let mut prev_urls: Vec<(&str, Option<String>)> = Vec::with_capacity(PI_MANAGED_PROVIDERS.len());
+            let mut prev_urls: Vec<(String, Option<String>)> = Vec::with_capacity(PI_MANAGED_PROVIDERS.len());
+            let mut custom_provider_routes: Vec<(String, String, String)> = Vec::new();
             prev_keys.insert("had_providers".to_string(), Some(Value::Bool(had_providers)));
             for &(provider_key, _) in PI_MANAGED_PROVIDERS {
                 let existed = root_map
@@ -3235,7 +3945,69 @@ pub fn connect_harness_with_deps(
                     .map(str::to_string);
                 prev_keys.insert(format!("had_{provider_key}"), Some(Value::Bool(existed)));
                 prev_keys.insert(format!("{provider_key}_baseUrl"), prev_url.clone().map(Value::String));
-                prev_urls.push((provider_key, prev_url));
+                prev_urls.push((provider_key.to_string(), prev_url));
+            }
+            // Dynamically discover custom providers (e.g. `magpie`, custom CC Switch relays) while
+            // leaving local inference engines (such as `ollama`) untouched.
+            if let Some(provs) = root_map.get("providers").and_then(Value::as_object) {
+                let mut custom_names: Vec<Value> = Vec::new();
+                for (provider_key, entry) in provs {
+                    if PI_MANAGED_PROVIDERS
+                        .iter()
+                        .any(|(builtin, _)| builtin.eq_ignore_ascii_case(provider_key))
+                    {
+                        continue;
+                    }
+                    if !is_valid_provider_slug(provider_key) {
+                        continue;
+                    }
+                    let Some(prev_url) = entry
+                        .as_object()
+                        .and_then(|o| o.get("baseUrl"))
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|u| !u.is_empty())
+                    else {
+                        continue;
+                    };
+                    if is_local_inference_provider(provider_key, prev_url)
+                        || points_to_hidego_gateway(prev_url, "/pi", proxy_port)
+                        || points_to_hidego_gateway(prev_url, "/codex", proxy_port)
+                    {
+                        continue;
+                    }
+                    let slug_key = provider_key.to_ascii_lowercase();
+                    let (upstream_base, local_url) =
+                        normalize_provider_upstream(prev_url, &format!("/pi/{slug_key}"), &proxy_url);
+                    prev_keys.insert(format!("had_{provider_key}"), Some(Value::Bool(true)));
+                    prev_keys.insert(
+                        format!("{provider_key}_baseUrl"),
+                        Some(Value::String(prev_url.to_string())),
+                    );
+                    custom_names.push(Value::String(provider_key.clone()));
+                    custom_provider_routes.push((provider_key.clone(), upstream_base, local_url));
+                }
+                if !custom_names.is_empty() {
+                    prev_keys.insert("pi_custom_providers".to_string(), Some(Value::Array(custom_names)));
+                }
+            }
+
+            let mut pi_upstreams_to_sync: Vec<(String, String)> = Vec::new();
+            for (provider_key, prev_url_opt) in &prev_urls {
+                let effective_prev = prev_url_opt
+                    .as_deref()
+                    .filter(|u| {
+                        !u.trim().is_empty()
+                            && !points_to_hidego_gateway(u, "/pi", proxy_port)
+                            && !points_to_hidego_gateway(u, "/codex", proxy_port)
+                    })
+                    .map(str::to_string);
+                if let Some(prev) = effective_prev {
+                    pi_upstreams_to_sync.push((provider_key.clone(), prev));
+                }
+            }
+            for (provider_key, upstream_base, _) in &custom_provider_routes {
+                pi_upstreams_to_sync.push((provider_key.to_ascii_lowercase(), upstream_base.clone()));
             }
 
             if is_fresh_connect {
@@ -3256,30 +4028,56 @@ pub fn connect_harness_with_deps(
                     prev_keys,
                     ..Default::default()
                 });
-
-                for &(provider_key, ref prev_url_opt) in &prev_urls {
-                    let effective_prev = prev_url_opt
-                        .as_deref()
-                        .filter(|u| {
-                            !u.trim().is_empty()
-                                && !points_to_hidego_gateway(u, "/pi", proxy_port)
-                                && !points_to_hidego_gateway(u, "/codex", proxy_port)
-                        })
-                        .map(str::to_string);
-                    if let Some(prev) = effective_prev {
-                        let up_key = format!("pi:{provider_key}");
-                        match update_config_upstream(config_path.as_deref(), &up_key, "/pi", proxy_port, Some(prev)) {
-                            Ok((wrote, prev_cfg, added_loopback)) => {
-                                if wrote {
-                                    backup.prev_provider_upstreams.insert(up_key, prev_cfg);
-                                }
-                                if let Some(lb) = added_loopback {
-                                    backup.added_loopback_targets.push(lb);
-                                }
-                            }
-                            Err(e) => return fail_with_rollback(&backup, e),
+            } else if let Some(entry) = backup.files.first_mut() {
+                for (provider_key, prev_url_opt) in &prev_urls {
+                    if let Some(prev) = prev_url_opt.as_deref().filter(|u| {
+                        !u.trim().is_empty()
+                            && !points_to_hidego_gateway(u, "/pi", proxy_port)
+                            && !points_to_hidego_gateway(u, "/codex", proxy_port)
+                    }) {
+                        entry
+                            .prev_keys
+                            .insert(format!("{provider_key}_baseUrl"), Some(Value::String(prev.to_string())));
+                    }
+                }
+                if !custom_provider_routes.is_empty() {
+                    let mut existing_custom: Vec<Value> = entry
+                        .prev_keys
+                        .get("pi_custom_providers")
+                        .and_then(|v| v.as_ref())
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    for (provider_key, _, _) in &custom_provider_routes {
+                        if let Some(orig_val) = prev_keys.get(&format!("{provider_key}_baseUrl")).cloned() {
+                            entry
+                                .prev_keys
+                                .insert(format!("had_{provider_key}"), Some(Value::Bool(true)));
+                            entry.prev_keys.insert(format!("{provider_key}_baseUrl"), orig_val);
+                        }
+                        if !existing_custom
+                            .iter()
+                            .any(|v| v.as_str() == Some(provider_key.as_str()))
+                        {
+                            existing_custom.push(Value::String(provider_key.clone()));
                         }
                     }
+                    entry
+                        .prev_keys
+                        .insert("pi_custom_providers".to_string(), Some(Value::Array(existing_custom)));
+                }
+            }
+
+            if !pi_upstreams_to_sync.is_empty() {
+                if let Err(e) = record_provider_upstreams(
+                    &mut backup,
+                    config_path.as_deref(),
+                    "pi",
+                    "/pi",
+                    proxy_port,
+                    pi_upstreams_to_sync,
+                ) {
+                    return fail_with_rollback(&backup, e);
                 }
             }
 
@@ -3303,6 +4101,11 @@ pub fn connect_harness_with_deps(
                     "baseUrl".to_string(),
                     Value::String(format!("{proxy_url}{route_suffix}")),
                 );
+            }
+            for (provider_key, _, local_url) in &custom_provider_routes {
+                if let Some(p_map) = providers_map.get_mut(provider_key).and_then(Value::as_object_mut) {
+                    p_map.insert("baseUrl".to_string(), Value::String(local_url.clone()));
+                }
             }
 
             let Ok(pretty) = serde_json::to_string_pretty(&root) else {
@@ -3338,6 +4141,9 @@ pub fn connect_harness_with_deps(
     if let Some(warn) = ca_warning {
         message.push_str(&format!("；提示: {warn}"));
     }
+    for warn in extra_warnings {
+        message.push_str(&format!("；提示: {warn}"));
+    }
 
     HarnessActionResult {
         kind,
@@ -3371,6 +4177,669 @@ fn build_vscode_terminal_env(
     out
 }
 
+fn apply_antigravity_gateway_file(
+    path: &Path,
+    slug: &str,
+    index: usize,
+    backup_dir: Option<&Path>,
+    save_snapshot: bool,
+    proxy_url: &str,
+    proxy_port: u16,
+) -> Result<Option<(FileBackupEntry, Option<String>)>, String> {
+    let raw = std::fs::read_to_string(path).map_err(|e| format!("读取 {} 失败: {e}", path.display()))?;
+    let mut root =
+        parse_jsonc_value(&raw).map_err(|e| format!("无法解析现有的 {} ({e})，为安全起见未修改", path.display()))?;
+    let Some(root_map) = root.as_object_mut() else {
+        return Ok(None);
+    };
+    let Some(gw_obj) = root_map.get("gateway").and_then(Value::as_object) else {
+        return Ok(None);
+    };
+    if gw_obj.get("enabled").and_then(Value::as_bool) != Some(true) {
+        return Ok(None);
+    }
+    let Some(orig_url) = gw_obj
+        .get("url")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .map(str::to_string)
+    else {
+        return Ok(None);
+    };
+    if points_to_hidego_gateway(&orig_url, "/antigravity", proxy_port) {
+        return Ok(None);
+    }
+    let (upstream_base, local_url) = normalize_provider_upstream(&orig_url, "/antigravity", proxy_url);
+    let prev_list_source = root_map
+        .get("models")
+        .and_then(Value::as_object)
+        .and_then(|m| m.get("listSource"))
+        .and_then(Value::as_str)
+        .map(str::to_string);
+
+    let mut prev_keys = HashMap::new();
+    prev_keys.insert(
+        "file_kind".to_string(),
+        Some(Value::String("antigravity_gateway".to_string())),
+    );
+    prev_keys.insert("prev_gateway_url".to_string(), Some(Value::String(orig_url.clone())));
+    prev_keys.insert(
+        "prev_list_source".to_string(),
+        prev_list_source.clone().map(Value::String),
+    );
+
+    if let Some(gw_map) = root_map.get_mut("gateway").and_then(Value::as_object_mut) {
+        gw_map.insert("url".to_string(), Value::String(local_url.clone()));
+    }
+    if let Some(orig_src) = prev_list_source.as_deref() {
+        let orig_prefix = orig_url.trim_end_matches('/');
+        if let Some(rest) = orig_src.strip_prefix(orig_prefix) {
+            if rest.is_empty() || rest.starts_with(['/', '?']) {
+                let rewritten_src = format!("{}{rest}", local_url.trim_end_matches('/'));
+                if let Some(models_map) = root_map.get_mut("models").and_then(Value::as_object_mut) {
+                    models_map.insert("listSource".to_string(), Value::String(rewritten_src));
+                }
+            }
+        }
+    }
+
+    let raw_snapshot_rel = if save_snapshot {
+        if let Some(bdir) = backup_dir {
+            let rel = format!("snapshots/{slug}__{index}.raw");
+            write_raw_snapshot(bdir, &rel, raw.as_bytes())?;
+            Some(rel)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let pretty = serde_json::to_string_pretty(&root).map_err(|e| format!("序列化 {} 失败: {e}", path.display()))?;
+    write_atomic_secure(path, format!("{pretty}\n").as_bytes())
+        .map_err(|e| format!("写入 {} 失败: {e}", path.display()))?;
+
+    Ok(Some((
+        FileBackupEntry {
+            path: path.to_string_lossy().into_owned(),
+            had_file: true,
+            raw_snapshot_rel,
+            prev_keys,
+            ..Default::default()
+        },
+        Some(upstream_base),
+    )))
+}
+
+fn restore_antigravity_gateway_file(entry: &FileBackupEntry, backup_dir: Option<&Path>) -> Result<(), String> {
+    let path = Path::new(&entry.path);
+    if !path.exists() {
+        return Ok(());
+    }
+    let raw = std::fs::read_to_string(path).map_err(|e| format!("读取 {} 失败: {e}", path.display()))?;
+    let mut root = parse_jsonc_value(&raw).map_err(|e| format!("解析 {} 失败: {e}", path.display()))?;
+    let Some(root_map) = root.as_object_mut() else {
+        return Err(format!("{} 根节点不是 JSON 对象", path.display()));
+    };
+    if let Some(prev_url) = entry
+        .prev_keys
+        .get("prev_gateway_url")
+        .and_then(|v| v.as_ref())
+        .and_then(Value::as_str)
+    {
+        if let Some(gw_map) = root_map.get_mut("gateway").and_then(Value::as_object_mut) {
+            gw_map.insert("url".to_string(), Value::String(prev_url.to_string()));
+        }
+    }
+    if let Some(prev_src_opt) = entry.prev_keys.get("prev_list_source") {
+        if let Some(models_map) = root_map.get_mut("models").and_then(Value::as_object_mut) {
+            match prev_src_opt {
+                Some(v) => {
+                    models_map.insert("listSource".to_string(), v.clone());
+                }
+                None => {
+                    models_map.remove("listSource");
+                }
+            }
+        }
+    }
+    let pretty = serde_json::to_string_pretty(&root).map_err(|e| format!("序列化 {} 失败: {e}", path.display()))?;
+    write_atomic_secure(path, format!("{pretty}\n").as_bytes())
+        .map_err(|e| format!("写入 {} 失败: {e}", path.display()))?;
+    if let (Some(bdir), Some(rel)) = (
+        backup_dir,
+        entry.raw_snapshot_rel.as_deref().filter(|r| is_valid_snapshot_rel(r)),
+    ) {
+        let _ = std::fs::remove_file(bdir.join(rel));
+    }
+    Ok(())
+}
+
+type ProviderFileChange = (FileBackupEntry, Vec<(String, String)>);
+
+fn record_provider_upstreams(
+    backup: &mut HarnessBackup,
+    config_path: Option<&Path>,
+    scope_prefix: &str,
+    route_prefix: &str,
+    proxy_port: u16,
+    upstreams: Vec<(String, String)>,
+) -> Result<(), String> {
+    for (pid, up) in upstreams {
+        let up_key = format!("{scope_prefix}:{pid}");
+        let (wrote, prev_cfg, added_lb) =
+            update_config_upstream(config_path, &up_key, route_prefix, proxy_port, Some(up))?;
+        if wrote {
+            backup.prev_provider_upstreams.entry(up_key).or_insert(prev_cfg);
+        }
+        if let Some(lb) = added_lb {
+            if !backup
+                .added_loopback_targets
+                .iter()
+                .any(|t| t.eq_ignore_ascii_case(&lb))
+            {
+                backup.added_loopback_targets.push(lb);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn apply_qoder_cli_providers_file(
+    path: &Path,
+    slug: &str,
+    index: usize,
+    backup_dir: Option<&Path>,
+    save_snapshot: bool,
+    proxy_url: &str,
+    proxy_port: u16,
+) -> Result<Option<ProviderFileChange>, String> {
+    let raw = std::fs::read_to_string(path).map_err(|e| format!("读取 {} 失败: {e}", path.display()))?;
+    let mut root =
+        parse_jsonc_value(&raw).map_err(|e| format!("无法解析现有的 {} ({e})，为安全起见未修改", path.display()))?;
+    let Some(provs) = root.get_mut("providers").and_then(Value::as_object_mut) else {
+        return Ok(None);
+    };
+    let mut prev_keys = HashMap::new();
+    let mut changed_names: Vec<Value> = Vec::new();
+    let mut upstreams: Vec<(String, String)> = Vec::new();
+    for (pid, pval) in provs.iter_mut() {
+        if !is_valid_provider_slug(pid) {
+            continue;
+        }
+        let Some(pmap) = pval.as_object_mut() else {
+            continue;
+        };
+        let Some(orig_url) = pmap
+            .get("baseUrl")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+            .map(str::to_string)
+        else {
+            continue;
+        };
+        if is_local_inference_provider(pid, &orig_url) || points_to_hidego_gateway(&orig_url, "/qoder", proxy_port) {
+            continue;
+        }
+        let pid_slug = pid.to_ascii_lowercase();
+        let (upstream_base, local_url) =
+            normalize_provider_upstream(&orig_url, &format!("/qoder/{pid_slug}"), proxy_url);
+        prev_keys.insert(format!("prev_{pid}"), Some(Value::String(orig_url)));
+        pmap.insert("baseUrl".to_string(), Value::String(local_url));
+        changed_names.push(Value::String(pid.clone()));
+        upstreams.push((pid_slug, upstream_base));
+    }
+    if changed_names.is_empty() {
+        return Ok(None);
+    }
+    prev_keys.insert(
+        "file_kind".to_string(),
+        Some(Value::String("qoder_cli_providers".to_string())),
+    );
+    prev_keys.insert("provider_keys".to_string(), Some(Value::Array(changed_names)));
+
+    let raw_snapshot_rel = if save_snapshot {
+        if let Some(bdir) = backup_dir {
+            let rel = format!("snapshots/{slug}__{index}.raw");
+            write_raw_snapshot(bdir, &rel, raw.as_bytes())?;
+            Some(rel)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let pretty = serde_json::to_string_pretty(&root).map_err(|e| format!("序列化 {} 失败: {e}", path.display()))?;
+    write_atomic_secure(path, format!("{pretty}\n").as_bytes())
+        .map_err(|e| format!("写入 {} 失败: {e}", path.display()))?;
+
+    Ok(Some((
+        FileBackupEntry {
+            path: path.to_string_lossy().into_owned(),
+            had_file: true,
+            raw_snapshot_rel,
+            prev_keys,
+            ..Default::default()
+        },
+        upstreams,
+    )))
+}
+
+fn restore_qoder_cli_providers_file(entry: &FileBackupEntry, backup_dir: Option<&Path>) -> Result<(), String> {
+    let path = Path::new(&entry.path);
+    if !path.exists() {
+        return Ok(());
+    }
+    let raw = std::fs::read_to_string(path).map_err(|e| format!("读取 {} 失败: {e}", path.display()))?;
+    let mut root = parse_jsonc_value(&raw).map_err(|e| format!("解析 {} 失败: {e}", path.display()))?;
+    if let Some(provs) = root.get_mut("providers").and_then(Value::as_object_mut) {
+        if let Some(keys) = entry
+            .prev_keys
+            .get("provider_keys")
+            .and_then(|v| v.as_ref())
+            .and_then(Value::as_array)
+        {
+            for k in keys.iter().filter_map(Value::as_str) {
+                if let Some(prev_url) = entry.prev_keys.get(&format!("prev_{k}")).and_then(|v| v.as_ref()) {
+                    if let Some(pmap) = provs.get_mut(k).and_then(Value::as_object_mut) {
+                        pmap.insert("baseUrl".to_string(), prev_url.clone());
+                    }
+                }
+            }
+        }
+    }
+    let pretty = serde_json::to_string_pretty(&root).map_err(|e| format!("序列化 {} 失败: {e}", path.display()))?;
+    write_atomic_secure(path, format!("{pretty}\n").as_bytes())
+        .map_err(|e| format!("写入 {} 失败: {e}", path.display()))?;
+    if let (Some(bdir), Some(rel)) = (
+        backup_dir,
+        entry.raw_snapshot_rel.as_deref().filter(|r| is_valid_snapshot_rel(r)),
+    ) {
+        let _ = std::fs::remove_file(bdir.join(rel));
+    }
+    Ok(())
+}
+
+fn apply_zcode_config_file(
+    path: &Path,
+    slug: &str,
+    index: usize,
+    backup_dir: Option<&Path>,
+    save_snapshot: bool,
+    proxy_url: &str,
+    proxy_port: u16,
+) -> Result<Option<ProviderFileChange>, String> {
+    let raw = std::fs::read_to_string(path).map_err(|e| format!("读取 {} 失败: {e}", path.display()))?;
+    let mut root =
+        parse_jsonc_value(&raw).map_err(|e| format!("无法解析现有的 {} ({e})，为安全起见未修改", path.display()))?;
+    let Some(provs) = root.get_mut("provider").and_then(Value::as_object_mut) else {
+        return Ok(None);
+    };
+    let mut prev_keys = HashMap::new();
+    let mut changed_names: Vec<Value> = Vec::new();
+    let mut upstreams: Vec<(String, String)> = Vec::new();
+    for (pid, pval) in provs.iter_mut() {
+        if !is_valid_provider_slug(pid) {
+            continue;
+        }
+        let Some(opts) = pval.get_mut("options").and_then(Value::as_object_mut) else {
+            continue;
+        };
+        let Some(orig_url) = opts
+            .get("baseURL")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+            .map(str::to_string)
+        else {
+            continue;
+        };
+        if is_local_inference_provider(pid, &orig_url) || points_to_hidego_gateway(&orig_url, "/zcode", proxy_port) {
+            continue;
+        }
+        let pid_slug = pid.to_ascii_lowercase();
+        let (upstream_base, local_url) =
+            normalize_provider_upstream(&orig_url, &format!("/zcode/{pid_slug}"), proxy_url);
+        prev_keys.insert(format!("prev_{pid}"), Some(Value::String(orig_url)));
+        opts.insert("baseURL".to_string(), Value::String(local_url));
+        changed_names.push(Value::String(pid.clone()));
+        upstreams.push((pid_slug, upstream_base));
+    }
+    if changed_names.is_empty() {
+        return Ok(None);
+    }
+    prev_keys.insert("file_kind".to_string(), Some(Value::String("zcode_config".to_string())));
+    prev_keys.insert("provider_keys".to_string(), Some(Value::Array(changed_names)));
+
+    let raw_snapshot_rel = if save_snapshot {
+        if let Some(bdir) = backup_dir {
+            let rel = format!("snapshots/{slug}__{index}.raw");
+            write_raw_snapshot(bdir, &rel, raw.as_bytes())?;
+            Some(rel)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let pretty = serde_json::to_string_pretty(&root).map_err(|e| format!("序列化 {} 失败: {e}", path.display()))?;
+    write_atomic_secure(path, format!("{pretty}\n").as_bytes())
+        .map_err(|e| format!("写入 {} 失败: {e}", path.display()))?;
+
+    Ok(Some((
+        FileBackupEntry {
+            path: path.to_string_lossy().into_owned(),
+            had_file: true,
+            raw_snapshot_rel,
+            prev_keys,
+            ..Default::default()
+        },
+        upstreams,
+    )))
+}
+
+fn restore_zcode_config_file(entry: &FileBackupEntry, backup_dir: Option<&Path>) -> Result<(), String> {
+    let path = Path::new(&entry.path);
+    if !path.exists() {
+        return Ok(());
+    }
+    let raw = std::fs::read_to_string(path).map_err(|e| format!("读取 {} 失败: {e}", path.display()))?;
+    let mut root = parse_jsonc_value(&raw).map_err(|e| format!("解析 {} 失败: {e}", path.display()))?;
+    if let Some(provs) = root.get_mut("provider").and_then(Value::as_object_mut) {
+        if let Some(keys) = entry
+            .prev_keys
+            .get("provider_keys")
+            .and_then(|v| v.as_ref())
+            .and_then(Value::as_array)
+        {
+            for k in keys.iter().filter_map(Value::as_str) {
+                if let Some(prev_url) = entry.prev_keys.get(&format!("prev_{k}")).and_then(|v| v.as_ref()) {
+                    if let Some(opts) = provs
+                        .get_mut(k)
+                        .and_then(|p| p.get_mut("options"))
+                        .and_then(Value::as_object_mut)
+                    {
+                        opts.insert("baseURL".to_string(), prev_url.clone());
+                    }
+                }
+            }
+        }
+    }
+    let pretty = serde_json::to_string_pretty(&root).map_err(|e| format!("序列化 {} 失败: {e}", path.display()))?;
+    write_atomic_secure(path, format!("{pretty}\n").as_bytes())
+        .map_err(|e| format!("写入 {} 失败: {e}", path.display()))?;
+    if let (Some(bdir), Some(rel)) = (
+        backup_dir,
+        entry.raw_snapshot_rel.as_deref().filter(|r| is_valid_snapshot_rel(r)),
+    ) {
+        let _ = std::fs::remove_file(bdir.join(rel));
+    }
+    Ok(())
+}
+
+fn apply_zcode_provider_config_file(
+    path: &Path,
+    slug: &str,
+    index: usize,
+    backup_dir: Option<&Path>,
+    save_snapshot: bool,
+    proxy_url: &str,
+    proxy_port: u16,
+) -> Result<Option<ProviderFileChange>, String> {
+    let raw = std::fs::read_to_string(path).map_err(|e| format!("读取 {} 失败: {e}", path.display()))?;
+    let mut root =
+        parse_jsonc_value(&raw).map_err(|e| format!("无法解析现有的 {} ({e})，为安全起见未修改", path.display()))?;
+    let Some(rules) = root
+        .pointer_mut("/config/providerConfigRules/providerRules")
+        .and_then(Value::as_array_mut)
+    else {
+        return Ok(None);
+    };
+    let mut prev_keys = HashMap::new();
+    let mut changed_ids: Vec<Value> = Vec::new();
+    let mut upstreams: Vec<(String, String)> = Vec::new();
+    for rule in rules.iter_mut() {
+        let Some(pid) = rule.get("providerId").and_then(Value::as_str).map(str::to_string) else {
+            continue;
+        };
+        if !is_valid_provider_slug(&pid) {
+            continue;
+        }
+        let Some(api_map) = rule.pointer_mut("/config/api").and_then(Value::as_object_mut) else {
+            continue;
+        };
+        let Some(orig_url) = api_map
+            .get("baseUrl")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+            .map(str::to_string)
+        else {
+            continue;
+        };
+        if is_local_inference_provider(&pid, &orig_url) || points_to_hidego_gateway(&orig_url, "/zcode", proxy_port) {
+            continue;
+        }
+        let pid_slug = pid.to_ascii_lowercase();
+        let (upstream_base, local_url) =
+            normalize_provider_upstream(&orig_url, &format!("/zcode/{pid_slug}"), proxy_url);
+        prev_keys.insert(format!("prev_{pid}"), Some(Value::String(orig_url)));
+        api_map.insert("baseUrl".to_string(), Value::String(local_url));
+        changed_ids.push(Value::String(pid));
+        upstreams.push((pid_slug, upstream_base));
+    }
+    if changed_ids.is_empty() {
+        return Ok(None);
+    }
+    prev_keys.insert(
+        "file_kind".to_string(),
+        Some(Value::String("zcode_provider_config".to_string())),
+    );
+    prev_keys.insert("provider_ids".to_string(), Some(Value::Array(changed_ids)));
+
+    let raw_snapshot_rel = if save_snapshot {
+        if let Some(bdir) = backup_dir {
+            let rel = format!("snapshots/{slug}__{index}.raw");
+            write_raw_snapshot(bdir, &rel, raw.as_bytes())?;
+            Some(rel)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let pretty = serde_json::to_string_pretty(&root).map_err(|e| format!("序列化 {} 失败: {e}", path.display()))?;
+    write_atomic_secure(path, format!("{pretty}\n").as_bytes())
+        .map_err(|e| format!("写入 {} 失败: {e}", path.display()))?;
+
+    Ok(Some((
+        FileBackupEntry {
+            path: path.to_string_lossy().into_owned(),
+            had_file: true,
+            raw_snapshot_rel,
+            prev_keys,
+            ..Default::default()
+        },
+        upstreams,
+    )))
+}
+
+fn restore_zcode_provider_config_file(entry: &FileBackupEntry, backup_dir: Option<&Path>) -> Result<(), String> {
+    let path = Path::new(&entry.path);
+    if !path.exists() {
+        return Ok(());
+    }
+    let raw = std::fs::read_to_string(path).map_err(|e| format!("读取 {} 失败: {e}", path.display()))?;
+    let mut root = parse_jsonc_value(&raw).map_err(|e| format!("解析 {} 失败: {e}", path.display()))?;
+    if let Some(rules) = root
+        .pointer_mut("/config/providerConfigRules/providerRules")
+        .and_then(Value::as_array_mut)
+    {
+        for rule in rules.iter_mut() {
+            let Some(pid) = rule.get("providerId").and_then(Value::as_str).map(str::to_string) else {
+                continue;
+            };
+            if let Some(prev_url) = entry.prev_keys.get(&format!("prev_{pid}")).and_then(|v| v.as_ref()) {
+                if let Some(api_map) = rule.pointer_mut("/config/api").and_then(Value::as_object_mut) {
+                    api_map.insert("baseUrl".to_string(), prev_url.clone());
+                }
+            }
+        }
+    }
+    let pretty = serde_json::to_string_pretty(&root).map_err(|e| format!("序列化 {} 失败: {e}", path.display()))?;
+    write_atomic_secure(path, format!("{pretty}\n").as_bytes())
+        .map_err(|e| format!("写入 {} 失败: {e}", path.display()))?;
+    if let (Some(bdir), Some(rel)) = (
+        backup_dir,
+        entry.raw_snapshot_rel.as_deref().filter(|r| is_valid_snapshot_rel(r)),
+    ) {
+        let _ = std::fs::remove_file(bdir.join(rel));
+    }
+    Ok(())
+}
+
+fn apply_grok_config_toml_file(
+    path: &Path,
+    slug: &str,
+    index: usize,
+    backup_dir: Option<&Path>,
+    save_snapshot: bool,
+    proxy_url: &str,
+    proxy_port: u16,
+) -> Result<Option<(FileBackupEntry, Option<String>)>, String> {
+    let raw = std::fs::read_to_string(path).map_err(|e| format!("读取 {} 失败: {e}", path.display()))?;
+    let Some(active_url) = read_grok_active_base_url(&raw) else {
+        return Ok(None);
+    };
+    if points_to_hidego_gateway(&active_url, "/grok-build", proxy_port) {
+        return Ok(None);
+    }
+    let (upstream_base, local_url) = normalize_provider_upstream(&active_url, "/grok-build", proxy_url);
+    let target_norm = active_url.trim().trim_end_matches('/');
+
+    let models = list_toml_grok_model_urls(&raw);
+    let mut updated = raw.clone();
+    let mut prev_keys = HashMap::new();
+    let mut modified_models: Vec<Value> = Vec::new();
+    for (name, url) in models {
+        if url.trim().trim_end_matches('/').eq_ignore_ascii_case(target_norm) {
+            updated = set_toml_string_key(&updated, &["model", &name], "base_url", &local_url);
+            prev_keys.insert(format!("grok_prev_{name}"), Some(Value::String(url)));
+            modified_models.push(Value::String(name));
+        }
+    }
+    if modified_models.is_empty() {
+        return Ok(None);
+    }
+    prev_keys.insert("file_kind".to_string(), Some(Value::String("grok_toml".to_string())));
+    prev_keys.insert("grok_models".to_string(), Some(Value::Array(modified_models)));
+    prev_keys.insert("grok_written_url".to_string(), Some(Value::String(local_url)));
+
+    let raw_snapshot_rel = if save_snapshot {
+        if let Some(bdir) = backup_dir {
+            let rel = format!("snapshots/{slug}__{index}.raw");
+            write_raw_snapshot(bdir, &rel, raw.as_bytes())?;
+            Some(rel)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    write_atomic_secure(path, updated.as_bytes()).map_err(|e| format!("写入 {} 失败: {e}", path.display()))?;
+
+    Ok(Some((
+        FileBackupEntry {
+            path: path.to_string_lossy().into_owned(),
+            had_file: true,
+            raw_snapshot_rel,
+            prev_keys,
+            ..Default::default()
+        },
+        Some(upstream_base),
+    )))
+}
+
+fn restore_grok_toml_file(entry: &FileBackupEntry, backup_dir: Option<&Path>) -> Result<(), String> {
+    let path = Path::new(&entry.path);
+    if !path.exists() {
+        return Ok(());
+    }
+    let current_raw = std::fs::read_to_string(path).unwrap_or_default();
+    let models: Vec<String> = entry
+        .prev_keys
+        .get("grok_models")
+        .and_then(|v| v.as_ref())
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_str).map(str::to_string).collect())
+        .unwrap_or_default();
+    let written_url = entry
+        .prev_keys
+        .get("grok_written_url")
+        .and_then(|v| v.as_ref())
+        .and_then(Value::as_str);
+
+    let snap_path_opt = match (
+        backup_dir,
+        entry.raw_snapshot_rel.as_deref().filter(|r| is_valid_snapshot_rel(r)),
+    ) {
+        (Some(bdir), Some(rel)) => Some(bdir.join(rel)),
+        _ => None,
+    };
+    if let (Some(snap_path), Some(w)) = (snap_path_opt.as_ref().filter(|p| p.exists()), written_url) {
+        if let Ok(snap_bytes) = std::fs::read(snap_path) {
+            let mut expected = String::from_utf8_lossy(&snap_bytes).into_owned();
+            for m in &models {
+                expected = set_toml_string_key(&expected, &["model", m], "base_url", w);
+            }
+            if expected == current_raw || current_raw.is_empty() {
+                write_atomic_secure(path, &snap_bytes).map_err(|e| format!("恢复 {} 失败: {e}", path.display()))?;
+                let _ = std::fs::remove_file(snap_path);
+                return Ok(());
+            }
+        }
+    }
+
+    let mut restored = current_raw;
+    for m in &models {
+        if let Some(prev_url) = entry
+            .prev_keys
+            .get(&format!("grok_prev_{m}"))
+            .and_then(|v| v.as_ref())
+            .and_then(Value::as_str)
+        {
+            restored = set_toml_string_key(&restored, &["model", m], "base_url", prev_url);
+        }
+    }
+    write_atomic_secure(path, restored.as_bytes()).map_err(|e| format!("恢复 {} 失败: {e}", path.display()))?;
+    if let Some(snap_path) = snap_path_opt {
+        let _ = std::fs::remove_file(snap_path);
+    }
+    Ok(())
+}
+
+fn restore_file_entry_by_kind(entry: &FileBackupEntry, backup_dir: Option<&Path>) -> Result<(), String> {
+    match entry
+        .prev_keys
+        .get("file_kind")
+        .and_then(|v| v.as_ref())
+        .and_then(Value::as_str)
+    {
+        Some("antigravity_gateway") => restore_antigravity_gateway_file(entry, backup_dir),
+        Some("qoder_cli_providers") => restore_qoder_cli_providers_file(entry, backup_dir),
+        Some("zcode_config") => restore_zcode_config_file(entry, backup_dir),
+        Some("zcode_provider_config") => restore_zcode_provider_config_file(entry, backup_dir),
+        Some("grok_toml") => restore_grok_toml_file(entry, backup_dir),
+        _ => restore_vscode_settings_file(entry, backup_dir),
+    }
+}
+
 fn rollback_failed_connect(
     host: &dyn HostAdapter,
     config_path: Option<&Path>,
@@ -3385,9 +4854,13 @@ fn rollback_failed_connect(
                 let _ = restore_codex_file_from_entry(entry, backup_dir.as_deref());
             }
         }
-        HarnessKind::Antigravity | HarnessKind::Qoder | HarnessKind::Cursor => {
+        HarnessKind::Antigravity
+        | HarnessKind::Qoder
+        | HarnessKind::Cursor
+        | HarnessKind::Zcode
+        | HarnessKind::GrokBuild => {
             for entry in &backup.files {
-                let _ = restore_vscode_settings_file(entry, backup_dir.as_deref());
+                let _ = restore_file_entry_by_kind(entry, backup_dir.as_deref());
             }
         }
         HarnessKind::Pi => {
@@ -3649,9 +5122,13 @@ pub fn disconnect_harness_with_deps(
                 }
             }
         }
-        HarnessKind::Antigravity | HarnessKind::Qoder | HarnessKind::Cursor => {
+        HarnessKind::Antigravity
+        | HarnessKind::Qoder
+        | HarnessKind::Cursor
+        | HarnessKind::Zcode
+        | HarnessKind::GrokBuild => {
             for entry in &backup.files {
-                if let Err(e) = restore_vscode_settings_file(entry, backup_dir.as_deref()) {
+                if let Err(e) = restore_file_entry_by_kind(entry, backup_dir.as_deref()) {
                     return fail_keep(e);
                 }
             }
@@ -3663,7 +5140,6 @@ pub fn disconnect_harness_with_deps(
                 }
             }
         }
-        HarnessKind::Zcode | HarnessKind::GrokBuild => {}
         HarnessKind::Generic => return fail_action(kind, false, "未知工具类型"),
     }
 
@@ -3802,6 +5278,20 @@ fn restore_pi_models_file(entry: &FileBackupEntry, backup_dir: Option<&Path>) ->
         return Err(format!("{} 根节点不是 JSON 对象", path.display()));
     };
 
+    let mut all_managed_providers: Vec<String> = PI_MANAGED_PROVIDERS.iter().map(|(k, _)| (*k).to_string()).collect();
+    if let Some(custom_arr) = entry
+        .prev_keys
+        .get("pi_custom_providers")
+        .and_then(|v| v.as_ref())
+        .and_then(Value::as_array)
+    {
+        for name in custom_arr.iter().filter_map(Value::as_str) {
+            if !all_managed_providers.iter().any(|existing| existing == name) {
+                all_managed_providers.push(name.to_string());
+            }
+        }
+    }
+
     if let (Some(bdir), Some(rel)) = (
         backup_dir,
         entry.raw_snapshot_rel.as_deref().filter(|r| is_valid_snapshot_rel(r)),
@@ -3811,7 +5301,7 @@ fn restore_pi_models_file(entry: &FileBackupEntry, backup_dir: Option<&Path>) ->
             let snap_str = String::from_utf8_lossy(&snap_bytes);
             if contains_jsonc_syntax(&snap_str) {
                 if let Ok(Value::Object(snap_map)) = parse_jsonc_value(&snap_str) {
-                    let managed_providers: BTreeSet<&str> = PI_MANAGED_PROVIDERS.iter().map(|(k, _)| *k).collect();
+                    let managed_providers: BTreeSet<&str> = all_managed_providers.iter().map(String::as_str).collect();
                     let normalize_pi_non_managed = |obj: &Map<String, Value>| -> Map<String, Value> {
                         let mut stripped = obj.clone();
                         if let Some(provs) = stripped.get_mut("providers").and_then(Value::as_object_mut) {
@@ -3848,7 +5338,7 @@ fn restore_pi_models_file(entry: &FileBackupEntry, backup_dir: Option<&Path>) ->
         .unwrap_or(entry.had_env_object);
 
     if let Some(providers_map) = root_map.get_mut("providers").and_then(Value::as_object_mut) {
-        for &(provider_key, _) in PI_MANAGED_PROVIDERS {
+        for provider_key in &all_managed_providers {
             let existed_before = entry
                 .prev_keys
                 .get(&format!("had_{provider_key}"))
@@ -4028,15 +5518,80 @@ fn scrub_hidego_artifacts_on_corrupt_backup(host: &dyn HostAdapter, config_path:
             for path in antigravity_settings_candidates(host) {
                 scrub_vscode_settings_hidego_only(&path);
             }
+            for gw_path in antigravity_gateway_candidates(host) {
+                if let Ok(raw) = std::fs::read_to_string(&gw_path) {
+                    if let Ok(mut root) = parse_jsonc_value(&raw) {
+                        let mut changed = false;
+                        if let Some(gw_map) = root.get_mut("gateway").and_then(Value::as_object_mut) {
+                            if gw_map
+                                .get("url")
+                                .and_then(Value::as_str)
+                                .is_some_and(|u| looks_like_hidego_local_url(u, Some("/antigravity")))
+                            {
+                                gw_map.remove("url");
+                                changed = true;
+                            }
+                        }
+                        if let Some(models_map) = root.get_mut("models").and_then(Value::as_object_mut) {
+                            if models_map
+                                .get("listSource")
+                                .and_then(Value::as_str)
+                                .is_some_and(|u| looks_like_hidego_local_url(u, Some("/antigravity")))
+                            {
+                                models_map.remove("listSource");
+                                changed = true;
+                            }
+                        }
+                        if changed {
+                            if let Ok(pretty) = serde_json::to_string_pretty(&root) {
+                                let _ = write_atomic_secure(&gw_path, format!("{pretty}\n").as_bytes());
+                            }
+                        }
+                    }
+                }
+            }
         }
         HarnessKind::Qoder => {
             for path in qoder_settings_candidates(host) {
                 scrub_vscode_settings_hidego_only(&path);
             }
+            for cli_path in qoder_cli_settings_candidates(host) {
+                if let Ok(raw) = std::fs::read_to_string(&cli_path) {
+                    if let Ok(mut root) = parse_jsonc_value(&raw) {
+                        let mut changed = false;
+                        if let Some(provs) = root.get_mut("providers").and_then(Value::as_object_mut) {
+                            for pval in provs.values_mut() {
+                                if let Some(pmap) = pval.as_object_mut() {
+                                    if pmap
+                                        .get("baseUrl")
+                                        .and_then(Value::as_str)
+                                        .is_some_and(|u| looks_like_hidego_local_url(u, Some("/qoder")))
+                                    {
+                                        pmap.remove("baseUrl");
+                                        changed = true;
+                                    }
+                                }
+                            }
+                        }
+                        if changed {
+                            if let Ok(pretty) = serde_json::to_string_pretty(&root) {
+                                let _ = write_atomic_secure(&cli_path, format!("{pretty}\n").as_bytes());
+                            }
+                        }
+                    }
+                }
+            }
         }
         HarnessKind::Cursor => {
             if let Some(path) = cursor_settings_path(host) {
                 scrub_vscode_settings_hidego_only(&path);
+            }
+            if host
+                .user_env_get("CURSOR_LOCAL_AGENT_BASE_URL")
+                .as_deref()
+                .is_some_and(|u| looks_like_hidego_local_url(u, Some("/cursor")))
+            {
+                let _ = host.user_env_remove("CURSOR_LOCAL_AGENT_BASE_URL");
             }
         }
         HarnessKind::Zcode => {
@@ -4049,8 +5604,76 @@ fn scrub_hidego_artifacts_on_corrupt_backup(host: &dyn HostAdapter, config_path:
                     let _ = host.user_env_remove(var);
                 }
             }
+            if let Some((cfg_path, rules_path)) = zcode_v2_config_paths(host) {
+                if let Ok(raw) = std::fs::read_to_string(&cfg_path) {
+                    if let Ok(mut root) = parse_jsonc_value(&raw) {
+                        let mut changed = false;
+                        if let Some(provs) = root.get_mut("provider").and_then(Value::as_object_mut) {
+                            for pval in provs.values_mut() {
+                                if let Some(opts) = pval.get_mut("options").and_then(Value::as_object_mut) {
+                                    if opts
+                                        .get("baseURL")
+                                        .and_then(Value::as_str)
+                                        .is_some_and(|u| looks_like_hidego_local_url(u, Some("/zcode")))
+                                    {
+                                        opts.remove("baseURL");
+                                        changed = true;
+                                    }
+                                }
+                            }
+                        }
+                        if changed {
+                            if let Ok(pretty) = serde_json::to_string_pretty(&root) {
+                                let _ = write_atomic_secure(&cfg_path, format!("{pretty}\n").as_bytes());
+                            }
+                        }
+                    }
+                }
+                if let Ok(raw) = std::fs::read_to_string(&rules_path) {
+                    if let Ok(mut root) = parse_jsonc_value(&raw) {
+                        let mut changed = false;
+                        if let Some(rules) = root
+                            .pointer_mut("/config/providerConfigRules/providerRules")
+                            .and_then(Value::as_array_mut)
+                        {
+                            for rule in rules.iter_mut() {
+                                if let Some(api_map) = rule.pointer_mut("/config/api").and_then(Value::as_object_mut) {
+                                    if api_map
+                                        .get("baseUrl")
+                                        .and_then(Value::as_str)
+                                        .is_some_and(|u| looks_like_hidego_local_url(u, Some("/zcode")))
+                                    {
+                                        api_map.remove("baseUrl");
+                                        changed = true;
+                                    }
+                                }
+                            }
+                        }
+                        if changed {
+                            if let Ok(pretty) = serde_json::to_string_pretty(&root) {
+                                let _ = write_atomic_secure(&rules_path, format!("{pretty}\n").as_bytes());
+                            }
+                        }
+                    }
+                }
+            }
         }
         HarnessKind::GrokBuild => {
+            if let Some(toml_path) = grok_config_toml_path(host) {
+                if let Ok(raw) = std::fs::read_to_string(&toml_path) {
+                    let mut current = raw;
+                    let mut changed = false;
+                    for (name, url) in list_toml_grok_model_urls(&current) {
+                        if looks_like_hidego_local_url(&url, Some("/grok-build")) {
+                            current = remove_toml_key(&current, &["model", &name], "base_url");
+                            changed = true;
+                        }
+                    }
+                    if changed {
+                        let _ = write_atomic_secure(&toml_path, current.as_bytes());
+                    }
+                }
+            }
             for var in [
                 "GROK_XAI_API_BASE_URL",
                 "GROK_CLI_CHAT_PROXY_BASE_URL",
@@ -4071,8 +5694,9 @@ fn scrub_hidego_artifacts_on_corrupt_backup(host: &dyn HostAdapter, config_path:
                     if let Ok(mut root) = parse_jsonc_value(&raw) {
                         let mut changed = false;
                         if let Some(providers_map) = root.get_mut("providers").and_then(Value::as_object_mut) {
-                            for &(provider_key, _) in PI_MANAGED_PROVIDERS {
-                                if let Some(p_map) = providers_map.get_mut(provider_key).and_then(Value::as_object_mut)
+                            let keys: Vec<String> = providers_map.keys().cloned().collect();
+                            for provider_key in keys {
+                                if let Some(p_map) = providers_map.get_mut(&provider_key).and_then(Value::as_object_mut)
                                 {
                                     if p_map.get("baseUrl").and_then(Value::as_str).is_some_and(|u| {
                                         looks_like_hidego_local_url(u, Some("/pi"))
@@ -4082,7 +5706,7 @@ fn scrub_hidego_artifacts_on_corrupt_backup(host: &dyn HostAdapter, config_path:
                                         changed = true;
                                     }
                                     if p_map.is_empty() {
-                                        providers_map.remove(provider_key);
+                                        providers_map.remove(&provider_key);
                                     }
                                 }
                             }
@@ -4110,11 +5734,16 @@ fn scrub_hidego_artifacts_on_corrupt_backup(host: &dyn HostAdapter, config_path:
         if path.exists() {
             let mut cfg = HideConfig::load_or_create(path);
             let mut changed = cfg.harness_upstreams.remove(slug).is_some();
-            if kind == HarnessKind::Pi {
-                for &(provider_key, _) in PI_MANAGED_PROVIDERS {
-                    if cfg.harness_upstreams.remove(&format!("pi:{provider_key}")).is_some() {
-                        changed = true;
-                    }
+            let prefix = format!("{slug}:");
+            let scoped_keys: Vec<String> = cfg
+                .harness_upstreams
+                .keys()
+                .filter(|k| k.starts_with(&prefix))
+                .cloned()
+                .collect();
+            for k in scoped_keys {
+                if cfg.harness_upstreams.remove(&k).is_some() {
+                    changed = true;
                 }
             }
             if kind == HarnessKind::Antigravity && cfg.system_proxy_chain {
@@ -5177,5 +6806,545 @@ mod tests {
         assert!(host.user_env_get("NODE_USE_ENV_PROXY").is_none());
         let cfg_after = HideConfig::load_or_create(&cfg_path);
         assert!(!cfg_after.harness_upstreams.contains_key("pi:anthropic"));
+    }
+
+    #[test]
+    fn codex_reserved_openai_provider_and_magpie_chatgpt_mode_chain_without_invalid_table() {
+        // Case 1: `model_provider = "openai"` must manage top-level `openai_base_url` and never
+        // emit `[model_providers.openai]`, which Codex 0.148+ rejects.
+        let tmp1 = TempDir::new();
+        let host1 = MockHost::new(tmp1.path());
+        std::fs::create_dir_all(tmp1.path().join(".codex")).unwrap();
+        let toml1 = tmp1.path().join(".codex").join("config.toml");
+        std::fs::write(
+            &toml1,
+            "model_provider = \"openai\"\nopenai_base_url = \"http://127.0.0.1:15721/v1\"\n",
+        )
+        .unwrap();
+
+        let ca = Arc::new(MockCaTrustAdapter::new());
+        let res1 = connect_isolated(&host1, ca.clone(), HarnessKind::Codex, 18787);
+        assert!(res1.ok && res1.connected, "{}", res1.message);
+        let edited1 = std::fs::read_to_string(&toml1).unwrap();
+        assert!(!edited1.contains("[model_providers.openai]"), "{edited1}");
+        assert!(
+            edited1.contains("openai_base_url = \"http://127.0.0.1:18787/codex/v1\""),
+            "{edited1}"
+        );
+        let cfg1 = HideConfig::load_or_create(&tmp1.path().join("hide-go").join("config.json"));
+        assert_eq!(
+            cfg1.harness_upstreams.get("codex").map(String::as_str),
+            Some("http://127.0.0.1:15721")
+        );
+        assert!(disconnect_isolated(&host1, HarnessKind::Codex).ok);
+        let restored1 = std::fs::read_to_string(&toml1).unwrap();
+        assert!(
+            restored1.contains("openai_base_url = \"http://127.0.0.1:15721/v1\""),
+            "{restored1}"
+        );
+
+        // Case 2: Magpie ChatGPT mode keeps a dormant `[model_providers.magpie]` alongside top-level `openai_base_url`.
+        let tmp2 = TempDir::new();
+        let host2 = MockHost::new(tmp2.path());
+        std::fs::create_dir_all(tmp2.path().join(".codex")).unwrap();
+        let toml2 = tmp2.path().join(".codex").join("config.toml");
+        let orig2 = concat!(
+            "openai_base_url = \"http://127.0.0.1:3425/v1\"\n\n",
+            "[model_providers.magpie]\n",
+            "base_url = \"http://127.0.0.1:3425/v1\"\n",
+        );
+        std::fs::write(&toml2, orig2).unwrap();
+
+        let res2 = connect_isolated(&host2, ca, HarnessKind::Codex, 18787);
+        assert!(res2.ok && res2.connected, "{}", res2.message);
+        let edited2 = std::fs::read_to_string(&toml2).unwrap();
+        assert!(
+            edited2.contains("openai_base_url = \"http://127.0.0.1:18787/codex/v1\""),
+            "{edited2}"
+        );
+        assert_eq!(
+            read_codex_active_base_url(&edited2).as_deref(),
+            Some("http://127.0.0.1:18787/codex/v1")
+        );
+        let profiles2 = detect_all_harness_profiles_with(&host2, 18787, &HashMap::new());
+        assert!(
+            profiles2
+                .iter()
+                .find(|p| p.kind == HarnessKind::Codex)
+                .unwrap()
+                .configured
+        );
+        assert!(disconnect_isolated(&host2, HarnessKind::Codex).ok);
+        assert_eq!(std::fs::read_to_string(&toml2).unwrap(), orig2);
+    }
+
+    #[test]
+    fn pi_dynamically_chains_magpie_provider_and_preserves_ollama() {
+        let tmp = TempDir::new();
+        let pi_dir = tmp.path().join(".pi").join("agent");
+        std::fs::create_dir_all(&pi_dir).unwrap();
+        let models_path = pi_dir.join("models.json");
+        let original = serde_json::json!({
+            "providers": {
+                "magpie": {
+                    "baseUrl": "http://127.0.0.1:3425/v1",
+                    "api": "openai-completions",
+                    "apiKey": "magpie"
+                },
+                "ollama": {
+                    "baseUrl": "http://127.0.0.1:11434/v1",
+                    "api": "openai-completions"
+                }
+            }
+        });
+        std::fs::write(&models_path, serde_json::to_string_pretty(&original).unwrap()).unwrap();
+
+        let host = MockHost::new(tmp.path());
+        let ca = Arc::new(MockCaTrustAdapter::new());
+        let res = connect_isolated(&host, ca, HarnessKind::Pi, 18787);
+        assert!(res.ok && res.connected, "{}", res.message);
+
+        let updated: Value = serde_json::from_str(&std::fs::read_to_string(&models_path).unwrap()).unwrap();
+        assert_eq!(
+            updated["providers"]["magpie"]["baseUrl"],
+            "http://127.0.0.1:18787/pi/magpie/v1"
+        );
+        assert_eq!(updated["providers"]["ollama"]["baseUrl"], "http://127.0.0.1:11434/v1");
+
+        let cfg = HideConfig::load_or_create(&tmp.path().join("hide-go").join("config.json"));
+        assert_eq!(
+            cfg.harness_upstreams.get("pi:magpie").map(String::as_str),
+            Some("http://127.0.0.1:3425")
+        );
+        assert!(cfg.allowed_loopback_proxy_targets.iter().any(|t| t == "127.0.0.1:3425"));
+
+        assert!(disconnect_isolated(&host, HarnessKind::Pi).ok);
+        let restored: Value = serde_json::from_str(&std::fs::read_to_string(&models_path).unwrap()).unwrap();
+        assert_eq!(restored["providers"]["magpie"]["baseUrl"], "http://127.0.0.1:3425/v1");
+        assert_eq!(restored["providers"]["ollama"]["baseUrl"], "http://127.0.0.1:11434/v1");
+        let cfg_after = HideConfig::load_or_create(&tmp.path().join("hide-go").join("config.json"));
+        assert!(!cfg_after.harness_upstreams.contains_key("pi:magpie"));
+        assert!(cfg_after.allowed_loopback_proxy_targets.is_empty());
+    }
+
+    #[test]
+    fn antigravity_enterprise_gateway_chains_magpie_and_restores_cleanly() {
+        let tmp = TempDir::new();
+        let host = MockHost::new(tmp.path());
+        let gw_dir = tmp.path().join(".gemini").join("config");
+        std::fs::create_dir_all(&gw_dir).unwrap();
+        let gw_path = gw_dir.join("config.json");
+        std::fs::write(
+            &gw_path,
+            serde_json::to_string_pretty(&serde_json::json!({
+                "gateway": {
+                    "enabled": true,
+                    "url": "http://127.0.0.1:3425",
+                    "apiKey": "magpie",
+                    "wireProtocol": "openai"
+                },
+                "models": {
+                    "listSource": "http://127.0.0.1:3425/v1/models?format=antigravity"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let before = detect_all_harness_profiles_with(&host, 18787, &HashMap::new());
+        assert!(
+            !before
+                .iter()
+                .find(|p| p.kind == HarnessKind::Antigravity)
+                .unwrap()
+                .configured
+        );
+
+        let ca = Arc::new(MockCaTrustAdapter::new());
+        let conn = connect_isolated(&host, ca, HarnessKind::Antigravity, 18787);
+        assert!(conn.ok && conn.connected, "{}", conn.message);
+
+        let updated: Value = serde_json::from_str(&std::fs::read_to_string(&gw_path).unwrap()).unwrap();
+        assert_eq!(updated["gateway"]["url"], "http://127.0.0.1:18787/antigravity");
+        assert_eq!(
+            updated["models"]["listSource"],
+            "http://127.0.0.1:18787/antigravity/v1/models?format=antigravity"
+        );
+        let cfg = HideConfig::load_or_create(&tmp.path().join("hide-go").join("config.json"));
+        assert_eq!(
+            cfg.harness_upstreams.get("antigravity").map(String::as_str),
+            Some("http://127.0.0.1:3425")
+        );
+        assert!(cfg.allowed_loopback_proxy_targets.iter().any(|t| t == "127.0.0.1:3425"));
+
+        let after = detect_all_harness_profiles_with(&host, 18787, &HashMap::new());
+        assert!(
+            after
+                .iter()
+                .find(|p| p.kind == HarnessKind::Antigravity)
+                .unwrap()
+                .configured
+        );
+
+        assert!(disconnect_isolated(&host, HarnessKind::Antigravity).ok);
+        let restored: Value = serde_json::from_str(&std::fs::read_to_string(&gw_path).unwrap()).unwrap();
+        assert_eq!(restored["gateway"]["url"], "http://127.0.0.1:3425");
+        assert_eq!(
+            restored["models"]["listSource"],
+            "http://127.0.0.1:3425/v1/models?format=antigravity"
+        );
+    }
+
+    #[test]
+    fn grok_toml_qoder_cli_zcode_v2_and_cursor_local_agent_chain_and_restore() {
+        let tmp = TempDir::new();
+        let host = MockHost::new(tmp.path());
+
+        // Grok Build config.toml (Magpie style)
+        std::fs::create_dir_all(tmp.path().join(".grok")).unwrap();
+        let grok_toml = tmp.path().join(".grok").join("config.toml");
+        let orig_grok = concat!(
+            "[models]\n",
+            "default = \"magpie/anthropic/claude-opus-4.6\"\n\n",
+            "[model.\"magpie/anthropic/claude-opus-4.6\"]\n",
+            "base_url = \"http://127.0.0.1:3425/v1\"\n",
+            "api_key = \"magpie\"\n",
+        );
+        std::fs::write(&grok_toml, orig_grok).unwrap();
+
+        // Qoder CLI settings.json (Magpie style)
+        std::fs::create_dir_all(tmp.path().join(".qoder")).unwrap();
+        let qoder_cli = tmp.path().join(".qoder").join("settings.json");
+        std::fs::write(
+            &qoder_cli,
+            r#"{"providers":{"magpie":{"baseUrl":"http://127.0.0.1:3425/v1","apiKey":"magpie"}}}"#,
+        )
+        .unwrap();
+
+        // ZCode v2 config.json & provider_config.json (Magpie style)
+        let zcode_v2 = tmp.path().join(".zcode").join("v2");
+        std::fs::create_dir_all(&zcode_v2).unwrap();
+        let zcode_cfg = zcode_v2.join("config.json");
+        std::fs::write(
+            &zcode_cfg,
+            r#"{"provider":{"magpie":{"options":{"baseURL":"http://127.0.0.1:3425","apiKey":"magpie"}}}}"#,
+        )
+        .unwrap();
+        let zcode_rules = zcode_v2.join("provider_config.json");
+        std::fs::write(
+            &zcode_rules,
+            r#"{"schemaVersion":1,"config":{"providerConfigRules":{"providerRules":[{"providerId":"magpie","config":{"api":{"baseUrl":"http://127.0.0.1:3425"}}}]}}}"#,
+        )
+        .unwrap();
+
+        // Cursor Private Inference env var
+        host.env.borrow_mut().insert(
+            "CURSOR_LOCAL_AGENT_BASE_URL".to_string(),
+            "http://127.0.0.1:3425/v1".to_string(),
+        );
+
+        let ca = Arc::new(MockCaTrustAdapter::new());
+        assert!(connect_isolated(&host, ca.clone(), HarnessKind::GrokBuild, 18787).ok);
+        assert!(connect_isolated(&host, ca.clone(), HarnessKind::Qoder, 18787).ok);
+        assert!(connect_isolated(&host, ca.clone(), HarnessKind::Zcode, 18787).ok);
+        assert!(connect_isolated(&host, ca, HarnessKind::Cursor, 18787).ok);
+
+        assert!(std::fs::read_to_string(&grok_toml)
+            .unwrap()
+            .contains("base_url = \"http://127.0.0.1:18787/grok-build/v1\""));
+        let q_cli_after: Value = serde_json::from_str(&std::fs::read_to_string(&qoder_cli).unwrap()).unwrap();
+        assert_eq!(
+            q_cli_after["providers"]["magpie"]["baseUrl"],
+            "http://127.0.0.1:18787/qoder/magpie/v1"
+        );
+        let z_cfg_after: Value = serde_json::from_str(&std::fs::read_to_string(&zcode_cfg).unwrap()).unwrap();
+        assert_eq!(
+            z_cfg_after["provider"]["magpie"]["options"]["baseURL"],
+            "http://127.0.0.1:18787/zcode/magpie"
+        );
+        let z_rules_after: Value = serde_json::from_str(&std::fs::read_to_string(&zcode_rules).unwrap()).unwrap();
+        assert_eq!(
+            z_rules_after["config"]["providerConfigRules"]["providerRules"][0]["config"]["api"]["baseUrl"],
+            "http://127.0.0.1:18787/zcode/magpie"
+        );
+        assert_eq!(
+            host.env.borrow().get("CURSOR_LOCAL_AGENT_BASE_URL").map(String::as_str),
+            Some("http://127.0.0.1:18787/cursor/v1")
+        );
+
+        let cfg = HideConfig::load_or_create(&tmp.path().join("hide-go").join("config.json"));
+        assert_eq!(
+            cfg.harness_upstreams.get("grok-build").map(String::as_str),
+            Some("http://127.0.0.1:3425")
+        );
+        assert_eq!(
+            cfg.harness_upstreams.get("qoder:magpie").map(String::as_str),
+            Some("http://127.0.0.1:3425")
+        );
+        assert_eq!(
+            cfg.harness_upstreams.get("zcode:magpie").map(String::as_str),
+            Some("http://127.0.0.1:3425")
+        );
+        assert_eq!(
+            cfg.harness_upstreams.get("cursor").map(String::as_str),
+            Some("http://127.0.0.1:3425")
+        );
+
+        disconnect_all_managed_with_deps(&host, Some(tmp.path().join("hide-go").join("config.json")));
+        assert_eq!(std::fs::read_to_string(&grok_toml).unwrap(), orig_grok);
+        let q_cli_rest: Value = serde_json::from_str(&std::fs::read_to_string(&qoder_cli).unwrap()).unwrap();
+        assert_eq!(q_cli_rest["providers"]["magpie"]["baseUrl"], "http://127.0.0.1:3425/v1");
+        let z_cfg_rest: Value = serde_json::from_str(&std::fs::read_to_string(&zcode_cfg).unwrap()).unwrap();
+        assert_eq!(
+            z_cfg_rest["provider"]["magpie"]["options"]["baseURL"],
+            "http://127.0.0.1:3425"
+        );
+        let z_rules_rest: Value = serde_json::from_str(&std::fs::read_to_string(&zcode_rules).unwrap()).unwrap();
+        assert_eq!(
+            z_rules_rest["config"]["providerConfigRules"]["providerRules"][0]["config"]["api"]["baseUrl"],
+            "http://127.0.0.1:3425"
+        );
+        assert_eq!(
+            host.env.borrow().get("CURSOR_LOCAL_AGENT_BASE_URL").map(String::as_str),
+            Some("http://127.0.0.1:3425/v1")
+        );
+    }
+
+    #[test]
+    fn auto_trust_ca_config_flag_controls_os_trust_on_connect() {
+        let tmp = TempDir::new();
+        let host = MockHost::new(tmp.path());
+        let cfg_path = tmp.path().join("hide-go").join("config.json");
+        let mut cfg = HideConfig::default();
+        cfg.auto_trust_ca = true;
+        cfg.save(&cfg_path).unwrap();
+
+        let ca = Arc::new(MockCaTrustAdapter::new());
+        let res = connect_isolated(&host, ca.clone(), HarnessKind::Cursor, 18787);
+        assert!(res.ok && res.connected, "{}", res.message);
+        let ca_mgr = CaManager::load_or_create(tmp.path().join("hide-go").join("ca"), ca).unwrap();
+        assert!(
+            ca_mgr.status().installed_in_os_store,
+            "auto_trust_ca=true should install OS trust during connect"
+        );
+    }
+
+    #[test]
+    fn direct_mode_provider_switch_reconnect_updates_upstream_and_clears_on_official() {
+        let tmp = TempDir::new();
+        let host = MockHost::new(tmp.path());
+        let cfg_path = tmp.path().join("hide-go").join("config.json");
+        let ca = Arc::new(MockCaTrustAdapter::new());
+
+        // 1. Claude Code: Direct Provider A -> Direct Provider B -> Official (tombstone "")
+        std::fs::create_dir_all(tmp.path().join(".claude")).unwrap();
+        let claude_path = tmp.path().join(".claude").join("settings.json");
+        std::fs::write(
+            &claude_path,
+            r#"{"env":{"ANTHROPIC_BASE_URL":"https://provider-a.example","ANTHROPIC_AUTH_TOKEN":"key-a"}}"#,
+        )
+        .unwrap();
+        assert!(connect_isolated(&host, ca.clone(), HarnessKind::ClaudeCode, 18787).ok);
+        assert_eq!(
+            HideConfig::load_or_create(&cfg_path)
+                .harness_upstreams
+                .get("claude-code")
+                .map(String::as_str),
+            Some("https://provider-a.example")
+        );
+
+        // External switcher switches directly to Provider B with key-b.
+        std::fs::write(
+            &claude_path,
+            r#"{"env":{"ANTHROPIC_BASE_URL":"https://provider-b.example","ANTHROPIC_AUTH_TOKEN":"key-b"}}"#,
+        )
+        .unwrap();
+        assert!(connect_isolated(&host, ca.clone(), HarnessKind::ClaudeCode, 18787).ok);
+        assert_eq!(
+            HideConfig::load_or_create(&cfg_path)
+                .harness_upstreams
+                .get("claude-code")
+                .map(String::as_str),
+            Some("https://provider-b.example"),
+            "reconnect after direct switch must update upstream to Provider B"
+        );
+
+        // Disconnect must restore Provider B (matching key-b), never stale Provider A!
+        assert!(disconnect_isolated(&host, HarnessKind::ClaudeCode).ok);
+        let claude_restored: Value = serde_json::from_str(&std::fs::read_to_string(&claude_path).unwrap()).unwrap();
+        assert_eq!(
+            claude_restored["env"]["ANTHROPIC_BASE_URL"],
+            "https://provider-b.example"
+        );
+
+        // Reconnect on Provider B, then switch back to Official (empty tombstone ""), then reconnect.
+        assert!(connect_isolated(&host, ca.clone(), HarnessKind::ClaudeCode, 18787).ok);
+        std::fs::write(&claude_path, r#"{"env":{"ANTHROPIC_BASE_URL":""}}"#).unwrap();
+        assert!(connect_isolated(&host, ca.clone(), HarnessKind::ClaudeCode, 18787).ok);
+        assert!(
+            !HideConfig::load_or_create(&cfg_path)
+                .harness_upstreams
+                .contains_key("claude-code"),
+            "switching back to official must clear stale third-party upstream"
+        );
+
+        // Bedrock flag must surface an explicit note on connect.
+        std::fs::write(
+            &claude_path,
+            r#"{"env":{"CLAUDE_CODE_USE_BEDROCK":"1","AWS_REGION":"us-east-1"}}"#,
+        )
+        .unwrap();
+        let bedrock_res = connect_isolated(&host, ca.clone(), HarnessKind::ClaudeCode, 18787);
+        assert!(bedrock_res.message.contains("Bedrock"), "{}", bedrock_res.message);
+
+        // 2. Codex: Direct Provider A -> Direct Provider B -> Official -> Magpie /backend-api/codex
+        std::fs::create_dir_all(tmp.path().join(".codex")).unwrap();
+        let codex_path = tmp.path().join(".codex").join("config.toml");
+        std::fs::write(
+            &codex_path,
+            "model_provider = \"custom\"\n[model_providers.custom]\nbase_url = \"https://codex-a.example/v1\"\n",
+        )
+        .unwrap();
+        assert!(connect_isolated(&host, ca.clone(), HarnessKind::Codex, 18787).ok);
+        assert_eq!(
+            HideConfig::load_or_create(&cfg_path)
+                .harness_upstreams
+                .get("codex")
+                .map(String::as_str),
+            Some("https://codex-a.example")
+        );
+
+        std::fs::write(
+            &codex_path,
+            "model_provider = \"custom\"\n[model_providers.custom]\nbase_url = \"https://codex-b.example/v1\"\n",
+        )
+        .unwrap();
+        assert!(connect_isolated(&host, ca.clone(), HarnessKind::Codex, 18787).ok);
+        assert_eq!(
+            HideConfig::load_or_create(&cfg_path)
+                .harness_upstreams
+                .get("codex")
+                .map(String::as_str),
+            Some("https://codex-b.example")
+        );
+
+        // Switch Codex back to Official (no model_provider, no base_url).
+        std::fs::write(&codex_path, "model = \"gpt-5.4\"\n").unwrap();
+        assert!(connect_isolated(&host, ca.clone(), HarnessKind::Codex, 18787).ok);
+        assert!(!HideConfig::load_or_create(&cfg_path)
+            .harness_upstreams
+            .contains_key("codex"));
+
+        // Magpie ChatGPT mode with `/backend-api/codex` suffix must preserve suffix for self-probe reachability.
+        std::fs::write(
+            &codex_path,
+            "openai_base_url = \"http://127.0.0.1:3425/backend-api/codex\"\n\n[model_providers.magpie]\nbase_url = \"http://127.0.0.1:3425/v1\"\n",
+        )
+        .unwrap();
+        assert!(connect_isolated(&host, ca.clone(), HarnessKind::Codex, 18787).ok);
+        let codex_magpie_toml = std::fs::read_to_string(&codex_path).unwrap();
+        assert!(
+            codex_magpie_toml.contains("openai_base_url = \"http://127.0.0.1:18787/codex/backend-api/codex\""),
+            "{codex_magpie_toml}"
+        );
+        let cfg_magpie = HideConfig::load_or_create(&cfg_path);
+        assert_eq!(
+            cfg_magpie.harness_upstreams.get("codex").map(String::as_str),
+            Some("http://127.0.0.1:3425")
+        );
+        assert!(cfg_magpie
+            .allowed_loopback_proxy_targets
+            .iter()
+            .any(|t| t == "127.0.0.1:3425"));
+
+        // Switching from loopback Magpie back to public HTTPS Provider C must prune stale loopback allowlist!
+        std::fs::write(
+            &codex_path,
+            "model_provider = \"custom\"\n[model_providers.custom]\nbase_url = \"https://codex-c.example/v1\"\n",
+        )
+        .unwrap();
+        assert!(connect_isolated(&host, ca.clone(), HarnessKind::Codex, 18787).ok);
+        let cfg_c = HideConfig::load_or_create(&cfg_path);
+        assert_eq!(
+            cfg_c.harness_upstreams.get("codex").map(String::as_str),
+            Some("https://codex-c.example")
+        );
+        assert!(
+            !cfg_c
+                .allowed_loopback_proxy_targets
+                .iter()
+                .any(|t| t == "127.0.0.1:3425"),
+            "switching away from loopback gateway should prune unused loopback target"
+        );
+
+        // 3. Antigravity & Grok Build: Direct switch A -> B -> Official
+        let ag_gw_dir = tmp.path().join(".gemini").join("config");
+        std::fs::create_dir_all(&ag_gw_dir).unwrap();
+        let ag_gw = ag_gw_dir.join("config.json");
+        std::fs::write(
+            &ag_gw,
+            r#"{"gateway":{"enabled":true,"url":"https://agy-a.example","apiKey":"k1"}}"#,
+        )
+        .unwrap();
+        assert!(connect_isolated(&host, ca.clone(), HarnessKind::Antigravity, 18787).ok);
+        assert_eq!(
+            HideConfig::load_or_create(&cfg_path)
+                .harness_upstreams
+                .get("antigravity")
+                .map(String::as_str),
+            Some("https://agy-a.example")
+        );
+        std::fs::write(
+            &ag_gw,
+            r#"{"gateway":{"enabled":true,"url":"https://agy-b.example","apiKey":"k2"}}"#,
+        )
+        .unwrap();
+        assert!(connect_isolated(&host, ca.clone(), HarnessKind::Antigravity, 18787).ok);
+        assert_eq!(
+            HideConfig::load_or_create(&cfg_path)
+                .harness_upstreams
+                .get("antigravity")
+                .map(String::as_str),
+            Some("https://agy-b.example")
+        );
+        std::fs::write(&ag_gw, "{}").unwrap();
+        assert!(connect_isolated(&host, ca.clone(), HarnessKind::Antigravity, 18787).ok);
+        assert!(!HideConfig::load_or_create(&cfg_path)
+            .harness_upstreams
+            .contains_key("antigravity"));
+
+        std::fs::create_dir_all(tmp.path().join(".grok")).unwrap();
+        let grok_toml = tmp.path().join(".grok").join("config.toml");
+        std::fs::write(
+            &grok_toml,
+            "[models]\ndefault = \"p1\"\n[model.p1]\nbase_url = \"https://grok-a.example/v1\"\n",
+        )
+        .unwrap();
+        assert!(connect_isolated(&host, ca.clone(), HarnessKind::GrokBuild, 18787).ok);
+        assert_eq!(
+            HideConfig::load_or_create(&cfg_path)
+                .harness_upstreams
+                .get("grok-build")
+                .map(String::as_str),
+            Some("https://grok-a.example")
+        );
+        std::fs::write(
+            &grok_toml,
+            "[models]\ndefault = \"p2\"\n[model.p2]\nbase_url = \"https://grok-b.example/v1\"\n",
+        )
+        .unwrap();
+        assert!(connect_isolated(&host, ca.clone(), HarnessKind::GrokBuild, 18787).ok);
+        assert_eq!(
+            HideConfig::load_or_create(&cfg_path)
+                .harness_upstreams
+                .get("grok-build")
+                .map(String::as_str),
+            Some("https://grok-b.example")
+        );
+        std::fs::write(&grok_toml, "").unwrap();
+        assert!(connect_isolated(&host, ca, HarnessKind::GrokBuild, 18787).ok);
+        assert!(!HideConfig::load_or_create(&cfg_path)
+            .harness_upstreams
+            .contains_key("grok-build"));
     }
 }
