@@ -490,6 +490,42 @@ fn is_non_secret_normalized_key(norm: &str) -> bool {
         || norm.ends_with("_secret_ref")
         || norm.ends_with("_secret_path")
         || norm.ends_with("_public_key")
+        || norm.ends_with("_env")
+        || norm.ends_with("_header")
+        || norm.ends_with("_label")
+        || norm.ends_with("_hint")
+        || norm.ends_with("_placeholder")
+        || norm.ends_with("_pattern")
+        || norm.ends_with("_regex")
+        || norm.ends_with("_length")
+        || norm.ends_with("_count")
+        || norm.ends_with("_limit")
+        || norm.ends_with("_ttl")
+        || norm.ends_with("_expiry")
+        || norm.ends_with("_timeout")
+        || norm.ends_with("_enabled")
+        || norm.ends_with("_required")
+        || norm.ends_with("_prefix")
+        || norm.ends_with("_suffix")
+        || norm.ends_with("_field")
+        || norm.ends_with("_format")
+        || norm.ends_with("_algo")
+        || norm.ends_with("_algorithm")
+        || norm.ends_with("_type")
+        || norm.ends_with("_url")
+        || norm.ends_with("_endpoint")
+        || norm.ends_with("_uri")
+}
+
+/// True when a numeric JSON value under a key is a configuration bound or counter (e.g. `max_password: 128`).
+pub fn is_numeric_metadata_key(key: &str) -> bool {
+    let norm = normalize_key_snake(key);
+    norm == "token"
+        || norm.starts_with("max_")
+        || norm.starts_with("min_")
+        || norm.starts_with("num_")
+        || norm.starts_with("total_")
+        || norm.starts_with("default_")
 }
 
 /// Keys that look superficially like credentials (e.g. `nextPageToken`, `max_token`,
@@ -612,7 +648,8 @@ pub fn is_placeholder_token(val: &str) -> bool {
     is_braille_cipher_block(trimmed)
         || trimmed.starts_with("sk-sem-")
         || trimmed.contains("db_pass_placeholder_")
-        || trimmed.contains(".db.example:")
+        || trimmed.contains(".db.example")
+        || trimmed.contains(".service.example")
         || trimmed.contains("/workspace/user_")
         || trimmed.contains("workspace/user_")
         || trimmed.contains("workspace\\user_")
@@ -626,11 +663,11 @@ pub fn is_placeholder_token(val: &str) -> bool {
         || is_benchmark_ipv4(trimmed)
 }
 
-/// Reject environment variable expansions, template placeholders, and redaction masks
+/// Reject environment variable expansions, format/SQL placeholders, and redaction masks
 /// even when enclosed in quotes.
 pub fn is_placeholder_or_template_secret(raw: &str) -> bool {
     let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || trimmed == "?" {
         return true;
     }
     if let Some(after_dollar) = trimmed.strip_prefix('$') {
@@ -639,10 +676,36 @@ pub fn is_placeholder_or_template_secret(raw: &str) -> bool {
                 return true;
             }
         }
+        if !after_dollar.is_empty() && after_dollar.len() <= 2 && after_dollar.bytes().all(|b| b.is_ascii_digit()) {
+            return true;
+        }
         let mut chars = after_dollar.chars();
         if chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
             && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
         {
+            return true;
+        }
+    }
+    if let Some(inner) = trimmed.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+        if inner.len() <= 24
+            && inner
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'?' | b'#' | b'-'))
+        {
+            return true;
+        }
+    }
+    if matches!(
+        trimmed,
+        "%s" | "%d" | "%i" | "%f" | "%u" | "%x" | "%X" | "%v" | "%+v" | "%#v" | "%q"
+    ) {
+        return true;
+    }
+    if let Some(inner) = trimmed
+        .strip_prefix("%(")
+        .and_then(|s| s.strip_suffix(")s").or_else(|| s.strip_suffix(")d")))
+    {
+        if !inner.is_empty() && inner.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
             return true;
         }
     }
@@ -690,8 +753,180 @@ pub fn is_placeholder_or_template_secret(raw: &str) -> bool {
     trimmed.chars().all(|c| matches!(c, '*' | 'x' | 'X' | '•' | '.'))
 }
 
-fn is_non_secret_env_token(raw: &str, is_quoted: bool) -> bool {
+/// True when a quoted string assigned to a secret-like key represents schema/type metadata,
+/// an env-var identifier name, an HTTP auth header name, a regex pattern, or UI validation copy.
+pub fn is_non_secret_quoted_literal(raw: &str) -> bool {
     if is_placeholder_or_template_secret(raw) {
+        return true;
+    }
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "string"
+            | "str"
+            | "number"
+            | "integer"
+            | "int"
+            | "float"
+            | "double"
+            | "boolean"
+            | "bool"
+            | "object"
+            | "array"
+            | "null"
+            | "none"
+            | "nil"
+            | "undefined"
+            | "true"
+            | "false"
+            | "any"
+            | "unknown"
+            | "never"
+            | "void"
+            | "bytes"
+            | "required"
+            | "optional"
+            | "readonly"
+            | "empty"
+            | "default"
+            | "bearer"
+            | "basic"
+            | "digest"
+            | "oauth"
+            | "oauth2"
+            | "oidc"
+            | "jwt"
+            | "saml"
+            | "apikey"
+            | "api_key"
+            | "api-key"
+            | "password"
+            | "passwd"
+            | "passphrase"
+            | "secret"
+            | "secret_key"
+            | "secret-key"
+            | "client_secret"
+            | "client-secret"
+            | "private_key"
+            | "private-key"
+            | "access_token"
+            | "access-token"
+            | "refresh_token"
+            | "refresh-token"
+            | "auth_token"
+            | "auth-token"
+            | "token"
+            | "credential"
+            | "credentials"
+            | "authorization"
+            | "proxy-authorization"
+            | "www-authenticate"
+            | "set-cookie"
+    ) {
+        return true;
+    }
+    // Standard HTTP custom auth header names (e.g. `X-API-Key`, `X-Auth-Token`).
+    if trimmed.len() <= 32
+        && lower.starts_with("x-")
+        && trimmed.bytes().all(|b| b.is_ascii_alphabetic() || b == b'-')
+        && (lower.ends_with("-key")
+            || lower.ends_with("-token")
+            || lower.ends_with("-secret")
+            || lower.ends_with("-auth"))
+    {
+        return true;
+    }
+    // Uppercase environment variable name references (e.g. `OPENAI_API_KEY`, `AWS_SECRET_ACCESS_KEY`).
+    if (6..=64).contains(&trimmed.len())
+        && trimmed.contains('_')
+        && trimmed.as_bytes()[0].is_ascii_uppercase()
+        && trimmed.bytes().all(|b| b.is_ascii_uppercase() || b == b'_')
+        && [
+            "_API_KEY",
+            "_ACCESS_KEY",
+            "_SECRET_KEY",
+            "_PRIVATE_KEY",
+            "_SIGNING_KEY",
+            "_WEBHOOK_SECRET",
+            "_CLIENT_SECRET",
+            "_AUTH_TOKEN",
+            "_ACCESS_TOKEN",
+            "_REFRESH_TOKEN",
+            "_BOT_TOKEN",
+            "_BEARER_TOKEN",
+            "_PASSWORD",
+            "_PASSWD",
+            "_PASSPHRASE",
+            "_TOKEN",
+            "_SECRET",
+            "_CREDENTIAL",
+            "_CREDENTIALS",
+            "_PAT",
+            "_JWT",
+            "_DSN",
+            "_URI",
+            "_URL",
+        ]
+        .iter()
+        .any(|suffix| trimmed.ends_with(suffix))
+    {
+        return true;
+    }
+    // Regex pattern literals (e.g. `^[A-Za-z0-9_-]{20,}$`).
+    if trimmed.len() >= 4
+        && ((trimmed.starts_with('^')
+            && trimmed.ends_with('$')
+            && (trimmed.contains('[')
+                || trimmed.contains('(')
+                || trimmed.contains("\\d")
+                || trimmed.contains("\\w")
+                || trimmed.contains("\\s")
+                || trimmed.contains('+')
+                || trimmed.contains('*')
+                || trimmed.contains('{')))
+            || ((trimmed.contains("\\d") || trimmed.contains("\\w") || trimmed.contains("\\s"))
+                && (trimmed.contains('+') || trimmed.contains('*') || trimmed.contains('{'))))
+    {
+        return true;
+    }
+    // UI validation / error messages containing explicit UI phrasing.
+    let has_ws_or_cjk = trimmed.chars().any(|c| c.is_whitespace() || !c.is_ascii());
+    if has_ws_or_cjk
+        && [
+            "must be",
+            "is required",
+            "cannot be empty",
+            "can not be empty",
+            "enter your",
+            "please enter",
+            "invalid ",
+            "expired ",
+            "missing ",
+            "failed to ",
+            "not found",
+            "too short",
+            "too long",
+            "at least ",
+            "characters",
+            "请输入",
+            "不能为空",
+            "密码错误",
+            "无效",
+            "至少",
+            "长度",
+        ]
+        .iter()
+        .any(|phrase| lower.contains(phrase))
+    {
+        return true;
+    }
+    false
+}
+
+fn is_non_secret_env_token(raw: &str, is_quoted: bool) -> bool {
+    if is_non_secret_quoted_literal(raw) {
         return true;
     }
     if is_quoted {
@@ -811,6 +1046,21 @@ fn is_system_windows_dir(raw: &str) -> bool {
 fn is_valid_ipv4_span(raw: &str, after: &str) -> bool {
     if after.starts_with('.') && after.as_bytes().get(1).is_some_and(u8::is_ascii_digit) {
         return false;
+    }
+    // Preserve canonical RFC 1918 / RFC 6598 base CIDR definitions so network checks stay valid.
+    for (base, cidr) in [
+        ("10.0.0.0", "/8"),
+        ("172.16.0.0", "/12"),
+        ("192.168.0.0", "/16"),
+        ("100.64.0.0", "/10"),
+    ] {
+        if raw == base {
+            if let Some(rest) = after.strip_prefix(cidr) {
+                if !rest.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+                    return false;
+                }
+            }
+        }
     }
     let mut parts = raw.split('.');
     matches!(
@@ -932,11 +1182,33 @@ fn is_false_positive_internal_domain(text: &str, start: usize, end: usize) -> bo
 }
 
 fn is_false_positive_email(raw: &str) -> bool {
-    let Some((_, tld)) = raw.rsplit_once('.') else {
+    let lower = raw.to_ascii_lowercase();
+    if let Some((local, domain)) = lower.split_once('@') {
+        if matches!(
+            domain,
+            "example.com"
+                | "example.org"
+                | "example.net"
+                | "localhost"
+                | "localhost.localdomain"
+                | "users.noreply.github.com"
+                | "noreply.github.com"
+                | "invalid"
+        ) || domain.ends_with(".example")
+            || domain.ends_with(".example.com")
+            || domain.ends_with(".example.org")
+            || domain.ends_with(".example.net")
+            || domain.ends_with(".invalid")
+            || matches!(local, "noreply" | "no-reply" | "donotreply")
+        {
+            return true;
+        }
+    }
+    let Some((_, tld)) = lower.rsplit_once('.') else {
         return false;
     };
     matches!(
-        tld.to_ascii_lowercase().as_str(),
+        tld,
         "png"
             | "jpg"
             | "jpeg"
@@ -1160,7 +1432,12 @@ pub fn scan_spans_with_scanner(text: &str, config: &HideConfig, scanner: &Compil
             }
             if rule.kind == FindingKind::EnvSecret {
                 let is_quoted = m.start() > 0 && matches!(text.as_bytes().get(m.start() - 1), Some(b'"' | b'\''));
-                if is_non_secret_env_token(raw, is_quoted) {
+                let is_numeric_meta = rule
+                    .key_group
+                    .and_then(|kg| caps.get(kg))
+                    .is_some_and(|k| is_numeric_metadata_key(k.as_str()))
+                    && raw.bytes().all(|b| b.is_ascii_digit());
+                if is_numeric_meta || is_non_secret_env_token(raw, is_quoted) {
                     continue;
                 }
             }
@@ -1406,12 +1683,12 @@ impl ProjectScanner {
                             Value::String(s)
                                 if !s.trim().is_empty()
                                     && !is_placeholder_token(s)
-                                    && !is_placeholder_or_template_secret(s)
+                                    && !is_non_secret_quoted_literal(s)
                                     && (!k.eq_ignore_ascii_case("token") || s.trim().len() >= 6) =>
                             {
                                 Some(s.clone())
                             }
-                            Value::Number(_) if !k.eq_ignore_ascii_case("token") => Some(v.to_string()),
+                            Value::Number(_) if !is_numeric_metadata_key(k) => Some(v.to_string()),
                             _ => None,
                         };
                         if let Some(raw) = raw {
@@ -1653,6 +1930,45 @@ mod tests {
         ] {
             let found = scan_matches(safe, &cfg);
             assert!(found.is_empty(), "false positive on `{safe}`: {found:?}");
+        }
+    }
+
+    #[test]
+    fn quoted_code_literals_rfc_cidrs_and_example_emails_are_not_false_positives() {
+        let safe_inputs = [
+            r#"const ENV = { api_key: "OPENAI_API_KEY", secret: "AWS_SECRET_ACCESS_KEY", header: "X-API-Key" };"#,
+            r#"const schema = { password: "string", api_key: "required", token: "bearer", max_password: 128 };"#,
+            r#"{"api_key_env":"ANTHROPIC_API_KEY","password_regex":"^[A-Za-z0-9_-]{20,}$","password_hint":"At least 8 characters"}"#,
+            r#"password = "{}" ; secret = "%s" ; token = "$1" ; api_key = "?""#,
+            r#"password = "Password must be at least 8 characters""#,
+            r#"password = "密码不能为空""#,
+            r#"token = "^[A-Za-z0-9_-]{20,}$""#,
+            "Allow RFC ranges 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10",
+            "Contact alice@example.com or bob@example.org or noreply@acme.io",
+        ];
+        for guard_enabled in [true, false] {
+            let mut cfg = HideConfig::default();
+            cfg.guard_model_enabled = guard_enabled;
+            for input in safe_inputs {
+                let found = scan_matches(input, &cfg);
+                assert!(
+                    found.is_empty(),
+                    "false positive (guard={guard_enabled}) on `{input}`: {found:?}"
+                );
+            }
+            // Real credentials, passphrases, non-base IPs, and non-example emails are still detected.
+            for sensitive in [
+                r#"password = "S3cr3tP@ssw0rd!""#,
+                r#"password = "correct horse battery staple""#,
+                "connect 10.24.0.1:5432",
+                "owner alice@acme-corp.io",
+            ] {
+                let found = scan_matches(sensitive, &cfg);
+                assert!(
+                    !found.is_empty(),
+                    "missed sensitive span (guard={guard_enabled}) in `{sensitive}`"
+                );
+            }
         }
     }
 }

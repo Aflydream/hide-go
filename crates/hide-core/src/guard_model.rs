@@ -20,7 +20,7 @@
 
 use crate::classifier::shannon_entropy_bits;
 use crate::config::{FindingKind, HideConfig};
-use crate::scanner::{is_placeholder_or_template_secret, is_placeholder_token, Span};
+use crate::scanner::{is_non_secret_quoted_literal, is_placeholder_or_template_secret, is_placeholder_token, Span};
 use once_cell::sync::Lazy;
 use regex::{Regex, RegexSet, RegexSetBuilder};
 use std::collections::BTreeMap;
@@ -1158,11 +1158,11 @@ impl SpanGuardModel {
         match span.kind {
             FindingKind::CustomKeyword => (GuardEntity::Other, true, 5),
             FindingKind::PrivateKey => (GuardEntity::Secret, true, 5),
-            FindingKind::DatabaseUrl => (GuardEntity::Secret, true, 4),
+            FindingKind::DatabaseUrl => (GuardEntity::Secret, true, 5),
             FindingKind::ProjectPath => (GuardEntity::Other, true, 4),
             FindingKind::ApiKey => {
                 let strong_prefix = crate::scanner::has_strong_api_key_prefix(raw);
-                (GuardEntity::Secret, strong_prefix, 4)
+                (GuardEntity::Secret, strong_prefix, if strong_prefix { 5 } else { 4 })
             }
             FindingKind::EnvSecret => {
                 let is_high_entropy = span.label == "High-Entropy Credential";
@@ -1213,7 +1213,7 @@ impl SpanGuardModel {
                         }
                         if let Some(m) = caps.get(1) {
                             let raw = m.as_str();
-                            if raw.len() >= 6 && !is_placeholder_token(raw) {
+                            if raw.len() >= 6 && !is_placeholder_token(raw) && !is_non_secret_quoted_literal(raw) {
                                 let conf = Self::score_span(text, m.start(), m.end(), GuardEntity::Secret, false);
                                 if conf >= threshold {
                                     proposed.push(ScoredSpan {
@@ -1245,6 +1245,7 @@ impl SpanGuardModel {
                                 && text.as_bytes().get(m.end()) == Some(&text.as_bytes()[m.start() - 1]);
                             if raw.len() >= 6
                                 && !is_placeholder_token(raw)
+                                && !is_non_secret_quoted_literal(raw)
                                 && (is_quoted || !is_code_identifier_shape(raw))
                             {
                                 let conf = Self::score_span(text, m.start(), m.end(), GuardEntity::Secret, false);
@@ -1300,7 +1301,7 @@ impl SpanGuardModel {
                         }
                         if let Some(m) = caps.get(1) {
                             let raw = m.as_str();
-                            if raw.len() >= 6 && !is_placeholder_token(raw) {
+                            if raw.len() >= 6 && !is_placeholder_token(raw) && !is_non_secret_quoted_literal(raw) {
                                 let conf = Self::score_span(text, m.start(), m.end(), GuardEntity::Secret, true);
                                 if conf >= threshold {
                                     proposed.push(ScoredSpan {
