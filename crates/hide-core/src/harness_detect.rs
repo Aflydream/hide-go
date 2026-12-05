@@ -1,7 +1,8 @@
 use crate::ca::{CaManager, CaTrustAdapter, RealCaTrustAdapter};
 use crate::config::{HarnessKind, HideConfig};
 use crate::harness::{get_all_harness_profiles, AutoConnectMode, HarnessProfile};
-use parking_lot::Mutex;
+use once_cell::sync::Lazy;
+use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 #[cfg(any(windows, test))]
@@ -11,9 +12,17 @@ use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+#[cfg(windows)]
+use std::time::{Duration, Instant};
 
 static HARNESS_MUTEX: Mutex<()> = Mutex::new(());
 static TEMP_WRITE_SEQ: AtomicU64 = AtomicU64::new(1);
+#[cfg(windows)]
+type UninstallEntriesCache = Lazy<RwLock<Option<(Instant, Vec<UninstallEntry>)>>>;
+#[cfg(windows)]
+static UNINSTALL_ENTRIES_CACHE: UninstallEntriesCache = Lazy::new(|| RwLock::new(None));
+#[cfg(windows)]
+const UNINSTALL_CACHE_TTL: Duration = Duration::from_secs(10);
 
 const SHARED_PROXY_VARS: &[&str] = &[
     "HTTPS_PROXY",
@@ -143,6 +152,10 @@ struct FileBackupEntry {
     raw_snapshot_rel: Option<String>,
     #[serde(default)]
     prev_keys: HashMap<String, Option<Value>>,
+    #[serde(default)]
+    had_terminal_env_object: bool,
+    #[serde(default)]
+    prev_terminal_env_keys: HashMap<String, Option<Value>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -157,7 +170,7 @@ struct HarnessBackup {
     prev_value: Option<String>,
     #[serde(default)]
     env_var: Option<String>,
-    // Wave 2A structured fields
+    // Structured backup fields
     #[serde(default)]
     files: Vec<FileBackupEntry>,
     #[serde(default)]
@@ -658,8 +671,8 @@ fn extract_local_proxy_port(vars: &BTreeMap<String, String>) -> Option<u16> {
     None
 }
 
-/// Persist Windows harness env variables purely in `~/.hide-go/env.ps1`, `~/.hide-go/env.cmd`,
-/// and a guarded PowerShell `$PROFILE` source block — zero Windows Registry modifications.
+/// Persist Windows harness environment variables in `~/.hide-go/env.ps1`, `~/.hide-go/env.cmd`,
+/// and a guarded PowerShell `$PROFILE` source block.
 #[cfg(any(windows, test))]
 fn write_windows_managed_env_var(home: &Path, name: &str, value: Option<&str>) -> Result<(), String> {
     validate_env_assignment(name, value)?;
@@ -687,7 +700,7 @@ fn write_windows_managed_env_var(home: &Path, name: &str, value: Option<&str>) -
         return Ok(());
     }
 
-    let mut ps1 = String::from("# Hide-Go managed environment variables (no Windows Registry edits)\n");
+    let mut ps1 = String::from("# Hide-Go managed environment variables\n");
     let mut cmd = String::from("@echo off\r\nREM Hide-Go managed environment variables\r\n");
     if let Some(port) = extract_local_proxy_port(&vars) {
         ps1.push_str(&format!(
@@ -718,67 +731,187 @@ fn write_windows_managed_env_var(home: &Path, name: &str, value: Option<&str>) -
 }
 
 #[cfg(windows)]
-fn resolved_powershell_path() -> Option<PathBuf> {
-    for var in ["SystemRoot", "WINDIR"] {
-        if let Ok(root) = std::env::var(var) {
-            let candidate = PathBuf::from(root)
-                .join("System32")
-                .join("WindowsPowerShell")
-                .join("v1.0")
-                .join("powershell.exe");
-            if candidate.is_file() {
-                return Some(candidate);
-            }
+mod win_uninstall_reg {
+    use super::UninstallEntry;
+    use core::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+
+    type Hkey = *mut c_void;
+    const HKEY_CURRENT_USER: Hkey = 0x8000_0001usize as Hkey;
+    const HKEY_LOCAL_MACHINE: Hkey = 0x8000_0002usize as Hkey;
+    const KEY_READ: u32 = 0x0002_0019;
+    const REG_SZ: u32 = 1;
+    const REG_EXPAND_SZ: u32 = 2;
+    const ERROR_SUCCESS: u32 = 0;
+    const ERROR_NO_MORE_ITEMS: u32 = 259;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegOpenKeyExW(hkey: Hkey, sub_key: *const u16, options: u32, sam_desired: u32, result: *mut Hkey) -> u32;
+        fn RegEnumKeyExW(
+            hkey: Hkey,
+            index: u32,
+            name: *mut u16,
+            name_len: *mut u32,
+            reserved: *mut u32,
+            class: *mut u16,
+            class_len: *mut u32,
+            last_write_time: *mut c_void,
+        ) -> u32;
+        fn RegQueryValueExW(
+            hkey: Hkey,
+            value_name: *const u16,
+            reserved: *mut u32,
+            value_type: *mut u32,
+            data: *mut u8,
+            data_len: *mut u32,
+        ) -> u32;
+        fn RegCloseKey(hkey: Hkey) -> u32;
+    }
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        std::ffi::OsStr::new(s).encode_wide().chain(Some(0)).collect()
+    }
+
+    fn read_reg_string(hkey: Hkey, name: &str) -> Option<String> {
+        let wide_name = to_wide(name);
+        let mut reg_type = 0u32;
+        let mut byte_len = 0u32;
+        // SAFETY: queries value type and byte length for an open registry key handle.
+        let status = unsafe {
+            RegQueryValueExW(
+                hkey,
+                wide_name.as_ptr(),
+                std::ptr::null_mut(),
+                &mut reg_type,
+                std::ptr::null_mut(),
+                &mut byte_len,
+            )
+        };
+        if status != ERROR_SUCCESS || (reg_type != REG_SZ && reg_type != REG_EXPAND_SZ) || byte_len == 0 {
+            return None;
+        }
+        let u16_len = (byte_len as usize).div_ceil(2);
+        let mut buf = vec![0u16; u16_len];
+        let mut out_len = (buf.len() * 2) as u32;
+        // SAFETY: reads UTF-16 string bytes into `buf` of length `out_len`.
+        let status2 = unsafe {
+            RegQueryValueExW(
+                hkey,
+                wide_name.as_ptr(),
+                std::ptr::null_mut(),
+                &mut reg_type,
+                buf.as_mut_ptr() as *mut u8,
+                &mut out_len,
+            )
+        };
+        if status2 != ERROR_SUCCESS {
+            return None;
+        }
+        let valid_u16 = ((out_len as usize) / 2).min(buf.len());
+        let slice = &buf[..valid_u16];
+        let trimmed_len = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+        let text = String::from_utf16_lossy(&slice[..trimmed_len]).trim().to_string();
+        if text.is_empty() {
+            None
+        } else {
+            Some(text)
         }
     }
-    None
+
+    fn enumerate_uninstall_root(root: Hkey, subkey: &str, out: &mut Vec<UninstallEntry>) {
+        let wide_sub = to_wide(subkey);
+        let mut parent: Hkey = std::ptr::null_mut();
+        // SAFETY: opens read-only Uninstall registry key.
+        if unsafe { RegOpenKeyExW(root, wide_sub.as_ptr(), 0, KEY_READ, &mut parent) } != ERROR_SUCCESS {
+            return;
+        }
+
+        let mut index = 0u32;
+        let mut name_buf = vec![0u16; 512];
+        loop {
+            let mut name_len = name_buf.len() as u32;
+            // SAFETY: enumerates child subkey names into `name_buf`.
+            let rc = unsafe {
+                RegEnumKeyExW(
+                    parent,
+                    index,
+                    name_buf.as_mut_ptr(),
+                    &mut name_len,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                )
+            };
+            index = index.saturating_add(1);
+            if rc == ERROR_NO_MORE_ITEMS {
+                break;
+            }
+            if rc != ERROR_SUCCESS || name_len == 0 {
+                continue;
+            }
+            let valid_len = (name_len as usize).min(name_buf.len().saturating_sub(1));
+            name_buf[valid_len] = 0;
+            let mut child: Hkey = std::ptr::null_mut();
+            // SAFETY: opens enumerated child subkey read-only.
+            if unsafe { RegOpenKeyExW(parent, name_buf.as_ptr(), 0, KEY_READ, &mut child) } == ERROR_SUCCESS {
+                if let Some(display_name) = read_reg_string(child, "DisplayName") {
+                    let install_location = read_reg_string(child, "InstallLocation");
+                    let display_icon = read_reg_string(child, "DisplayIcon");
+                    out.push(UninstallEntry {
+                        display_name,
+                        install_location,
+                        display_icon,
+                    });
+                }
+                // SAFETY: closes opened child registry handle.
+                unsafe {
+                    RegCloseKey(child);
+                }
+            }
+        }
+
+        // SAFETY: closes opened parent registry handle.
+        unsafe {
+            RegCloseKey(parent);
+        }
+    }
+
+    pub fn read_all_uninstall_entries() -> Vec<UninstallEntry> {
+        let mut entries = Vec::new();
+        enumerate_uninstall_root(
+            HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\Uninstall",
+            &mut entries,
+        );
+        enumerate_uninstall_root(
+            HKEY_LOCAL_MACHINE,
+            r"Software\Microsoft\Windows\CurrentVersion\Uninstall",
+            &mut entries,
+        );
+        enumerate_uninstall_root(
+            HKEY_LOCAL_MACHINE,
+            r"Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+            &mut entries,
+        );
+        entries
+    }
 }
 
 #[cfg(windows)]
 fn query_windows_uninstall_entries() -> Vec<UninstallEntry> {
-    let Some(ps_exe) = resolved_powershell_path() else {
-        return Vec::new();
-    };
-    let script = r#"
-[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
-$paths = @(
-  'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
-  'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',
-  'HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*'
-)
-$items = Get-ItemProperty -Path $paths -ErrorAction SilentlyContinue |
-  Where-Object { $_.DisplayName } |
-  ForEach-Object {
-    [PSCustomObject]@{
-      displayName = [string]$_.DisplayName
-      installLocation = if ($_.InstallLocation) { [string]$_.InstallLocation } else { $null }
-      displayIcon = if ($_.DisplayIcon) { [string]$_.DisplayIcon } else { $null }
+    {
+        let guard = UNINSTALL_ENTRIES_CACHE.read();
+        if let Some((captured_at, entries)) = guard.as_ref() {
+            if captured_at.elapsed() < UNINSTALL_CACHE_TTL {
+                return entries.clone();
+            }
+        }
     }
-  }
-$items | ConvertTo-Json -Compress
-"#;
-    let Ok(out) = hidden_command(&ps_exe.to_string_lossy())
-        .args(["-NoProfile", "-NonInteractive", "-Command", script])
-        .output()
-    else {
-        return Vec::new();
-    };
-    if !out.status.success() {
-        return Vec::new();
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return Vec::new();
-    }
-    match serde_json::from_str::<Value>(trimmed) {
-        Ok(Value::Array(arr)) => arr
-            .into_iter()
-            .filter_map(|v| serde_json::from_value::<UninstallEntry>(v).ok())
-            .collect(),
-        Ok(obj @ Value::Object(_)) => serde_json::from_value::<UninstallEntry>(obj).ok().into_iter().collect(),
-        _ => Vec::new(),
-    }
+    let entries = win_uninstall_reg::read_all_uninstall_entries();
+    *UNINSTALL_ENTRIES_CACHE.write() = Some((Instant::now(), entries.clone()));
+    entries
 }
 
 #[cfg(any(not(windows), test))]
@@ -921,7 +1054,7 @@ fn clean_display_icon_path(raw: &str) -> Option<PathBuf> {
     (!s.is_empty()).then(|| PathBuf::from(s))
 }
 
-fn discover_paths(spec: &HarnessSpec, host: &dyn HostAdapter) -> Vec<String> {
+fn discover_paths(spec: &HarnessSpec, host: &dyn HostAdapter, uninstall_entries: &[UninstallEntry]) -> Vec<String> {
     let mut found = BTreeSet::new();
     let path_dirs = host.path_dirs();
     for bin in spec.binaries {
@@ -953,7 +1086,7 @@ fn discover_paths(spec: &HarnessSpec, host: &dyn HostAdapter) -> Vec<String> {
             }
         }
     }
-    for entry in host.windows_uninstall_entries() {
+    for entry in uninstall_entries {
         let lower_name = entry.display_name.to_ascii_lowercase();
         if spec.registry_keywords.iter().any(|kw| lower_name.contains(kw)) {
             if let Some(icon) = entry.display_icon.as_deref().and_then(clean_display_icon_path) {
@@ -1222,8 +1355,16 @@ fn strip_toml_comment(line: &str) -> &str {
     line
 }
 
-fn parse_toml_table_header(code: &str) -> Option<Vec<String>> {
+enum TomlHeader {
+    Table(Vec<String>),
+    ArrayOfTables,
+}
+
+fn parse_toml_header(code: &str) -> Option<TomlHeader> {
     let trimmed = code.trim();
+    if trimmed.starts_with("[[") && trimmed.ends_with("]]") && trimmed.len() >= 4 {
+        return Some(TomlHeader::ArrayOfTables);
+    }
     if trimmed.starts_with("[[") || !trimmed.starts_with('[') || !trimmed.ends_with(']') {
         return None;
     }
@@ -1259,7 +1400,11 @@ fn parse_toml_table_header(code: &str) -> Option<Vec<String>> {
             break;
         }
     }
-    Some(parts)
+    Some(TomlHeader::Table(parts))
+}
+
+fn section_matches(section: Option<&[String]>, target: &[&str]) -> bool {
+    section.is_some_and(|s| s.len() == target.len() && s.iter().zip(target).all(|(a, b)| a == b))
 }
 
 fn parse_toml_string_literal(raw_val: &str) -> Option<String> {
@@ -1297,7 +1442,7 @@ fn parse_toml_string_literal(raw_val: &str) -> Option<String> {
 
 fn read_toml_string_key(raw: &str, target_section: &[&str], target_key: &str) -> Option<String> {
     let raw = raw.strip_prefix('\u{FEFF}').unwrap_or(raw);
-    let mut section: Vec<String> = Vec::new();
+    let mut section: Option<Vec<String>> = Some(Vec::new());
     let mut multiline_delim: Option<&str> = None;
     for line in raw.lines() {
         if let Some(delim) = multiline_delim {
@@ -1310,8 +1455,11 @@ fn read_toml_string_key(raw: &str, target_section: &[&str], target_key: &str) ->
         if code.is_empty() {
             continue;
         }
-        if let Some(header) = parse_toml_table_header(code) {
-            section = header;
+        if let Some(header) = parse_toml_header(code) {
+            section = match header {
+                TomlHeader::Table(parts) => Some(parts),
+                TomlHeader::ArrayOfTables => None,
+            };
             continue;
         }
         if let Some((_, v)) = code.split_once('=') {
@@ -1324,7 +1472,7 @@ fn read_toml_string_key(raw: &str, target_section: &[&str], target_key: &str) ->
                 continue;
             }
         }
-        if section.len() == target_section.len() && section.iter().zip(target_section).all(|(a, b)| a == b) {
+        if section_matches(section.as_deref(), target_section) {
             if let Some((k, v)) = code.split_once('=') {
                 let key = k.trim().trim_matches('"').trim_matches('\'');
                 if key == target_key {
@@ -1373,7 +1521,7 @@ fn set_toml_string_key(raw: &str, target_section: &[&str], target_key: &str, val
     let formatted_val = format_toml_basic_string(value);
     let mut lines: Vec<String> = raw_body.lines().map(str::to_string).collect();
 
-    let mut section: Vec<String> = Vec::new();
+    let mut section: Option<Vec<String>> = Some(Vec::new());
     let mut seen_target_section = target_section.is_empty();
     let mut last_target_line: Option<usize> = None;
     let mut first_section_line: Option<usize> = None;
@@ -1391,14 +1539,21 @@ fn set_toml_string_key(raw: &str, target_section: &[&str], target_key: &str, val
         if trimmed.is_empty() {
             continue;
         }
-        if let Some(header) = parse_toml_table_header(trimmed) {
+        if let Some(header) = parse_toml_header(trimmed) {
             if first_section_line.is_none() {
                 first_section_line = Some(idx);
             }
-            section = header;
-            if section.len() == target_section.len() && section.iter().zip(target_section).all(|(a, b)| a == b) {
-                seen_target_section = true;
-                last_target_line = Some(idx);
+            match header {
+                TomlHeader::Table(parts) => {
+                    section = Some(parts);
+                    if section_matches(section.as_deref(), target_section) {
+                        seen_target_section = true;
+                        last_target_line = Some(idx);
+                    }
+                }
+                TomlHeader::ArrayOfTables => {
+                    section = None;
+                }
             }
             continue;
         }
@@ -1412,7 +1567,7 @@ fn set_toml_string_key(raw: &str, target_section: &[&str], target_key: &str, val
                 continue;
             }
         }
-        if section.len() == target_section.len() && section.iter().zip(target_section).all(|(a, b)| a == b) {
+        if section_matches(section.as_deref(), target_section) {
             last_target_line = Some(idx);
             if let Some(eq_pos) = code_slice.find('=') {
                 let key = code_slice[..eq_pos].trim().trim_matches('"').trim_matches('\'');
@@ -1464,7 +1619,7 @@ fn remove_toml_key(raw: &str, target_section: &[&str], target_key: &str) -> Stri
     let has_bom = raw.starts_with('\u{FEFF}');
     let raw_body = raw.strip_prefix('\u{FEFF}').unwrap_or(raw);
     let eol = if raw_body.contains("\r\n") { "\r\n" } else { "\n" };
-    let mut section: Vec<String> = Vec::new();
+    let mut section: Option<Vec<String>> = Some(Vec::new());
     let mut multiline_delim: Option<&str> = None;
     let mut kept = Vec::new();
 
@@ -1478,8 +1633,11 @@ fn remove_toml_key(raw: &str, target_section: &[&str], target_key: &str) -> Stri
         }
         let code_slice = strip_toml_comment(line);
         let trimmed = code_slice.trim();
-        if let Some(header) = parse_toml_table_header(trimmed) {
-            section = header;
+        if let Some(header) = parse_toml_header(trimmed) {
+            section = match header {
+                TomlHeader::Table(parts) => Some(parts),
+                TomlHeader::ArrayOfTables => None,
+            };
             kept.push(line);
             continue;
         }
@@ -1494,7 +1652,7 @@ fn remove_toml_key(raw: &str, target_section: &[&str], target_key: &str) -> Stri
                 continue;
             }
         }
-        if section.len() == target_section.len() && section.iter().zip(target_section).all(|(a, b)| a == b) {
+        if section_matches(section.as_deref(), target_section) {
             if let Some(eq_pos) = code_slice.find('=') {
                 let key = code_slice[..eq_pos].trim().trim_matches('"').trim_matches('\'');
                 if key == target_key {
@@ -1518,7 +1676,7 @@ fn remove_toml_key(raw: &str, target_section: &[&str], target_key: &str) -> Stri
 
 fn list_toml_model_provider_urls(raw: &str) -> Vec<(String, String)> {
     let raw = raw.strip_prefix('\u{FEFF}').unwrap_or(raw);
-    let mut section: Vec<String> = Vec::new();
+    let mut section: Option<Vec<String>> = Some(Vec::new());
     let mut multiline_delim: Option<&str> = None;
     let mut found = Vec::new();
     for line in raw.lines() {
@@ -1532,8 +1690,11 @@ fn list_toml_model_provider_urls(raw: &str) -> Vec<(String, String)> {
         if code.is_empty() {
             continue;
         }
-        if let Some(header) = parse_toml_table_header(code) {
-            section = header;
+        if let Some(header) = parse_toml_header(code) {
+            section = match header {
+                TomlHeader::Table(parts) => Some(parts),
+                TomlHeader::ArrayOfTables => None,
+            };
             continue;
         }
         if let Some((_, v)) = code.split_once('=') {
@@ -1546,12 +1707,14 @@ fn list_toml_model_provider_urls(raw: &str) -> Vec<(String, String)> {
                 continue;
             }
         }
-        if section.len() == 2 && section[0] == "model_providers" {
-            if let Some((k, v)) = code.split_once('=') {
-                let key = k.trim().trim_matches('"').trim_matches('\'');
-                if key == "base_url" {
-                    if let Some(val) = parse_toml_string_literal(v) {
-                        found.push((section[1].clone(), val));
+        if let Some(sec) = section.as_deref() {
+            if sec.len() == 2 && sec[0] == "model_providers" {
+                if let Some((k, v)) = code.split_once('=') {
+                    let key = k.trim().trim_matches('"').trim_matches('\'');
+                    if key == "base_url" {
+                        if let Some(val) = parse_toml_string_literal(v) {
+                            found.push((sec[1].clone(), val));
+                        }
                     }
                 }
             }
@@ -1809,7 +1972,7 @@ fn check_configured(
     (false, None)
 }
 
-/// Detect all 7 harnesses against the real local machine and live gateway telemetry.
+/// Detect all 8 harnesses against the real local machine and live gateway telemetry.
 pub fn detect_all_harness_profiles(
     proxy_port: u16,
     live_stats: &HashMap<HarnessKind, (u64, String)>,
@@ -1822,10 +1985,11 @@ pub fn detect_all_harness_profiles_with(
     proxy_port: u16,
     live_stats: &HashMap<HarnessKind, (u64, String)>,
 ) -> Vec<HarnessProfile> {
+    let uninstall_entries = host.windows_uninstall_entries();
     let mut profiles = get_all_harness_profiles(proxy_port);
     for profile in &mut profiles {
         if let Some(spec) = spec_for(profile.kind) {
-            profile.install_paths = discover_paths(spec, host);
+            profile.install_paths = discover_paths(spec, host, &uninstall_entries);
             profile.installed = !profile.install_paths.is_empty();
             let (configured, via) = check_configured(spec, profile, proxy_port, host);
             profile.configured = configured;
@@ -1912,13 +2076,29 @@ fn acquire_shared_env_vars(
     vars: &[(&str, &str)],
 ) -> Result<(), String> {
     let Some(bdir) = host.backup_dir() else {
+        let mut applied: Vec<(String, Option<String>)> = Vec::new();
         for &(name, val) in vars {
+            let prev = host.user_env_get(name);
             let eff = if name == "NO_PROXY" {
-                merge_no_proxy(host.user_env_get(name).as_deref())
+                merge_no_proxy(prev.as_deref())
             } else {
                 val.to_string()
             };
-            host.user_env_set(name, &eff)?;
+            if let Err(err) = host.user_env_set(name, &eff) {
+                for (written_name, written_prev) in applied.into_iter().rev() {
+                    match written_prev {
+                        Some(v) => {
+                            let _ = host.user_env_set(&written_name, &v);
+                        }
+                        None => {
+                            let _ = host.user_env_remove(&written_name);
+                        }
+                    }
+                    backup.shared_env_vars.retain(|v| v != &written_name);
+                }
+                return Err(err);
+            }
+            applied.push((name.to_string(), prev));
             if !backup.shared_env_vars.iter().any(|v| v == name) {
                 backup.shared_env_vars.push(name.to_string());
             }
@@ -1927,30 +2107,79 @@ fn acquire_shared_env_vars(
     };
 
     let mut leases = load_shared_leases(&bdir);
+    let mut applied_this_call: Vec<(String, bool, Option<String>)> = Vec::new();
+    let mut added_to_backup: Vec<String> = Vec::new();
     for &(name, val) in vars {
+        let existing_prev_value = leases.vars.get(name).and_then(|e| e.prev_value.clone());
+        let had_other_owners = leases
+            .vars
+            .get(name)
+            .is_some_and(|e| e.owners.iter().any(|o| o != slug));
+        let prev_before = if had_other_owners {
+            existing_prev_value
+        } else {
+            host.user_env_get(name)
+        };
         let entry = leases
             .vars
             .entry(name.to_string())
             .or_insert_with(|| SharedEnvLeaseEntry {
-                prev_value: host.user_env_get(name),
+                prev_value: prev_before.clone(),
                 owners: BTreeSet::new(),
             });
-        if entry.owners.is_empty() {
-            entry.prev_value = host.user_env_get(name);
+        if !had_other_owners {
+            entry.prev_value = prev_before.clone();
         }
-        entry.owners.insert(slug.to_string());
-
+        let was_already_owner = entry.owners.contains(slug);
         let effective = if name == "NO_PROXY" {
             merge_no_proxy(entry.prev_value.as_deref())
         } else {
             val.to_string()
         };
-        host.user_env_set(name, &effective)?;
+        if let Err(err) = host.user_env_set(name, &effective) {
+            for (written_name, was_first_owner, restore_val) in applied_this_call.into_iter().rev() {
+                if was_first_owner {
+                    match restore_val {
+                        Some(v) => {
+                            let _ = host.user_env_set(&written_name, &v);
+                        }
+                        None => {
+                            let _ = host.user_env_remove(&written_name);
+                        }
+                    }
+                }
+            }
+            for added in added_to_backup {
+                backup.shared_env_vars.retain(|v| v != &added);
+            }
+            return Err(err);
+        }
+        entry.owners.insert(slug.to_string());
+        applied_this_call.push((name.to_string(), !had_other_owners && !was_already_owner, prev_before));
         if !backup.shared_env_vars.iter().any(|v| v == name) {
             backup.shared_env_vars.push(name.to_string());
+            added_to_backup.push(name.to_string());
         }
     }
-    save_shared_leases(&bdir, &leases)
+    if let Err(err) = save_shared_leases(&bdir, &leases) {
+        for (written_name, was_first_owner, restore_val) in applied_this_call.into_iter().rev() {
+            if was_first_owner {
+                match restore_val {
+                    Some(v) => {
+                        let _ = host.user_env_set(&written_name, &v);
+                    }
+                    None => {
+                        let _ = host.user_env_remove(&written_name);
+                    }
+                }
+            }
+        }
+        for added in added_to_backup {
+            backup.shared_env_vars.retain(|v| v != &added);
+        }
+        return Err(err);
+    }
+    Ok(())
 }
 
 fn release_shared_env_vars(host: &dyn HostAdapter, slug: &str, vars: &[String]) -> Result<(), String> {
@@ -2181,14 +2410,17 @@ fn apply_vscode_settings_file(
     let merged_no_proxy = merge_vscode_no_proxy(root_map.get("http.noProxy"));
     root_map.insert("http.noProxy".to_string(), merged_no_proxy);
 
+    let mut had_terminal_env_object = false;
+    let mut prev_terminal_env_keys = HashMap::new();
     if !terminal_env_updates.is_empty() {
         let term_key = vscode_terminal_env_key();
-        prev_keys.insert(term_key.to_string(), root_map.get(term_key).cloned());
+        had_terminal_env_object = root_map.get(term_key).is_some_and(Value::is_object);
         let env_entry = root_map
             .entry(term_key.to_string())
             .or_insert_with(|| Value::Object(Map::new()));
         if let Some(env_map) = env_entry.as_object_mut() {
             for (k, v) in terminal_env_updates {
+                prev_terminal_env_keys.insert((*k).to_string(), env_map.get(*k).cloned());
                 env_map.insert((*k).to_string(), Value::String(v.clone()));
             }
         }
@@ -2216,6 +2448,8 @@ fn apply_vscode_settings_file(
         had_env_object: false,
         raw_snapshot_rel,
         prev_keys,
+        had_terminal_env_object,
+        prev_terminal_env_keys,
     })
 }
 
@@ -2243,6 +2477,8 @@ fn restore_vscode_settings_file(entry: &FileBackupEntry, backup_dir: Option<&Pat
         return Err(format!("{} 根节点不是 JSON 对象", path.display()));
     };
 
+    let term_key = vscode_terminal_env_key();
+
     // If we have a raw snapshot (e.g. JSONC with user comments) and non-managed keys were not altered,
     // restore the original bytes losslessly.
     if let (Some(bdir), Some(rel)) = (
@@ -2254,12 +2490,38 @@ fn restore_vscode_settings_file(entry: &FileBackupEntry, backup_dir: Option<&Pat
             let snap_str = String::from_utf8_lossy(&snap_bytes);
             if contains_jsonc_syntax(&snap_str) {
                 if let Ok(Value::Object(snap_map)) = parse_jsonc_value(&snap_str) {
-                    let managed: BTreeSet<&str> = entry.prev_keys.keys().map(String::as_str).collect();
+                    let mut managed: BTreeSet<&str> = entry.prev_keys.keys().map(String::as_str).collect();
+                    if !entry.prev_terminal_env_keys.is_empty() {
+                        managed.insert(term_key);
+                    }
                     let cur_other: HashMap<&String, &Value> =
                         cur_map.iter().filter(|(k, _)| !managed.contains(k.as_str())).collect();
                     let snap_other: HashMap<&String, &Value> =
                         snap_map.iter().filter(|(k, _)| !managed.contains(k.as_str())).collect();
-                    if cur_other == snap_other {
+                    let term_other_equal = if entry.prev_terminal_env_keys.is_empty() {
+                        true
+                    } else {
+                        let cur_term_other: HashMap<&String, &Value> = cur_map
+                            .get(term_key)
+                            .and_then(Value::as_object)
+                            .map(|m| {
+                                m.iter()
+                                    .filter(|(k, _)| !entry.prev_terminal_env_keys.contains_key(k.as_str()))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let snap_term_other: HashMap<&String, &Value> = snap_map
+                            .get(term_key)
+                            .and_then(Value::as_object)
+                            .map(|m| {
+                                m.iter()
+                                    .filter(|(k, _)| !entry.prev_terminal_env_keys.contains_key(k.as_str()))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        cur_term_other == snap_term_other
+                    };
+                    if cur_other == snap_other && term_other_equal {
                         write_atomic_secure(path, &snap_bytes)
                             .map_err(|e| format!("恢复 {} 失败: {e}", path.display()))?;
                         let _ = std::fs::remove_file(snap_path);
@@ -2277,6 +2539,23 @@ fn restore_vscode_settings_file(entry: &FileBackupEntry, backup_dir: Option<&Pat
             }
             None => {
                 cur_map.remove(k);
+            }
+        }
+    }
+    if !entry.prev_terminal_env_keys.is_empty() {
+        if let Some(term_map) = cur_map.get_mut(term_key).and_then(Value::as_object_mut) {
+            for (k, prev) in &entry.prev_terminal_env_keys {
+                match prev {
+                    Some(v) => {
+                        term_map.insert(k.clone(), v.clone());
+                    }
+                    None => {
+                        term_map.remove(k);
+                    }
+                }
+            }
+            if term_map.is_empty() && !entry.had_terminal_env_object {
+                cur_map.remove(term_key);
             }
         }
     }
@@ -2341,11 +2620,19 @@ fn fail_action(kind: HarnessKind, connected: bool, message: impl Into<String>) -
 /// Automatically configure a supported harness to route via `http://127.0.0.1:<port>`,
 /// preserving original settings in Hide-Go's backup folder.
 pub fn connect_harness(kind: HarnessKind, proxy_port: u16) -> HarnessActionResult {
+    connect_harness_with_config_path(kind, proxy_port, HideConfig::default_path())
+}
+
+pub fn connect_harness_with_config_path(
+    kind: HarnessKind,
+    proxy_port: u16,
+    config_path: Option<PathBuf>,
+) -> HarnessActionResult {
     connect_harness_with_deps(
         &RealHostAdapter,
         Arc::new(RealCaTrustAdapter),
         CaManager::default_ca_dir(),
-        HideConfig::default_path(),
+        config_path,
         kind,
         proxy_port,
     )
@@ -2476,6 +2763,24 @@ pub fn connect_harness_with_deps(
                 })
                 .map(str::to_string);
 
+            let has_proxy_env = [
+                "HTTPS_PROXY",
+                "HTTP_PROXY",
+                "ALL_PROXY",
+                "https_proxy",
+                "http_proxy",
+                "all_proxy",
+            ]
+            .iter()
+            .any(|k| {
+                root_map
+                    .get("env")
+                    .and_then(Value::as_object)
+                    .is_some_and(|m| m.contains_key(*k))
+                    || host.user_env_get(k).is_some()
+                    || host.process_env(k).is_some()
+            });
+
             if is_fresh_connect {
                 backup.had_file = had_file;
                 backup.had_env_object = had_env_object;
@@ -2487,7 +2792,9 @@ pub fn connect_harness_with_deps(
                     "ANTHROPIC_BASE_URL".to_string(),
                     prev_anthropic.clone().map(Value::String),
                 );
-                prev_keys.insert("NO_PROXY".to_string(), prev_no_proxy);
+                if has_proxy_env {
+                    prev_keys.insert("NO_PROXY".to_string(), prev_no_proxy);
+                }
 
                 let snap_rel = if let (Some(bdir), Some(raw)) = (&backup_dir, &raw_original) {
                     let rel = format!("snapshots/{slug}__0.raw");
@@ -2504,6 +2811,7 @@ pub fn connect_harness_with_deps(
                     had_env_object,
                     raw_snapshot_rel: snap_rel,
                     prev_keys,
+                    ..Default::default()
                 });
 
                 if let Some(prev) = effective_prev_anthropic {
@@ -2534,16 +2842,6 @@ pub fn connect_harness_with_deps(
             };
             env_map.insert("ANTHROPIC_BASE_URL".to_string(), Value::String(claude_url.clone()));
 
-            let has_proxy_env = [
-                "HTTPS_PROXY",
-                "HTTP_PROXY",
-                "ALL_PROXY",
-                "https_proxy",
-                "http_proxy",
-                "all_proxy",
-            ]
-            .iter()
-            .any(|k| env_map.contains_key(*k) || host.user_env_get(k).is_some() || host.process_env(k).is_some());
             if has_proxy_env {
                 let existing_np = env_map.get("NO_PROXY").and_then(Value::as_str).map(str::to_string);
                 env_map.insert(
@@ -2645,6 +2943,7 @@ pub fn connect_harness_with_deps(
                     had_env_object: false,
                     raw_snapshot_rel: snap_rel,
                     prev_keys,
+                    ..Default::default()
                 });
                 if let Some(up) = upstream_to_save {
                     match update_config_upstream(config_path.as_deref(), slug, &route_prefix, proxy_port, Some(up)) {
@@ -2701,20 +3000,23 @@ pub fn connect_harness_with_deps(
                 ("http.proxy", Value::String(proxy_url.clone())),
                 ("http.proxySupport", Value::String("override".to_string())),
             ];
-            for (idx, path) in targets.iter().enumerate() {
+            for path in &targets {
+                let is_tracked = backup.files.iter().any(|f| Path::new(&f.path) == path.as_path());
+                let should_snapshot = is_fresh_connect || !is_tracked;
+                let snap_idx = backup.files.len();
                 let entry = match apply_vscode_settings_file(
                     path,
                     slug,
-                    idx,
+                    snap_idx,
                     backup_dir.as_deref(),
-                    is_fresh_connect,
+                    should_snapshot,
                     &updates,
                     &terminal_env_updates,
                 ) {
                     Ok(e) => e,
                     Err(e) => return fail_with_rollback(&backup, e),
                 };
-                if is_fresh_connect {
+                if should_snapshot {
                     backup.files.push(entry);
                 }
                 targets_summary.push(path.to_string_lossy().into_owned());
@@ -2782,20 +3084,23 @@ pub fn connect_harness_with_deps(
                 ("http.proxy", Value::String(proxy_url.clone())),
                 ("http.proxySupport", Value::String("override".to_string())),
             ];
-            for (idx, path) in targets.iter().enumerate() {
+            for path in &targets {
+                let is_tracked = backup.files.iter().any(|f| Path::new(&f.path) == path.as_path());
+                let should_snapshot = is_fresh_connect || !is_tracked;
+                let snap_idx = backup.files.len();
                 let entry = match apply_vscode_settings_file(
                     path,
                     slug,
-                    idx,
+                    snap_idx,
                     backup_dir.as_deref(),
-                    is_fresh_connect,
+                    should_snapshot,
                     &updates,
                     &terminal_env_updates,
                 ) {
                     Ok(e) => e,
                     Err(e) => return fail_with_rollback(&backup, e),
                 };
-                if is_fresh_connect {
+                if should_snapshot {
                     backup.files.push(entry);
                 }
                 targets_summary.push(path.to_string_lossy().into_owned());
@@ -2821,19 +3126,25 @@ pub fn connect_harness_with_deps(
                 ("http.proxySupport", Value::String("override".to_string())),
                 ("cursor.general.disableHttp2", Value::Bool(true)),
             ];
+            let is_tracked = backup
+                .files
+                .iter()
+                .any(|f| Path::new(&f.path) == settings_path.as_path());
+            let should_snapshot = is_fresh_connect || !is_tracked;
+            let snap_idx = backup.files.len();
             let entry = match apply_vscode_settings_file(
                 &settings_path,
                 slug,
-                0,
+                snap_idx,
                 backup_dir.as_deref(),
-                is_fresh_connect,
+                should_snapshot,
                 &updates,
                 &terminal_env_updates,
             ) {
                 Ok(e) => e,
                 Err(e) => return fail_with_rollback(&backup, e),
             };
-            if is_fresh_connect {
+            if should_snapshot {
                 backup.files.push(entry);
             }
             targets_summary.push(settings_path.to_string_lossy().into_owned());
@@ -2943,6 +3254,7 @@ pub fn connect_harness_with_deps(
                     had_env_object: had_providers,
                     raw_snapshot_rel: snap_rel,
                     prev_keys,
+                    ..Default::default()
                 });
 
                 for &(provider_key, ref prev_url_opt) in &prev_urls {
@@ -3134,7 +3446,11 @@ fn apply_shared_proxy_and_ca_leases(
 
 /// Disconnect a harness and restore its backed-up original settings/environment variable.
 pub fn disconnect_harness(kind: HarnessKind) -> HarnessActionResult {
-    disconnect_harness_with_deps(&RealHostAdapter, HideConfig::default_path(), kind)
+    disconnect_harness_with_config_path(kind, HideConfig::default_path())
+}
+
+pub fn disconnect_harness_with_config_path(kind: HarnessKind, config_path: Option<PathBuf>) -> HarnessActionResult {
+    disconnect_harness_with_deps(&RealHostAdapter, config_path, kind)
 }
 
 pub fn disconnect_harness_with(host: &dyn HostAdapter, kind: HarnessKind) -> HarnessActionResult {
@@ -3184,8 +3500,18 @@ pub fn disconnect_harness_with_deps(
                 backup_path: None,
             };
         }
+        Some(BackupLoadState::Missing) | None => {
+            scrub_hidego_artifacts_on_corrupt_backup(host, config_path.as_deref(), kind);
+            return HarnessActionResult {
+                kind,
+                ok: true,
+                connected: false,
+                message: format!("已清理 {} 的本地代理配置", kind.display_name()),
+                changed_target: None,
+                backup_path: None,
+            };
+        }
         Some(BackupLoadState::Loaded(b)) => *b,
-        _ => HarnessBackup::default(),
     };
 
     match kind {
@@ -3218,44 +3544,93 @@ pub fn disconnect_harness_with_deps(
                 let Some(root_map) = root.as_object_mut() else {
                     return fail_keep("Claude settings.json 根节点不是 JSON 对象".to_string());
                 };
-                if let Some(env_val) = root_map.get_mut("env") {
-                    let Some(env_map) = env_val.as_object_mut() else {
-                        return fail_keep("Claude settings.json 中的 env 字段不是对象".to_string());
-                    };
-                    let prev_anthropic = file_entry
-                        .and_then(|f| f.prev_keys.get("ANTHROPIC_BASE_URL"))
-                        .and_then(|v| v.as_ref())
-                        .and_then(Value::as_str)
-                        .map(str::to_string)
-                        .or_else(|| backup.prev_value.clone());
-                    match prev_anthropic {
-                        Some(prev) => {
-                            env_map.insert("ANTHROPIC_BASE_URL".to_string(), Value::String(prev));
-                        }
-                        None => {
-                            env_map.remove("ANTHROPIC_BASE_URL");
-                        }
-                    }
-                    if let Some(prev_np) = file_entry.and_then(|f| f.prev_keys.get("NO_PROXY")) {
-                        match prev_np {
-                            Some(v) => {
-                                env_map.insert("NO_PROXY".to_string(), v.clone());
+                let mut restored_raw_snapshot = false;
+                if let (Some(bdir), Some(rel)) = (
+                    &backup_dir,
+                    file_entry
+                        .and_then(|f| f.raw_snapshot_rel.as_deref())
+                        .filter(|r| is_valid_snapshot_rel(r)),
+                ) {
+                    let snap_path = bdir.join(rel);
+                    if let Ok(snap_bytes) = std::fs::read(&snap_path) {
+                        let snap_str = String::from_utf8_lossy(&snap_bytes);
+                        if contains_jsonc_syntax(&snap_str) {
+                            if let Ok(Value::Object(snap_map)) = parse_jsonc_value(&snap_str) {
+                                let managed_env_keys: BTreeSet<&str> = file_entry
+                                    .map(|f| f.prev_keys.keys().map(String::as_str).collect())
+                                    .unwrap_or_else(|| BTreeSet::from(["ANTHROPIC_BASE_URL"]));
+                                let cur_top_other: HashMap<&String, &Value> =
+                                    root_map.iter().filter(|(k, _)| k.as_str() != "env").collect();
+                                let snap_top_other: HashMap<&String, &Value> =
+                                    snap_map.iter().filter(|(k, _)| k.as_str() != "env").collect();
+                                let cur_env_other: HashMap<&String, &Value> = root_map
+                                    .get("env")
+                                    .and_then(Value::as_object)
+                                    .map(|m| {
+                                        m.iter()
+                                            .filter(|(k, _)| !managed_env_keys.contains(k.as_str()))
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                let snap_env_other: HashMap<&String, &Value> = snap_map
+                                    .get("env")
+                                    .and_then(Value::as_object)
+                                    .map(|m| {
+                                        m.iter()
+                                            .filter(|(k, _)| !managed_env_keys.contains(k.as_str()))
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
+                                if cur_top_other == snap_top_other && cur_env_other == snap_env_other {
+                                    if let Err(e) = write_atomic_secure(&settings_path, &snap_bytes) {
+                                        return fail_keep(format!("恢复 {} 失败: {e}", settings_path.display()));
+                                    }
+                                    restored_raw_snapshot = true;
+                                }
                             }
-                            None => {
-                                env_map.remove("NO_PROXY");
-                            }
                         }
-                    }
-                    if env_map.is_empty() && !backup.had_env_object {
-                        root_map.remove("env");
                     }
                 }
-                let pretty = match serde_json::to_string_pretty(&root) {
-                    Ok(p) => p,
-                    Err(e) => return fail_keep(format!("序列化 Claude settings.json 失败: {e}")),
-                };
-                if let Err(e) = write_atomic_secure(&settings_path, format!("{pretty}\n").as_bytes()) {
-                    return fail_keep(format!("写入 {} 失败: {e}", settings_path.display()));
+                if !restored_raw_snapshot {
+                    if let Some(env_val) = root_map.get_mut("env") {
+                        let Some(env_map) = env_val.as_object_mut() else {
+                            return fail_keep("Claude settings.json 中的 env 字段不是对象".to_string());
+                        };
+                        let prev_anthropic = file_entry
+                            .and_then(|f| f.prev_keys.get("ANTHROPIC_BASE_URL"))
+                            .and_then(|v| v.as_ref())
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                            .or_else(|| backup.prev_value.clone());
+                        match prev_anthropic {
+                            Some(prev) => {
+                                env_map.insert("ANTHROPIC_BASE_URL".to_string(), Value::String(prev));
+                            }
+                            None => {
+                                env_map.remove("ANTHROPIC_BASE_URL");
+                            }
+                        }
+                        if let Some(prev_np) = file_entry.and_then(|f| f.prev_keys.get("NO_PROXY")) {
+                            match prev_np {
+                                Some(v) => {
+                                    env_map.insert("NO_PROXY".to_string(), v.clone());
+                                }
+                                None => {
+                                    env_map.remove("NO_PROXY");
+                                }
+                            }
+                        }
+                        if env_map.is_empty() && !backup.had_env_object {
+                            root_map.remove("env");
+                        }
+                    }
+                    let pretty = match serde_json::to_string_pretty(&root) {
+                        Ok(p) => p,
+                        Err(e) => return fail_keep(format!("序列化 Claude settings.json 失败: {e}")),
+                    };
+                    if let Err(e) = write_atomic_secure(&settings_path, format!("{pretty}\n").as_bytes()) {
+                        return fail_keep(format!("写入 {} 失败: {e}", settings_path.display()));
+                    }
                 }
             }
             if let (Some(bdir), Some(rel)) = (
@@ -3336,63 +3711,69 @@ fn restore_codex_file_from_entry(entry: &FileBackupEntry, backup_dir: Option<&Pa
         return Ok(());
     }
 
-    if let (Some(bdir), Some(rel)) = (
+    let provider = entry
+        .prev_keys
+        .get("toml_provider")
+        .and_then(|v| v.as_ref())
+        .and_then(Value::as_str);
+    let key = entry
+        .prev_keys
+        .get("toml_key")
+        .and_then(|v| v.as_ref())
+        .and_then(Value::as_str)
+        .unwrap_or(if provider.is_some() {
+            "base_url"
+        } else {
+            "openai_base_url"
+        });
+    let written_url = entry
+        .prev_keys
+        .get("toml_written_url")
+        .and_then(|v| v.as_ref())
+        .and_then(Value::as_str);
+    let section: Vec<&str> = match provider {
+        Some(p) => vec!["model_providers", p],
+        None => Vec::new(),
+    };
+    let current_raw = std::fs::read_to_string(toml_path).unwrap_or_default();
+
+    let snap_path_opt = match (
         backup_dir,
         entry.raw_snapshot_rel.as_deref().filter(|r| is_valid_snapshot_rel(r)),
     ) {
-        let snap_path = bdir.join(rel);
-        if snap_path.exists() {
-            let snap_bytes = std::fs::read(&snap_path).map_err(|e| format!("读取备份快照失败: {e}"))?;
-            let snap_str = String::from_utf8_lossy(&snap_bytes);
-            let current_raw = std::fs::read_to_string(toml_path).unwrap_or_default();
-            let provider = entry
-                .prev_keys
-                .get("toml_provider")
-                .and_then(|v| v.as_ref())
-                .and_then(Value::as_str);
-            let key = entry
-                .prev_keys
-                .get("toml_key")
-                .and_then(|v| v.as_ref())
-                .and_then(Value::as_str)
-                .unwrap_or(if provider.is_some() {
-                    "base_url"
-                } else {
-                    "openai_base_url"
-                });
-            let written_url = entry
-                .prev_keys
-                .get("toml_written_url")
-                .and_then(|v| v.as_ref())
-                .and_then(Value::as_str);
+        (Some(bdir), Some(rel)) => Some(bdir.join(rel)),
+        _ => None,
+    };
 
-            let section: Vec<&str> = match provider {
-                Some(p) => vec!["model_providers", p],
-                None => Vec::new(),
-            };
+    if let Some(snap_path) = snap_path_opt.as_ref().filter(|p| p.exists()) {
+        let snap_bytes = std::fs::read(snap_path).map_err(|e| format!("读取备份快照失败: {e}"))?;
+        let snap_str = String::from_utf8_lossy(&snap_bytes);
+        let untouched_outside_managed =
+            written_url.is_some_and(|w| set_toml_string_key(&snap_str, &section, key, w) == current_raw);
 
-            let untouched_outside_managed =
-                written_url.is_some_and(|w| set_toml_string_key(&snap_str, &section, key, w) == current_raw);
-
-            if untouched_outside_managed || current_raw.is_empty() {
-                write_atomic_secure(toml_path, &snap_bytes)
-                    .map_err(|e| format!("恢复 {} 失败: {e}", toml_path.display()))?;
-            } else {
-                let prev_url = entry
-                    .prev_keys
-                    .get("toml_prev_url")
-                    .and_then(|v| v.as_ref())
-                    .and_then(Value::as_str);
-                let restored = match prev_url {
-                    Some(prev) => set_toml_string_key(&current_raw, &section, key, prev),
-                    None => remove_toml_key(&current_raw, &section, key),
-                };
-                write_atomic_secure(toml_path, restored.as_bytes())
-                    .map_err(|e| format!("外科恢复 {} 失败: {e}", toml_path.display()))?;
-            }
+        if untouched_outside_managed || current_raw.is_empty() {
+            write_atomic_secure(toml_path, &snap_bytes)
+                .map_err(|e| format!("恢复 {} 失败: {e}", toml_path.display()))?;
             let _ = std::fs::remove_file(snap_path);
             return Ok(());
         }
+    }
+
+    if toml_path.exists() {
+        let prev_url = entry
+            .prev_keys
+            .get("toml_prev_url")
+            .and_then(|v| v.as_ref())
+            .and_then(Value::as_str);
+        let restored = match prev_url {
+            Some(prev) => set_toml_string_key(&current_raw, &section, key, prev),
+            None => remove_toml_key(&current_raw, &section, key),
+        };
+        write_atomic_secure(toml_path, restored.as_bytes())
+            .map_err(|e| format!("外科恢复 {} 失败: {e}", toml_path.display()))?;
+    }
+    if let Some(snap_path) = snap_path_opt {
+        let _ = std::fs::remove_file(snap_path);
     }
     Ok(())
 }
@@ -3420,6 +3801,44 @@ fn restore_pi_models_file(entry: &FileBackupEntry, backup_dir: Option<&Path>) ->
     let Some(root_map) = root.as_object_mut() else {
         return Err(format!("{} 根节点不是 JSON 对象", path.display()));
     };
+
+    if let (Some(bdir), Some(rel)) = (
+        backup_dir,
+        entry.raw_snapshot_rel.as_deref().filter(|r| is_valid_snapshot_rel(r)),
+    ) {
+        let snap_path = bdir.join(rel);
+        if let Ok(snap_bytes) = std::fs::read(&snap_path) {
+            let snap_str = String::from_utf8_lossy(&snap_bytes);
+            if contains_jsonc_syntax(&snap_str) {
+                if let Ok(Value::Object(snap_map)) = parse_jsonc_value(&snap_str) {
+                    let managed_providers: BTreeSet<&str> = PI_MANAGED_PROVIDERS.iter().map(|(k, _)| *k).collect();
+                    let normalize_pi_non_managed = |obj: &Map<String, Value>| -> Map<String, Value> {
+                        let mut stripped = obj.clone();
+                        if let Some(provs) = stripped.get_mut("providers").and_then(Value::as_object_mut) {
+                            for &pk in &managed_providers {
+                                if let Some(pm) = provs.get_mut(pk).and_then(Value::as_object_mut) {
+                                    pm.remove("baseUrl");
+                                    if pm.is_empty() {
+                                        provs.remove(pk);
+                                    }
+                                }
+                            }
+                            if provs.is_empty() {
+                                stripped.remove("providers");
+                            }
+                        }
+                        stripped
+                    };
+                    if normalize_pi_non_managed(root_map) == normalize_pi_non_managed(&snap_map) {
+                        write_atomic_secure(path, &snap_bytes)
+                            .map_err(|e| format!("恢复 {} 失败: {e}", path.display()))?;
+                        let _ = std::fs::remove_file(snap_path);
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
 
     let had_providers = entry
         .prev_keys
@@ -3621,8 +4040,14 @@ fn scrub_hidego_artifacts_on_corrupt_backup(host: &dyn HostAdapter, config_path:
             }
         }
         HarnessKind::Zcode => {
-            for var in ["ZCODE_HTTP_PROXY", "ZCODE_NO_PROXY", "ZCODE_AGENT_CA_CERT"] {
-                let _ = host.user_env_remove(var);
+            let zcode_points_local = host
+                .user_env_get("ZCODE_HTTP_PROXY")
+                .as_deref()
+                .is_some_and(|u| looks_like_hidego_local_url(u, None));
+            if zcode_points_local {
+                for var in ["ZCODE_HTTP_PROXY", "ZCODE_NO_PROXY", "ZCODE_AGENT_CA_CERT"] {
+                    let _ = host.user_env_remove(var);
+                }
             }
         }
         HarnessKind::GrokBuild => {
@@ -3631,7 +4056,13 @@ fn scrub_hidego_artifacts_on_corrupt_backup(host: &dyn HostAdapter, config_path:
                 "GROK_CLI_CHAT_PROXY_BASE_URL",
                 "GROK_CLI_BASE_URL",
             ] {
-                let _ = host.user_env_remove(var);
+                if host
+                    .user_env_get(var)
+                    .as_deref()
+                    .is_some_and(|u| looks_like_hidego_local_url(u, Some("/grok-build")))
+                {
+                    let _ = host.user_env_remove(var);
+                }
             }
         }
         HarnessKind::Pi => {
@@ -3699,11 +4130,18 @@ fn scrub_hidego_artifacts_on_corrupt_backup(host: &dyn HostAdapter, config_path:
 
 /// Automatically connect every installed harness that supports automatic configuration.
 pub fn connect_all_detected(proxy_port: u16) -> Vec<HarnessActionResult> {
+    connect_all_detected_with_config_path(proxy_port, HideConfig::default_path())
+}
+
+pub fn connect_all_detected_with_config_path(
+    proxy_port: u16,
+    config_path: Option<PathBuf>,
+) -> Vec<HarnessActionResult> {
     connect_all_detected_with_deps(
         &RealHostAdapter,
         Arc::new(RealCaTrustAdapter),
         CaManager::default_ca_dir(),
-        HideConfig::default_path(),
+        config_path,
         proxy_port,
     )
 }

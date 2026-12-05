@@ -379,7 +379,7 @@ pub fn get_all_harness_profiles(proxy_port: u16) -> Vec<HarnessProfile> {
 /// Model-inference endpoints. Requests to these are always forwarded upstream, never
 /// answered locally, whatever their body contains.
 pub fn is_inference_endpoint(path: &str) -> bool {
-    let p = path.to_ascii_lowercase();
+    let p = path.split('?').next().unwrap_or(path).to_ascii_lowercase();
     [
         "/v1/messages",
         "/chat/completions",
@@ -395,7 +395,7 @@ pub fn is_inference_endpoint(path: &str) -> bool {
 }
 
 /// Inspects the URL route prefix, User-Agent, and trained `RequestClassifier` output to
-/// determine `(HarnessKind, TrafficCategory)` without duplicating keyword allow/deny lists.
+/// determine `(HarnessKind, TrafficCategory)`.
 pub fn detect_harness_and_category(path: &str, user_agent: Option<&str>, body: &str) -> (HarnessKind, TrafficCategory) {
     let first_seg = path
         .split('?')
