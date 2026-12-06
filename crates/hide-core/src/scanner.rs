@@ -901,7 +901,7 @@ pub fn is_non_secret_quoted_literal(raw: &str) -> bool {
     }
     // UI validation / error messages containing explicit UI phrasing.
     let has_ws_or_cjk = trimmed.chars().any(|c| c.is_whitespace() || !c.is_ascii());
-    if has_ws_or_cjk
+    has_ws_or_cjk
         && [
             "must be",
             "is required",
@@ -927,10 +927,6 @@ pub fn is_non_secret_quoted_literal(raw: &str) -> bool {
         ]
         .iter()
         .any(|phrase| lower.contains(phrase))
-    {
-        return true;
-    }
-    false
 }
 
 fn is_non_secret_env_token(raw: &str, is_quoted: bool) -> bool {

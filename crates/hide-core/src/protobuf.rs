@@ -345,7 +345,7 @@ fn is_all_hide_pb_metadata(s: &str, cfg: &HideConfig) -> bool {
     ) {
         return true;
     }
-    if !trimmed.contains(char::is_whitespace)
+    !trimmed.contains(char::is_whitespace)
         && (trimmed.starts_with("projects/")
             || trimmed.starts_with("models/")
             || trimmed.starts_with("locations/")
@@ -356,10 +356,6 @@ fn is_all_hide_pb_metadata(s: &str, cfg: &HideConfig) -> bool {
             || trimmed.starts_with("o1-")
             || trimmed.starts_with("o3-")
             || trimmed.starts_with("o4-"))
-    {
-        return true;
-    }
-    false
 }
 
 fn append_preview(acc: &mut String, text: &str) {

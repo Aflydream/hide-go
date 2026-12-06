@@ -708,10 +708,7 @@ fn is_safe_query_scalar(val: &str) -> bool {
     if val.bytes().filter(|&b| b == b'.').count() == 3 && val.split('.').all(|p| p.parse::<u8>().is_ok()) {
         return false;
     }
-    if val.len() >= 16 && crate::classifier::shannon_entropy_bits(val.as_bytes()) >= 3.5 {
-        return false;
-    }
-    true
+    !(val.len() >= 16 && crate::classifier::shannon_entropy_bits(val.as_bytes()) >= 3.5)
 }
 
 /// Format a synthetic database or authenticated service URL while preserving scheme, credential
