@@ -125,6 +125,7 @@ pub fn compost_magnolia_canopy(
 | **Grok Build** | `/grok-build` + 选择性 HTTPS MITM（需安装信任根证书） | 托管环境脚本（`GROK_XAI_API_BASE_URL` / `GROK_CLI_CHAT_PROXY_BASE_URL` / `HTTPS_PROXY`） | 构建源码打包传输、构建报错日志中的内网地址 |
 | **Antigravity** | 选择性 HTTPS MITM + gRPC/Protobuf + 可逆系统代理链（需安装信任根证书） | 可逆系统代理链（自动串接现有代理，退出/断开自动恢复）+ `Antigravity` `User/settings.json` + 托管环境脚本 | 多步规划与子智能体源码上传、gRPC/Protobuf 及 Gemini REST 载荷 |
 | **Pi** | 多提供商 Base URL 反代（`/pi/<provider>`）+ 选择性 HTTPS MITM | `~/.pi/agent/models.json`（支持 `PI_CODING_AGENT_DIR`，保留原有自定义上游）+ 托管环境脚本 | 多提供商代理对话、工具调用输出与工程代码文件 |
+| **OpenKodo** | `/openkodo` Base URL 反代 + 选择性 HTTPS MITM（`api.openkodo.dev`） | `~/.config/opencode/opencode.json`（更新 `provider.openkodo.options.baseURL`，保留原有上游串联）+ 托管代理与根证书环境变量 | OpenKodo 代理对话、`ok_live_` API 密钥与工具调用输出 |
 
 <details>
 <summary><b>📋 点击展开：命令行一键接入示例（Bash / PowerShell）</b></summary>

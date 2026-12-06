@@ -4,9 +4,10 @@
 
 All notable changes to Hide-Go are documented in this file.
 
-## [0.5.0] - 2026-12-05
+## [0.5.0] - 2026-12-06
 
 ### Added
+- **OpenKodo** (`OpenKodo/openkodo`) integration with automatic detection (desktop installation, CLI binaries, and `provider.openkodo` in `opencode.json`), `/openkodo` reverse-proxy routing (`api.openkodo.dev`), `ok_live_` API key detection with format-preserving `ok_test_` placeholders, reversible `opencode.json` + proxy/CA setup, and peer-relay drift checks
 - Direct-mode provider switch sync and configuration drift detection (`HarnessConfigDrift`) for CC Switch and Magpie, with a one-click reconnect banner and direct drift callout in the console
 - Structural SQLite and WAL privacy-filter inspection for peer gateways, peer self-probe forwarding, and downstream redaction placeholder detection
 - WebSocket upgrade support on reverse-proxy routes alongside `CONNECT` and MITM tunnels
@@ -25,6 +26,7 @@ All notable changes to Hide-Go are documented in this file.
 - Fix SSE truncation validation, cross-chunk boundaries, scope isolation for Braille ciphers and vault caches, reasoning block coverage, and key-prefix alignment
 - Harden installer path checks, bootstrap token persistence, DLL loading, WebSocket header limits, update checksum verification, Windows registry reads, config rollback, CA initialization serialization, and user proxy environment preservation
 - Fix concurrent config save races and refresh console config state after harness upstream updates
+- Resolve Windows Start Menu Programs and Startup directories via `SHGetKnownFolderPath` (`FOLDERID_Programs` / `FOLDERID_Startup`), and restore Linux socket inode-to-PID resolution and conditional import gating
 
 ## [0.4.1] - 2026-11-28
 

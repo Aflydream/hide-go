@@ -125,6 +125,7 @@ Hide-Go scans your machine for installed AI coding tools (`PATH` binaries, stand
 | **Grok Build** | `/grok-build` + selective HTTPS MITM (requires Root CA trust) | Managed env script (`GROK_XAI_API_BASE_URL`, `GROK_CLI_CHAT_PROXY_BASE_URL`, `HTTPS_PROXY`) | Build context bundles, internal hostnames in compiler logs |
 | **Antigravity** | Selective HTTPS MITM + gRPC/Protobuf + reversible system proxy chain (requires Root CA trust) | Reversible Windows system proxy chain (chains existing proxy & restores on exit) + `Antigravity` `User/settings.json` + managed env script | Multi-step sub-agent workspace files, gRPC/Protobuf & Gemini REST prompts |
 | **Pi** | Multi-provider Base URL reverse proxy (`/pi/<provider>`) + selective HTTPS MITM | `~/.pi/agent/models.json` (`PI_CODING_AGENT_DIR` respected, chains custom provider upstreams) + managed env script | Multi-provider coding agent prompts, tool outputs, and repository files |
+| **OpenKodo** | `/openkodo` Base URL reverse proxy + selective HTTPS MITM (`api.openkodo.dev`) | `~/.config/opencode/opencode.json` (`provider.openkodo.options.baseURL`, chains custom upstreams) + managed proxy/CA env | OpenKodo chat/agent prompts, `ok_live_` API keys, and repository tool outputs |
 
 <details>
 <summary><b>📋 One-line environment setup (Bash / Zsh / PowerShell)</b></summary>

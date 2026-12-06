@@ -4,9 +4,10 @@
 
 本文件记录 Hide-Go 各版本的主要变更。
 
-## [0.5.0] - 2026-12-05
+## [0.5.0] - 2026-12-06
 
 ### 新增
+- 支持 **OpenKodo**（`OpenKodo/openkodo`）：自动检测桌面端安装、CLI 可执行文件与 `opencode.json` 中的 `provider.openkodo` 配置，提供 `/openkodo` 反向代理路由（`api.openkodo.dev`）、`ok_live_` API Key 识别与 `ok_test_` 同格式占位符、可逆 `opencode.json` 与代理/CA 接入及同机中转漂移检测
 - 支持 CC Switch 与 Magpie 直连模式供应商切换同步及配置漂移检测（`HarnessConfigDrift`），控制台提供一键重连横幅与直连漂移提示
 - 支持结构化读取同机代理的 SQLite / WAL 隐私过滤配置，转发对端自探活请求并识别下游脱敏占位符
 - 反向代理路由支持 WebSocket 协议升级（覆盖直连与 MITM 隧道之外的本地反代路径）
@@ -25,6 +26,7 @@
 - 修复 SSE 截断校验、跨分片边界处理、盲文密文与密钥库缓存作用域隔离、推理块覆盖及密钥前缀对齐问题
 - 加固安装路径校验、引导令牌持久化、DLL 加载安全、WebSocket 请求头上限、更新包校验和验证、Windows 注册表读取、配置回滚、CA 初始化串行化与用户代理环境变量保留
 - 修复并发保存配置竞态，并在客户端上游更新后同步刷新控制台配置状态
+- 通过 `SHGetKnownFolderPath`（`FOLDERID_Programs` / `FOLDERID_Startup`）解析 Windows 开始菜单与启动目录，并修复 Linux 平台套接字 inode 到 PID 解析与条件编译导入
 
 ## [0.4.1] - 2026-11-28
 
