@@ -719,8 +719,8 @@ impl SystemOps for RealSystemOps {
                 }
             }
             if shortcuts.start_menu {
-                if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()).map(PathBuf::from) {
-                    let menu_dir = appdata.join("Microsoft/Windows/Start Menu/Programs/Hide-Go");
+                if let Some(programs_dir) = windows_programs_dir() {
+                    let menu_dir = programs_dir.join("Hide-Go");
                     let app_lnk = menu_dir.join("Hide-Go.lnk");
                     create_windows_shortcut(&app_lnk, desktop_bin, "", install_dir, &icon, app_desc, false)?;
                     created.push(app_lnk.to_string_lossy().into_owned());
@@ -980,10 +980,7 @@ fn windows_system_powershell() -> PathBuf {
 
 #[cfg(windows)]
 fn windows_startup_shortcut_path() -> Option<PathBuf> {
-    std::env::var_os("APPDATA")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .map(|appdata| appdata.join("Microsoft/Windows/Start Menu/Programs/Startup/Hide-Go Daemon.lnk"))
+    windows_startup_dir().map(|startup| startup.join("Hide-Go Daemon.lnk"))
 }
 
 fn is_allowed_shortcut_path(p: &Path) -> bool {
@@ -1005,15 +1002,14 @@ fn is_allowed_shortcut_path(p: &Path) -> bool {
                 return true;
             }
         }
-        if let Some(appdata) = std::env::var_os("APPDATA").filter(|v| !v.is_empty()).map(PathBuf::from) {
-            let programs_hidego =
-                normalize_path_lexical(&appdata.join("Microsoft/Windows/Start Menu/Programs/Hide-Go"));
-            let startup_lnk = normalize_path_lexical(
-                &appdata.join("Microsoft/Windows/Start Menu/Programs/Startup/Hide-Go Daemon.lnk"),
-            );
+        if let Some(startup) = windows_startup_dir() {
+            let startup_lnk = normalize_path_lexical(&startup.join("Hide-Go Daemon.lnk"));
             if same_path(&norm, &startup_lnk) {
                 return true;
             }
+        }
+        if let Some(programs) = windows_programs_dir() {
+            let programs_hidego = normalize_path_lexical(&programs.join("Hide-Go"));
             if let Some(parent) = norm.parent() {
                 if same_path(parent, &programs_hidego) {
                     return true;
@@ -1253,17 +1249,44 @@ fn create_windows_shortcut(
 }
 
 #[cfg(windows)]
-fn windows_desktop_dir() -> Option<PathBuf> {
+fn windows_known_folder(folder_id: &windows::core::GUID) -> Option<PathBuf> {
     use windows::Win32::System::Com::CoTaskMemFree;
-    use windows::Win32::UI::Shell::{FOLDERID_Desktop, SHGetKnownFolderPath, KNOWN_FOLDER_FLAG};
+    use windows::Win32::UI::Shell::{SHGetKnownFolderPath, KNOWN_FOLDER_FLAG};
 
-    // SAFETY: queries `FOLDERID_Desktop` and frees the returned shell string via `CoTaskMemFree`.
+    // SAFETY: queries the specified known folder GUID and frees the returned shell string via `CoTaskMemFree`.
     unsafe {
-        let pwstr = SHGetKnownFolderPath(&FOLDERID_Desktop, KNOWN_FOLDER_FLAG(0), None).ok()?;
+        let pwstr = SHGetKnownFolderPath(folder_id, KNOWN_FOLDER_FLAG(0), None).ok()?;
         let path = pwstr.to_string().ok().filter(|s| !s.is_empty()).map(PathBuf::from);
         CoTaskMemFree(Some(pwstr.0 as *const _));
         path
     }
+}
+
+#[cfg(windows)]
+fn windows_desktop_dir() -> Option<PathBuf> {
+    windows_known_folder(&windows::Win32::UI::Shell::FOLDERID_Desktop)
+}
+
+#[cfg(windows)]
+fn windows_programs_dir() -> Option<PathBuf> {
+    windows_known_folder(&windows::Win32::UI::Shell::FOLDERID_Programs).or_else(|| {
+        std::env::var_os("APPDATA")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .map(|appdata| {
+                appdata
+                    .join("Microsoft")
+                    .join("Windows")
+                    .join("Start Menu")
+                    .join("Programs")
+            })
+    })
+}
+
+#[cfg(windows)]
+fn windows_startup_dir() -> Option<PathBuf> {
+    windows_known_folder(&windows::Win32::UI::Shell::FOLDERID_Startup)
+        .or_else(|| windows_programs_dir().map(|p| p.join("Startup")))
 }
 
 #[cfg(not(windows))]
