@@ -1039,6 +1039,8 @@ fn format_api_key_token(raw_val: &str, digest: &[u8; 32]) -> String {
         format!("AKID{}", encode_from_digest(digest, 32, BASE62, b"tc"))
     } else if raw_val.starts_with("xai-") {
         format!("xai-{}", encode_from_digest(digest, 28, BASE62, b"xa"))
+    } else if raw_val.starts_with("ok_live_") {
+        format!("ok_test_{}", encode_from_digest(digest, 24, BASE62, b"ok"))
     } else if raw_val.starts_with("eyJ") {
         format_jwt_token(raw_val, digest)
     } else if raw_val.starts_with("https://hooks.slack.com/") {
@@ -1609,5 +1611,21 @@ mod tests {
             format!("connect to {masked_host}")
         );
         assert_eq!(m.reseal("notify alice@acme-ops.io"), format!("notify {masked_mail}"));
+    }
+
+    #[test]
+    fn openkodo_api_key_format_preserving_roundtrip() {
+        let cfg = HideConfig::default();
+        let vault = PrivacyVault::new();
+        let key = ["ok_live_", "9a8b7c6d5e4f3a2b1c0d9e8f"].concat();
+        let input = format!("OPENKODO_API_KEY={key}");
+        let res = SemanticDesensitizer::process(&input, &cfg, &vault);
+        assert!(!res.transformed_payload.contains(&key));
+        assert!(
+            res.transformed_payload.contains("ok_test_"),
+            "{}",
+            res.transformed_payload
+        );
+        assert_eq!(vault.restore_text(&res.transformed_payload).0, input);
     }
 }

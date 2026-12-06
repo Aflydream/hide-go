@@ -1,8 +1,11 @@
 use crate::ca::{CaManager, CaTrustAdapter, RealCaTrustAdapter};
 use crate::config::{HarnessKind, HideConfig};
 use crate::harness::{get_all_harness_profiles, AutoConnectMode, HarnessProfile};
+#[cfg(windows)]
 use once_cell::sync::Lazy;
-use parking_lot::{Mutex, RwLock};
+use parking_lot::Mutex;
+#[cfg(windows)]
+use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 #[cfg(any(windows, test))]
@@ -371,6 +374,36 @@ const SPECS: &[HarnessSpec] = &[
         registry_keywords: &["pi coding agent"],
         requires_ca_trust: true,
     },
+    HarnessSpec {
+        kind: HarnessKind::OpenKodo,
+        binaries: &["openkodo", "openkodod"],
+        home_paths: &[
+            ".config/OpenKodo",
+            ".config/OpenKodo/openkodo-profile-index.json",
+            ".config/OpenKodo/openkodo-data.json",
+            "Library/Application Support/OpenKodo",
+            "Library/Application Support/OpenKodo/openkodo-profile-index.json",
+            "Library/Application Support/OpenKodo/openkodo-data.json",
+            ".local/bin/openkodo",
+            ".local/bin/openkodo.exe",
+        ],
+        appdata_paths: &[
+            "OpenKodo",
+            "OpenKodo/openkodo-profile-index.json",
+            "OpenKodo/openkodo-data.json",
+            "npm/openkodo.cmd",
+            "npm/openkodo",
+        ],
+        local_appdata_paths: &[
+            "Programs/OpenKodo/OpenKodo.exe",
+            "Programs/OpenKodo",
+            "Programs/openkodo/OpenKodo.exe",
+            "Programs/openkodo",
+        ],
+        mac_apps: &["/Applications/OpenKodo.app"],
+        registry_keywords: &["openkodo"],
+        requires_ca_trust: true,
+    },
 ];
 
 fn spec_for(kind: HarnessKind) -> Option<&'static HarnessSpec> {
@@ -387,6 +420,7 @@ pub fn harness_slug(kind: HarnessKind) -> &'static str {
         HarnessKind::Cursor => "cursor",
         HarnessKind::GrokBuild => "grok-build",
         HarnessKind::Pi => "pi",
+        HarnessKind::OpenKodo => "openkodo",
         HarnessKind::Generic => "generic",
     }
 }
@@ -401,6 +435,7 @@ pub fn parse_harness_slug(slug: &str) -> Option<HarnessKind> {
         "cursor" => Some(HarnessKind::Cursor),
         "grok-build" | "grok_build" | "grokbuild" => Some(HarnessKind::GrokBuild),
         "pi" | "pi-coding-agent" | "pi-agent" => Some(HarnessKind::Pi),
+        "openkodo" | "open-kodo" | "open_kodo" => Some(HarnessKind::OpenKodo),
         _ => None,
     }
 }
@@ -1153,6 +1188,13 @@ fn discover_paths(spec: &HarnessSpec, host: &dyn HostAdapter, uninstall_entries:
     }
     #[cfg(not(target_os = "macos"))]
     let _ = spec.mac_apps;
+    if spec.kind == HarnessKind::OpenKodo {
+        if let Some(opencode_path) = openkodo_opencode_config_path(host) {
+            if openkodo_opencode_has_provider(&opencode_path) {
+                found.insert(opencode_path.to_string_lossy().into_owned());
+            }
+        }
+    }
     found.into_iter().collect()
 }
 
@@ -1945,6 +1987,30 @@ fn zcode_v2_config_paths(host: &dyn HostAdapter) -> Option<(PathBuf, PathBuf)> {
     Some((v2.join("config.json"), v2.join("provider_config.json")))
 }
 
+fn openkodo_opencode_config_path(host: &dyn HostAdapter) -> Option<PathBuf> {
+    let xdg = host
+        .process_env("XDG_CONFIG_HOME")
+        .or_else(|| host.user_env_get("XDG_CONFIG_HOME"))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let base = if let Some(dir) = xdg {
+        expand_home_dir(host, &dir)
+    } else {
+        host.home_dir()?.join(".config")
+    };
+    Some(base.join("opencode").join("opencode.json"))
+}
+
+fn openkodo_opencode_has_provider(path: &Path) -> bool {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(val) = parse_jsonc_value(&raw) else {
+        return false;
+    };
+    val.pointer("/provider/openkodo").and_then(Value::as_object).is_some()
+}
+
 fn qoder_settings_candidates(host: &dyn HostAdapter) -> Vec<PathBuf> {
     let mut out = Vec::new();
     if let Some(appdata) = host.appdata_dir() {
@@ -2249,12 +2315,44 @@ fn check_configured(
                 }
             }
         }
+        HarnessKind::OpenKodo => {
+            let mut found_external_loopback = false;
+            if let Some(opencode_path) = openkodo_opencode_config_path(host) {
+                if let Ok(raw) = std::fs::read_to_string(&opencode_path) {
+                    if let Ok(val) = parse_jsonc_value(&raw) {
+                        if let Some(url) = val
+                            .pointer("/provider/openkodo/options/baseURL")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|u| !u.is_empty())
+                        {
+                            if points_to_local_gateway(url, "/openkodo", proxy_port) {
+                                return (true, Some(opencode_path.to_string_lossy().into_owned()));
+                            }
+                            if !is_local_inference_provider("openkodo", url)
+                                && extract_local_port_from_url(url).is_some()
+                            {
+                                found_external_loopback = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if found_external_loopback {
+                return (false, None);
+            }
+            if backup_file_path(host, HarnessKind::OpenKodo).is_some_and(|p| p.exists()) {
+                if let Some(via) = check_env_either(host, "HTTPS_PROXY", "", proxy_port) {
+                    return (true, Some(via));
+                }
+            }
+        }
         HarnessKind::Generic => {}
     }
     (false, None)
 }
 
-/// Detect all 8 harnesses against the real local machine and live gateway telemetry.
+/// Detect all supported harnesses against the real local machine and live gateway telemetry.
 pub fn detect_all_harness_profiles(
     proxy_port: u16,
     live_stats: &HashMap<HarnessKind, (u64, String)>,
@@ -4128,6 +4226,52 @@ pub fn connect_harness_with_deps(
             }
             targets_summary.push("Managed Env (HTTPS_PROXY, NODE_USE_ENV_PROXY, NODE_EXTRA_CA_CERTS)".to_string());
         }
+        HarnessKind::OpenKodo => {
+            if let Some(opencode_path) = openkodo_opencode_config_path(host) {
+                if opencode_path.is_file() {
+                    let snap_idx = backup.files.len();
+                    match apply_openkodo_opencode_file(
+                        &opencode_path,
+                        slug,
+                        snap_idx,
+                        backup_dir.as_deref(),
+                        true,
+                        &proxy_url,
+                        proxy_port,
+                    ) {
+                        Ok(Some((entry, upstream_base))) => {
+                            upsert_backup_file_entry(&mut backup.files, entry);
+                            if let Some(up) = upstream_base {
+                                if let Err(e) = sync_single_config_upstream(
+                                    &mut backup,
+                                    config_path.as_deref(),
+                                    slug,
+                                    &route_prefix,
+                                    proxy_port,
+                                    Some(up),
+                                ) {
+                                    return fail_with_rollback(&backup, e);
+                                }
+                            }
+                            targets_summary.push(opencode_path.to_string_lossy().into_owned());
+                        }
+                        Ok(None) => {}
+                        Err(e) => return fail_with_rollback(&backup, e),
+                    }
+                }
+            }
+            if let Err(e) = apply_shared_proxy_and_ca_leases(
+                host,
+                &mut backup,
+                slug,
+                &proxy_url,
+                ca_cert_path.as_deref(),
+                ca_bundle_path.as_deref(),
+            ) {
+                return fail_with_rollback(&backup, e);
+            }
+            targets_summary.push("Managed Env (HTTPS_PROXY, NODE_USE_ENV_PROXY, NODE_EXTRA_CA_CERTS)".to_string());
+        }
         HarnessKind::Generic => return fail_action(kind, false, "不支持自动接入通用类型"),
     }
 
@@ -4824,6 +4968,146 @@ fn restore_grok_toml_file(entry: &FileBackupEntry, backup_dir: Option<&Path>) ->
     Ok(())
 }
 
+fn apply_openkodo_opencode_file(
+    path: &Path,
+    slug: &str,
+    index: usize,
+    backup_dir: Option<&Path>,
+    save_snapshot: bool,
+    proxy_url: &str,
+    proxy_port: u16,
+) -> Result<Option<(FileBackupEntry, Option<String>)>, String> {
+    let raw = std::fs::read_to_string(path).map_err(|e| format!("读取 {} 失败: {e}", path.display()))?;
+    let mut root =
+        parse_jsonc_value(&raw).map_err(|e| format!("无法解析现有的 {} ({e})，为安全起见未修改", path.display()))?;
+    let Some(provider_obj) = root
+        .get_mut("provider")
+        .and_then(Value::as_object_mut)
+        .and_then(|provs| provs.get_mut("openkodo"))
+        .and_then(Value::as_object_mut)
+    else {
+        return Ok(None);
+    };
+
+    let had_options = provider_obj.get("options").is_some_and(Value::is_object);
+    let opts = provider_obj
+        .entry("options".to_string())
+        .or_insert_with(|| Value::Object(Map::new()));
+    let Some(opts_map) = opts.as_object_mut() else {
+        return Ok(None);
+    };
+
+    let orig_url = opts_map
+        .get("baseURL")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+        .map(str::to_string);
+
+    let (upstream_base, local_url, prev_val) = match orig_url {
+        Some(orig) => {
+            if is_local_inference_provider("openkodo", &orig)
+                || points_to_hidego_gateway(&orig, "/openkodo", proxy_port)
+            {
+                return Ok(None);
+            }
+            let (up, local) = normalize_provider_upstream(&orig, "/openkodo", proxy_url);
+            (Some(up), local, Some(Value::String(orig)))
+        }
+        None => (None, format!("{proxy_url}/openkodo/v1"), None),
+    };
+
+    opts_map.insert("baseURL".to_string(), Value::String(local_url));
+
+    let mut prev_keys = HashMap::new();
+    prev_keys.insert(
+        "file_kind".to_string(),
+        Some(Value::String("openkodo_opencode".to_string())),
+    );
+    prev_keys.insert("had_options".to_string(), Some(Value::Bool(had_options)));
+    prev_keys.insert("prev_base_url".to_string(), prev_val);
+
+    let raw_snapshot_rel = if save_snapshot {
+        if let Some(bdir) = backup_dir {
+            let rel = format!("snapshots/{slug}__{index}.raw");
+            write_raw_snapshot(bdir, &rel, raw.as_bytes())?;
+            Some(rel)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let pretty = serde_json::to_string_pretty(&root).map_err(|e| format!("序列化 {} 失败: {e}", path.display()))?;
+    write_atomic_secure(path, format!("{pretty}\n").as_bytes())
+        .map_err(|e| format!("写入 {} 失败: {e}", path.display()))?;
+
+    Ok(Some((
+        FileBackupEntry {
+            path: path.to_string_lossy().into_owned(),
+            had_file: true,
+            raw_snapshot_rel,
+            prev_keys,
+            ..Default::default()
+        },
+        upstream_base,
+    )))
+}
+
+fn restore_openkodo_opencode_file(entry: &FileBackupEntry, backup_dir: Option<&Path>) -> Result<(), String> {
+    let path = Path::new(&entry.path);
+    if !path.exists() {
+        return Ok(());
+    }
+    let raw = std::fs::read_to_string(path).map_err(|e| format!("读取 {} 失败: {e}", path.display()))?;
+    let mut root = parse_jsonc_value(&raw).map_err(|e| format!("解析 {} 失败: {e}", path.display()))?;
+    if let Some(provider_obj) = root
+        .get_mut("provider")
+        .and_then(Value::as_object_mut)
+        .and_then(|provs| provs.get_mut("openkodo"))
+        .and_then(Value::as_object_mut)
+    {
+        let had_options = entry
+            .prev_keys
+            .get("had_options")
+            .and_then(|v| v.as_ref())
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        if let Some(prev_opt) = entry.prev_keys.get("prev_base_url") {
+            match prev_opt {
+                Some(prev_val) => {
+                    if let Some(opts) = provider_obj.get_mut("options").and_then(Value::as_object_mut) {
+                        opts.insert("baseURL".to_string(), prev_val.clone());
+                    }
+                }
+                None => {
+                    let remove_options =
+                        if let Some(opts) = provider_obj.get_mut("options").and_then(Value::as_object_mut) {
+                            opts.remove("baseURL");
+                            !had_options && opts.is_empty()
+                        } else {
+                            false
+                        };
+                    if remove_options {
+                        provider_obj.remove("options");
+                    }
+                }
+            }
+        }
+    }
+    let pretty = serde_json::to_string_pretty(&root).map_err(|e| format!("序列化 {} 失败: {e}", path.display()))?;
+    write_atomic_secure(path, format!("{pretty}\n").as_bytes())
+        .map_err(|e| format!("写入 {} 失败: {e}", path.display()))?;
+    if let (Some(bdir), Some(rel)) = (
+        backup_dir,
+        entry.raw_snapshot_rel.as_deref().filter(|r| is_valid_snapshot_rel(r)),
+    ) {
+        let _ = std::fs::remove_file(bdir.join(rel));
+    }
+    Ok(())
+}
+
 fn restore_file_entry_by_kind(entry: &FileBackupEntry, backup_dir: Option<&Path>) -> Result<(), String> {
     match entry
         .prev_keys
@@ -4836,6 +5120,7 @@ fn restore_file_entry_by_kind(entry: &FileBackupEntry, backup_dir: Option<&Path>
         Some("zcode_config") => restore_zcode_config_file(entry, backup_dir),
         Some("zcode_provider_config") => restore_zcode_provider_config_file(entry, backup_dir),
         Some("grok_toml") => restore_grok_toml_file(entry, backup_dir),
+        Some("openkodo_opencode") => restore_openkodo_opencode_file(entry, backup_dir),
         _ => restore_vscode_settings_file(entry, backup_dir),
     }
 }
@@ -4858,7 +5143,8 @@ fn rollback_failed_connect(
         | HarnessKind::Qoder
         | HarnessKind::Cursor
         | HarnessKind::Zcode
-        | HarnessKind::GrokBuild => {
+        | HarnessKind::GrokBuild
+        | HarnessKind::OpenKodo => {
             for entry in &backup.files {
                 let _ = restore_file_entry_by_kind(entry, backup_dir.as_deref());
             }
@@ -5126,7 +5412,8 @@ pub fn disconnect_harness_with_deps(
         | HarnessKind::Qoder
         | HarnessKind::Cursor
         | HarnessKind::Zcode
-        | HarnessKind::GrokBuild => {
+        | HarnessKind::GrokBuild
+        | HarnessKind::OpenKodo => {
             for entry in &backup.files {
                 if let Err(e) = restore_file_entry_by_kind(entry, backup_dir.as_deref()) {
                     return fail_keep(e);
@@ -5719,6 +6006,36 @@ fn scrub_hidego_artifacts_on_corrupt_backup(host: &dyn HostAdapter, config_path:
                         if changed {
                             if let Ok(pretty) = serde_json::to_string_pretty(&root) {
                                 let _ = write_atomic_secure(&models_path, format!("{pretty}\n").as_bytes());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        HarnessKind::OpenKodo => {
+            if let Some(opencode_path) = openkodo_opencode_config_path(host) {
+                if let Ok(raw) = std::fs::read_to_string(&opencode_path) {
+                    if let Ok(mut root) = parse_jsonc_value(&raw) {
+                        let mut changed = false;
+                        if let Some(opts) = root
+                            .pointer_mut("/provider/openkodo/options")
+                            .and_then(Value::as_object_mut)
+                        {
+                            if opts
+                                .get("baseURL")
+                                .and_then(Value::as_str)
+                                .is_some_and(|u| looks_like_hidego_local_url(u, Some("/openkodo")))
+                            {
+                                opts.insert(
+                                    "baseURL".to_string(),
+                                    Value::String("https://api.openkodo.dev/v1".to_string()),
+                                );
+                                changed = true;
+                            }
+                        }
+                        if changed {
+                            if let Ok(pretty) = serde_json::to_string_pretty(&root) {
+                                let _ = write_atomic_secure(&opencode_path, format!("{pretty}\n").as_bytes());
                             }
                         }
                     }
@@ -7346,5 +7663,121 @@ mod tests {
         assert!(!HideConfig::load_or_create(&cfg_path)
             .harness_upstreams
             .contains_key("grok-build"));
+    }
+
+    #[test]
+    fn openkodo_detection_connect_and_lossless_disconnect() {
+        let tmp = TempDir::new();
+        let host = MockHost::new(tmp.path());
+        let ca = Arc::new(MockCaTrustAdapter::new());
+
+        let opencode_dir = tmp.path().join(".config").join("opencode");
+        std::fs::create_dir_all(&opencode_dir).unwrap();
+        let opencode_path = opencode_dir.join("opencode.json");
+
+        // Unrelated opencode.json without provider.openkodo must NOT trigger OpenKodo install detection.
+        std::fs::write(
+            &opencode_path,
+            r#"{
+  "provider": {
+    "anthropic": {
+      "options": { "baseURL": "https://api.anthropic.com" }
+    }
+  }
+}
+"#,
+        )
+        .unwrap();
+        let without_provider = detect_all_harness_profiles_with(&host, 18787, &HashMap::new());
+        let ok_none = without_provider
+            .iter()
+            .find(|p| p.kind == HarnessKind::OpenKodo)
+            .unwrap();
+        assert!(!ok_none.installed);
+
+        // Once provider.openkodo exists, OpenKodo is detected and connects cleanly while preserving other providers.
+        let synthetic_key = ["ok_live_", "abcdefghijklmnop1234567890"].concat();
+        std::fs::write(
+            &opencode_path,
+            format!(
+                r#"{{
+  "provider": {{
+    "anthropic": {{
+      "options": {{ "baseURL": "https://api.anthropic.com" }}
+    }},
+    "openkodo": {{
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "OpenKodo",
+      "options": {{
+        "baseURL": "https://custom.openkodo.example/v1",
+        "apiKey": "{synthetic_key}"
+      }}
+    }}
+  }}
+}}
+"#
+            ),
+        )
+        .unwrap();
+
+        let before = detect_all_harness_profiles_with(&host, 18787, &HashMap::new());
+        let ok_before = before.iter().find(|p| p.kind == HarnessKind::OpenKodo).unwrap();
+        assert!(ok_before.installed);
+        assert!(!ok_before.configured);
+
+        let conn = connect_isolated(&host, ca, HarnessKind::OpenKodo, 18787);
+        assert!(conn.ok && conn.connected, "{}", conn.message);
+
+        let updated: Value = serde_json::from_str(&std::fs::read_to_string(&opencode_path).unwrap()).unwrap();
+        assert_eq!(
+            updated
+                .pointer("/provider/openkodo/options/baseURL")
+                .and_then(Value::as_str),
+            Some("http://127.0.0.1:18787/openkodo/v1")
+        );
+        assert_eq!(
+            updated
+                .pointer("/provider/anthropic/options/baseURL")
+                .and_then(Value::as_str),
+            Some("https://api.anthropic.com")
+        );
+        assert_eq!(
+            host.user_env_get("HTTPS_PROXY").as_deref(),
+            Some("http://127.0.0.1:18787")
+        );
+
+        let cfg_path = tmp.path().join("hide-go").join("config.json");
+        assert_eq!(
+            HideConfig::load_or_create(&cfg_path)
+                .harness_upstreams
+                .get("openkodo")
+                .map(String::as_str),
+            Some("https://custom.openkodo.example")
+        );
+
+        let after = detect_all_harness_profiles_with(&host, 18787, &HashMap::new());
+        let ok_after = after.iter().find(|p| p.kind == HarnessKind::OpenKodo).unwrap();
+        assert!(ok_after.configured);
+
+        let disc = disconnect_isolated(&host, HarnessKind::OpenKodo);
+        assert!(disc.ok && !disc.connected, "{}", disc.message);
+
+        let restored: Value = serde_json::from_str(&std::fs::read_to_string(&opencode_path).unwrap()).unwrap();
+        assert_eq!(
+            restored
+                .pointer("/provider/openkodo/options/baseURL")
+                .and_then(Value::as_str),
+            Some("https://custom.openkodo.example/v1")
+        );
+        assert_eq!(
+            restored
+                .pointer("/provider/anthropic/options/baseURL")
+                .and_then(Value::as_str),
+            Some("https://api.anthropic.com")
+        );
+        assert!(host.user_env_get("HTTPS_PROXY").is_none());
+        assert!(!HideConfig::load_or_create(&cfg_path)
+            .harness_upstreams
+            .contains_key("openkodo"));
     }
 }

@@ -100,6 +100,7 @@ const EXACT_AI_MITM_HOSTS: &[&str] = &[
     "token-plan.maas.qwencloudapi.com",
     "token-plan.maas.qianwenaiapi.com",
     "radius.pi.dev",
+    "api.openkodo.dev",
 ];
 
 /// Auth/login/OAuth/general hosts that must NEVER be implicitly matched by wildcards.
@@ -113,6 +114,7 @@ const NEVER_MITM_EXACT_HOSTS: &[&str] = &[
     "auth.qoder.com",
     "login.qoder.com",
     "auth.qoder.com.cn",
+    "openkodo.dev",
     "login.qoder.com.cn",
     "auth.cursor.sh",
     "login.cursor.sh",

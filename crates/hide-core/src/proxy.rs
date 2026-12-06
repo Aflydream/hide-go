@@ -984,6 +984,7 @@ impl GatewayState {
             (HarnessKind::Cursor, _) => "/cursor/v1/chat/completions".to_string(),
             (HarnessKind::GrokBuild, _) => "/grok-build/v1/chat/completions".to_string(),
             (HarnessKind::Pi, _) => "/pi/v1/messages".to_string(),
+            (HarnessKind::OpenKodo, _) => "/openkodo/v1/chat/completions".to_string(),
             (HarnessKind::Generic, _) => "/v1/chat/completions".to_string(),
         };
         let sample = custom_payload
@@ -1004,6 +1005,7 @@ impl GatewayState {
             HarnessKind::Cursor => "Cursor (api2.cursor.sh)",
             HarnessKind::GrokBuild => "xAI (api.x.ai)",
             HarnessKind::Pi => "Pi (Multi-Provider)",
+            HarnessKind::OpenKodo => "OpenKodo (api.openkodo.dev)",
             HarnessKind::Generic => "Upstream LLM Provider",
         }
     }
@@ -1018,6 +1020,7 @@ impl GatewayState {
             HarnessKind::Cursor => "https://api2.cursor.sh",
             HarnessKind::GrokBuild => "https://api.x.ai",
             HarnessKind::Pi => "https://api.anthropic.com",
+            HarnessKind::OpenKodo => "https://api.openkodo.dev",
             HarnessKind::Generic => "https://api.openai.com",
         }
     }
@@ -2988,6 +2991,7 @@ const KNOWN_HARNESS_PREFIXES: &[&str] = &[
     "cursor",
     "grok-build",
     "pi",
+    "openkodo",
 ];
 
 pub(crate) fn is_known_harness_prefix(prefix: &str) -> bool {
@@ -3069,6 +3073,8 @@ fn detect_harness_for_host(host: &str) -> Option<HarnessKind> {
         Some(HarnessKind::Zcode)
     } else if h == "pi.dev" || h.ends_with(".pi.dev") {
         Some(HarnessKind::Pi)
+    } else if h == "api.openkodo.dev" || h.ends_with(".openkodo.dev") {
+        Some(HarnessKind::OpenKodo)
     } else {
         None
     }

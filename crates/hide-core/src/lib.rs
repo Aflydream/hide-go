@@ -45,7 +45,7 @@ mod tests {
     #[test]
     fn test_all_harnesses_supported_and_detected() {
         let profiles = get_all_harness_profiles(18787);
-        assert_eq!(profiles.len(), 8);
+        assert_eq!(profiles.len(), 9);
 
         let expected = [
             HarnessKind::ClaudeCode,
@@ -56,6 +56,7 @@ mod tests {
             HarnessKind::Cursor,
             HarnessKind::GrokBuild,
             HarnessKind::Pi,
+            HarnessKind::OpenKodo,
         ];
         for kind in expected {
             assert!(
@@ -91,6 +92,13 @@ mod tests {
         let (h4, _) =
             detect_harness_and_category("/pi/v1/messages", Some("pi-coding-agent/1.7.0"), r#"{"messages":[]}"#);
         assert_eq!(h4, HarnessKind::Pi);
+
+        let (h5, _) = detect_harness_and_category(
+            "/openkodo/v1/chat/completions",
+            Some("openkodo/0.2"),
+            r#"{"messages":[]}"#,
+        );
+        assert_eq!(h5, HarnessKind::OpenKodo);
     }
 
     #[test]

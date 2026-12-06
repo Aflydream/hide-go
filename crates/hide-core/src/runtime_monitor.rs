@@ -319,6 +319,7 @@ pub fn match_process_harness(entry: &ProcessEntry, profiles: &[HarnessProfile]) 
         "cursor" => Some(HarnessKind::Cursor),
         "grok" | "grok-build" | "grok bot" => Some(HarnessKind::GrokBuild),
         "pi" => Some(HarnessKind::Pi),
+        "openkodo" | "openkodo-code" | "openkodod" => Some(HarnessKind::OpenKodo),
         _ => {
             // Check path components for bundled helpers (e.g. `.../antigravity/.../language_server...`)
             if let Some(ref exe) = exe_norm {
@@ -337,6 +338,9 @@ pub fn match_process_harness(entry: &ProcessEntry, profiles: &[HarnessProfile]) 
                 if exe.contains("/@earendil-works/pi-coding-agent/") || exe.contains("/.pi/agent/") {
                     return Some(HarnessKind::Pi);
                 }
+                if exe.contains("/openkodo/") {
+                    return Some(HarnessKind::OpenKodo);
+                }
             }
             None
         }
@@ -353,6 +357,7 @@ fn is_primary_harness_binary(kind: HarnessKind, stem: &str) -> bool {
         HarnessKind::Cursor => stem == "cursor",
         HarnessKind::GrokBuild => matches!(stem, "grok" | "grok-build" | "grok bot"),
         HarnessKind::Pi => stem == "pi",
+        HarnessKind::OpenKodo => matches!(stem, "openkodo" | "openkodo-code"),
         HarnessKind::Generic => false,
     }
 }
@@ -1097,6 +1102,40 @@ mod linux {
                 | "00000000000000000000000000000000"
                 | "0000000000000000FFFF00000100007F"
         )
+    }
+
+    fn map_inodes_to_pids(target_inodes: &std::collections::HashSet<u64>) -> HashMap<u64, u32> {
+        let mut map = HashMap::new();
+        if target_inodes.is_empty() {
+            return map;
+        }
+        let Ok(entries) = fs::read_dir("/proc") else {
+            return map;
+        };
+        for ent in entries.flatten() {
+            let Ok(pid) = ent.file_name().to_string_lossy().parse::<u32>() else {
+                continue;
+            };
+            let Ok(fds) = fs::read_dir(ent.path().join("fd")) else {
+                continue;
+            };
+            for fd in fds.flatten() {
+                let Ok(target) = fs::read_link(fd.path()) else {
+                    continue;
+                };
+                let s = target.to_string_lossy();
+                let Some(inner) = s.strip_prefix("socket:[").and_then(|r| r.strip_suffix(']')) else {
+                    continue;
+                };
+                let Ok(inode) = inner.parse::<u64>() else {
+                    continue;
+                };
+                if target_inodes.contains(&inode) {
+                    map.insert(inode, pid);
+                }
+            }
+        }
+        map
     }
 
     pub fn lookup_tcp_owner_pid(peer_addr: SocketAddr, server_port: u16) -> Option<u32> {

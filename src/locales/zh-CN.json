@@ -120,6 +120,7 @@
   "harness.cursor": "Cursor",
   "harness.grok-build": "Grok Build",
   "harness.pi": "Pi",
+  "harness.openkodo": "OpenKodo",
   "harness.generic": "通用",
 
   "harness.note.claude-code": "修改 ~/.claude/settings.json 中的 env.ANTHROPIC_BASE_URL 接入本地反向代理（无需根证书），保留原有上游串联并清理冲突环境变量。",
@@ -130,6 +131,7 @@
   "harness.note.cursor": "配置 Cursor User/settings.json 代理项（包含 cursor.general.disableHttp2=true）及终端环境变量（HTTPS_PROXY / NODE_EXTRA_CA_CERTS）。",
   "harness.note.grok-build": "通过 ~/.hide-go/env.ps1 或 Shell 配置文件写入 GROK_XAI_API_BASE_URL、GROK_CLI_CHAT_PROXY_BASE_URL 与 HTTPS_PROXY；支持 gzip/deflate 请求体解压脱敏。",
   "harness.note.pi": "在 ~/.pi/agent/models.json 中为 anthropic、openai、google、deepseek、openrouter、xai 配置本地 Base URL 反向代理（无需根证书，保留原有上游串联），同时写入 HTTPS_PROXY、NODE_USE_ENV_PROXY=1 与本地根证书覆盖其余厂商。",
+  "harness.note.openkodo": "当存在 ~/.config/opencode/opencode.json 时更新 provider.openkodo.options.baseURL（保留原有上游串联），并写入 HTTPS_PROXY、NODE_USE_ENV_PROXY=1 与本地根证书以覆盖 OpenKodo API 流量。",
 
   "category.interactive-prompt": "对话推理",
   "category.tool-execution-sync": "工具回传",

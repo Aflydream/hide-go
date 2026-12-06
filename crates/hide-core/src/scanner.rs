@@ -166,6 +166,13 @@ static BUILTIN_RULES: Lazy<Vec<BuiltinRule>> = Lazy::new(|| {
         rule(ApiKey, "xAI Grok API Key", "critical", r"\bxai-[a-zA-Z0-9_-]{16,}", 0),
         rule(
             ApiKey,
+            "OpenKodo API Key",
+            "critical",
+            r"\bok_live_[a-zA-Z0-9_-]{16,}\b",
+            0,
+        ),
+        rule(
+            ApiKey,
             "JSON Web Token",
             "high",
             r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b",
@@ -366,6 +373,7 @@ pub fn has_strong_api_key_prefix(raw: &str) -> bool {
         || raw.starts_with("AKID")
         || raw.starts_with("SG.")
         || raw.starts_with("xai-")
+        || raw.starts_with("ok_live_")
         || raw.starts_with("https://hooks.slack.com/")
         || raw.starts_with("https://oapi.dingtalk.com/")
         || raw.starts_with("https://open.feishu.cn/")

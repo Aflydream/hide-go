@@ -373,6 +373,46 @@ pub fn get_all_harness_profiles(proxy_port: u16) -> Vec<HarnessProfile> {
             traffic_count: 0,
             last_seen_at: None,
         },
+        HarnessProfile {
+            kind: HarnessKind::OpenKodo,
+            name: "OpenKodo".to_string(),
+            vendor_name: "OpenKodo (api.openkodo.dev)".to_string(),
+            default_upstream: "https://api.openkodo.dev".to_string(),
+            local_proxy_route: "/openkodo".to_string(),
+            protocol_family: "OpenAI Chat / Responses & Anthropic Messages (api.openkodo.dev)".to_string(),
+            description: "OpenKodo Code 桌面与终端多智能体开发环境，通过统一网关调度多种前沿编码模型并支持并行 Git worktree。"
+                .to_string(),
+            risk_summary: vec![
+                "并行多智能体工作区会高频上传代码 diff、终端输出与本地绝对路径".to_string(),
+                "OpenCode 插件与桌面端请求可能携带 ok_live_ 凭据与项目环境变量".to_string(),
+                "多模型网关转发时会将业务源码符号与内网配置发送至 api.openkodo.dev".to_string(),
+            ],
+            env_setup_bash: format!(
+                "export HTTPS_PROXY=\"{}\"\nexport HTTP_PROXY=\"{}\"\nexport NODE_USE_ENV_PROXY=1\nexport NO_PROXY=\"localhost,127.0.0.1,::1\"\nopenkodo",
+                base, base
+            ),
+            env_setup_powershell: format!(
+                "$env:HTTPS_PROXY=\"{}\"\n$env:HTTP_PROXY=\"{}\"\n$env:NODE_USE_ENV_PROXY=\"1\"\n$env:NO_PROXY=\"localhost,127.0.0.1,::1\"\nopenkodo",
+                base, base
+            ),
+            integration_note: Some(
+                "若存在 ~/.config/opencode/opencode.json 中的 provider.openkodo，会将其 options.baseURL 指向本地 /openkodo/v1 反向代理（保留原有上游串联），并同步写入 HTTPS_PROXY、NODE_USE_ENV_PROXY=1 与本地根证书以覆盖 OpenKodo 桌面端对 api.openkodo.dev 的直连请求。"
+                    .to_string(),
+            ),
+            detected_active: false,
+            installed: false,
+            install_paths: Vec::new(),
+            configured: false,
+            configured_via: None,
+            auto_connect_mode: AutoConnectMode::ConfigFile,
+            requires_ca_trust: true,
+            auto_connect_targets: vec![
+                "~/.config/opencode/opencode.json (provider.openkodo.options.baseURL)".to_string(),
+                "~/.hide-go/env.ps1 / Shell 配置文件 (HTTPS_PROXY, HTTP_PROXY, NODE_USE_ENV_PROXY, NODE_EXTRA_CA_CERTS, SSL_CERT_FILE)".to_string(),
+            ],
+            traffic_count: 0,
+            last_seen_at: None,
+        },
     ]
 }
 
@@ -416,6 +456,7 @@ pub fn detect_harness_and_category(path: &str, user_agent: Option<&str>, body: &
         "cursor" => HarnessKind::Cursor,
         "grok-build" => HarnessKind::GrokBuild,
         "pi" => HarnessKind::Pi,
+        "openkodo" => HarnessKind::OpenKodo,
         _ => detect_harness_from_ua(user_agent).unwrap_or(HarnessKind::Generic),
     };
 
@@ -469,6 +510,8 @@ fn detect_harness_from_ua(user_agent: Option<&str>) -> Option<HarnessKind> {
         Some(HarnessKind::GrokBuild)
     } else if ua.contains("pi-coding-agent") || ua.starts_with("pi/") {
         Some(HarnessKind::Pi)
+    } else if ua.contains("openkodo") {
+        Some(HarnessKind::OpenKodo)
     } else {
         None
     }

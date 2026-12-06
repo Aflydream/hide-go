@@ -148,6 +148,7 @@ const HARNESS_NOTE_KEYS: Partial<Record<HarnessKind, MessageKey>> = {
   cursor: 'harness.note.cursor',
   'grok-build': 'harness.note.grok-build',
   pi: 'harness.note.pi',
+  openkodo: 'harness.note.openkodo',
 };
 
 export function localizeHarnessIntegrationNote(

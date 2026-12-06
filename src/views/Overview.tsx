@@ -307,6 +307,7 @@ export function Overview() {
                   { slug: 'codex', path: '/codex/v1' },
                   { slug: 'grok-build', path: '/grok-build/v1' },
                   { slug: 'pi', path: '/pi' },
+                  { slug: 'openkodo', path: '/openkodo/v1' },
                 ].map(({ slug, path }) => (
                   <div key={slug} className="flex items-center gap-2 rounded-lg border border-line/80 bg-surface-2/60 py-1.5 pl-3 pr-1.5">
                     <code className="min-w-0 flex-1 truncate font-mono text-xs text-fg">{`${base}${path}`}</code>

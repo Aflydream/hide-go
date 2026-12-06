@@ -15,6 +15,8 @@ pub enum HarnessKind {
     Cursor,
     GrokBuild,
     Pi,
+    #[serde(rename = "openkodo")]
+    OpenKodo,
     Generic,
 }
 
@@ -29,6 +31,7 @@ impl HarnessKind {
             HarnessKind::Cursor,
             HarnessKind::GrokBuild,
             HarnessKind::Pi,
+            HarnessKind::OpenKodo,
         ]
     }
 
@@ -42,6 +45,7 @@ impl HarnessKind {
             HarnessKind::Cursor => "Cursor",
             HarnessKind::GrokBuild => "Grok Build",
             HarnessKind::Pi => "Pi",
+            HarnessKind::OpenKodo => "OpenKodo",
             HarnessKind::Generic => "Generic Harness",
         }
     }
@@ -56,6 +60,7 @@ impl HarnessKind {
             HarnessKind::Cursor => "cursor",
             HarnessKind::GrokBuild => "grok-build",
             HarnessKind::Pi => "pi",
+            HarnessKind::OpenKodo => "openkodo",
             HarnessKind::Generic => "generic",
         }
     }

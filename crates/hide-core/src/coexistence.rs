@@ -803,6 +803,24 @@ pub(crate) fn inspect_coexistence_with_dirs(
                 }
             }
         }
+        let opencode_base = std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".config"));
+        if let Ok(raw) = std::fs::read_to_string(opencode_base.join("opencode").join("opencode.json")) {
+            if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                if let Some(u) = v
+                    .pointer("/provider/openkodo/options/baseURL")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    if !crate::harness_detect::is_local_inference_provider("openkodo", u) {
+                        checks.push((HarnessKind::OpenKodo, u.to_string()));
+                    }
+                }
+            }
+        }
         for (kind, url) in checks {
             if extract_loopback_port(&url) == Some(own_port) {
                 continue;

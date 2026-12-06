@@ -560,6 +560,7 @@ fn s07_corrupted_harness_backup_disconnect_scrubs_dead_routes() {
         .join("User")
         .join("settings.json");
     let grok_toml = tmp.0.join(".grok").join("config.toml");
+    let openkodo_opencode = tmp.0.join(".config").join("opencode").join("opencode.json");
 
     for p in [&claude_settings, &cursor_settings, &qoder_settings, &ag_settings] {
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
@@ -569,6 +570,12 @@ fn s07_corrupted_harness_backup_disconnect_scrubs_dead_routes() {
     std::fs::write(&codex_toml, "model_provider = \"openai\"\n").unwrap();
     std::fs::create_dir_all(grok_toml.parent().unwrap()).unwrap();
     std::fs::write(&grok_toml, "").unwrap();
+    std::fs::create_dir_all(openkodo_opencode.parent().unwrap()).unwrap();
+    std::fs::write(
+        &openkodo_opencode,
+        r#"{"provider":{"openkodo":{"options":{"baseURL":"https://api.openkodo.dev/v1"}}}}"#,
+    )
+    .unwrap();
 
     let host = MockHost::new(tmp.0.clone());
     let ca_dir = Some(tmp.0.join("hide-go").join("ca"));
@@ -583,6 +590,7 @@ fn s07_corrupted_harness_backup_disconnect_scrubs_dead_routes() {
         HarnessKind::Antigravity,
         HarnessKind::GrokBuild,
         HarnessKind::Pi,
+        HarnessKind::OpenKodo,
     ];
     for kind in harnesses {
         let res = connect_harness_with_deps(&host, ca_adapter.clone(), ca_dir.clone(), cfg_path.clone(), kind, 18787);
@@ -608,6 +616,7 @@ fn s07_corrupted_harness_backup_disconnect_scrubs_dead_routes() {
         HarnessKind::Antigravity,
         HarnessKind::GrokBuild,
         HarnessKind::Pi,
+        HarnessKind::OpenKodo,
     ] {
         let _ = disconnect_harness_with_deps(&host, cfg_path.clone(), kind);
     }
@@ -620,6 +629,7 @@ fn s07_corrupted_harness_backup_disconnect_scrubs_dead_routes() {
         &qoder_settings,
         &ag_settings,
         &grok_toml,
+        &openkodo_opencode,
     ] {
         let text = std::fs::read_to_string(path).unwrap();
         assert!(

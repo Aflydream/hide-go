@@ -597,6 +597,12 @@ fn r23_wave2a_all_seven_harnesses_connect_and_restore_without_host_mutation() {
     std::fs::write(tmp.0.join(".claude").join("settings.json"), "{}").unwrap();
     std::fs::create_dir_all(tmp.0.join(".pi").join("agent")).unwrap();
     std::fs::write(tmp.0.join(".pi").join("agent").join("models.json"), "{}").unwrap();
+    std::fs::create_dir_all(tmp.0.join(".config").join("opencode")).unwrap();
+    std::fs::write(
+        tmp.0.join(".config").join("opencode").join("opencode.json"),
+        r#"{"provider":{"openkodo":{"options":{"baseURL":"https://api.openkodo.dev/v1"}}}}"#,
+    )
+    .unwrap();
 
     let host = IsolatedHost {
         root: tmp.0.clone(),
@@ -646,6 +652,7 @@ fn r23_wave2a_all_seven_harnesses_connect_and_restore_without_host_mutation() {
         HarnessKind::Cursor,
         HarnessKind::GrokBuild,
         HarnessKind::Pi,
+        HarnessKind::OpenKodo,
     ] {
         assert!(disconnect_harness_with_deps(&host, cfg_path.clone(), kind).ok);
     }

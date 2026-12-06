@@ -120,6 +120,7 @@
   "harness.cursor": "Cursor",
   "harness.grok-build": "Grok Build",
   "harness.pi": "Pi",
+  "harness.openkodo": "OpenKodo",
   "harness.generic": "Generic",
 
   "harness.note.claude-code": "Routes via Base URL reverse proxy (no Root CA required): updates env.ANTHROPIC_BASE_URL in ~/.claude/settings.json, preserves upstream chaining, and clears conflicting managed env overrides.",
@@ -130,6 +131,7 @@
   "harness.note.cursor": "Configures proxy settings in Cursor User/settings.json (including cursor.general.disableHttp2=true) and terminal env vars (HTTPS_PROXY / NODE_EXTRA_CA_CERTS).",
   "harness.note.grok-build": "Configures GROK_XAI_API_BASE_URL, GROK_CLI_CHAT_PROXY_BASE_URL, and HTTPS_PROXY via ~/.hide-go/env.ps1 or shell profile; decompresses gzip/deflate request bodies before scanning.",
   "harness.note.pi": "Routes anthropic, openai, google, deepseek, openrouter, and xai via local Base URLs in ~/.pi/agent/models.json (no Root CA required; preserves upstream chaining), and sets HTTPS_PROXY, NODE_USE_ENV_PROXY=1, and local Root CA env vars for other providers.",
+  "harness.note.openkodo": "Updates provider.openkodo.options.baseURL in ~/.config/opencode/opencode.json when present (preserving upstream chaining), and configures HTTPS_PROXY, NODE_USE_ENV_PROXY=1, and local Root CA env vars for OpenKodo API traffic.",
 
   "category.interactive-prompt": "Chat / Inference",
   "category.tool-execution-sync": "Tool Output",

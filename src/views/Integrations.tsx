@@ -19,6 +19,7 @@ const FALLBACK_TARGETS: Partial<Record<HarnessProfile['kind'], string[]>> = {
   cursor: ['Cursor/User/settings.json', '环境变量 NODE_EXTRA_CA_CERTS'],
   'grok-build': ['环境变量 GROK_XAI_API_BASE_URL / HTTPS_PROXY / NODE_EXTRA_CA_CERTS'],
   pi: ['~/.pi/agent/models.json', '环境变量 HTTPS_PROXY / NODE_EXTRA_CA_CERTS'],
+  openkodo: ['~/.config/opencode/opencode.json', '环境变量 HTTPS_PROXY / NODE_EXTRA_CA_CERTS'],
 };
 
 function describeAutoConnectMode(profile: HarnessProfile, locale: Locale): string {
@@ -193,6 +194,8 @@ function CaTrustCard({
               <code className="font-mono text-fg-muted">*.qoder.*</code>
               {', '}
               <code className="font-mono text-fg-muted">api.x.ai</code>
+              {', '}
+              <code className="font-mono text-fg-muted">api.openkodo.dev</code>
               {t('integrations.caHostsAfter')}
             </p>
             {mitmHosts?.systemProxySupported && (
