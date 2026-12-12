@@ -1,18 +1,14 @@
 //! Embedded neural + statistical request classifier for outbound traffic auditing.
-//!
-//! Extracts continuous structural, lexical, header, entropy, and behavioral features from
-//! each outbound HTTP, MITM, Protobuf, WebSocket, or `CONNECT` request and runs the
-//! pre-trained multi-task `AuditModel` MLP to score all 14 `RequestPurpose` classes plus
-//! calibrated telemetry, bulk-upload, and overall audit risk probabilities.
 
 use crate::audit::RequestPurpose;
 use crate::audit_model::{AuditModel, AuditModelInput};
 use crate::connect::is_builtin_ai_mitm_host;
+use aho_corasick::{AhoCorasick, AhoCorasickBuilder};
 use axum::http::HeaderMap;
 use once_cell::sync::Lazy;
 use regex::RegexSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::Value;
-use std::collections::{BTreeSet, HashMap};
 
 const NUM_CLASSES: usize = 14;
 const MAX_JSON_INSPECT_BYTES: usize = 64 * 1024;
@@ -38,25 +34,9 @@ pub const ALL_PURPOSES: [RequestPurpose; NUM_CLASSES] = [
 ];
 
 fn class_idx(p: RequestPurpose) -> usize {
-    match p {
-        RequestPurpose::ChatInference => 0,
-        RequestPurpose::ToolResultSync => 1,
-        RequestPurpose::InlineCompletion => 2,
-        RequestPurpose::TokenCount => 3,
-        RequestPurpose::CodebaseIndexing => 4,
-        RequestPurpose::FileUpload => 5,
-        RequestPurpose::Telemetry => 6,
-        RequestPurpose::FeatureFlags => 7,
-        RequestPurpose::CrashReport => 8,
-        RequestPurpose::ModelCatalog => 9,
-        RequestPurpose::AuthAccount => 10,
-        RequestPurpose::RealtimeSync => 11,
-        RequestPurpose::UpdateExtension => 12,
-        RequestPurpose::OtherApi => 13,
-    }
+    p as usize
 }
 
-/// Input view passed to `RequestClassifier::classify`.
 pub struct ClassificationInput<'a> {
     pub method: &'a str,
     pub host: Option<&'a str>,
@@ -71,7 +51,6 @@ pub struct ClassificationInput<'a> {
     pub repeat_count: u32,
 }
 
-/// Extracted continuous, structural, statistical, and morphological features.
 #[derive(Debug, Default, Clone)]
 pub struct ExtractedFeatures {
     pub payload_bytes: u64,
@@ -90,7 +69,6 @@ pub struct ExtractedFeatures {
     pub upload_asymmetry: f32,
     pub distinct_local_paths: usize,
     pub telemetry_headers: Vec<String>,
-    // JSON AST structural scores (0.0 ..= 1.0+)
     pub json_parsed: bool,
     pub conversation_schema: f32,
     pub llm_params_schema: f32,
@@ -106,7 +84,6 @@ pub struct ExtractedFeatures {
     pub catalog_schema: f32,
 }
 
-/// Output of `RequestClassifier::classify` with calibrated Softmax and audit risk probabilities.
 #[derive(Debug, Clone)]
 pub struct ClassificationResult {
     pub purpose: RequestPurpose,
@@ -119,22 +96,19 @@ pub struct ClassificationResult {
     pub features: ExtractedFeatures,
 }
 
-/// Multi-class neural + statistical classifier for outbound harness traffic.
 pub struct RequestClassifier;
 
 impl RequestClassifier {
-    /// Classify a full HTTP / MITM / Protobuf / WebSocket / `CONNECT` request.
     pub fn classify(input: &ClassificationInput<'_>) -> ClassificationResult {
         Self::classify_with_findings(input, 0)
     }
 
-    /// Classify a request together with the count of sensitive findings detected in its payload.
     pub fn classify_with_findings(input: &ClassificationInput<'_>, findings_count: usize) -> ClassificationResult {
+        use RequestPurpose::*;
         let features = extract_features(input);
         let mut morph_scores = [0.0f64; NUM_CLASSES];
         let mut reasons: Vec<(usize, f64, &'static str)> = Vec::with_capacity(16);
 
-        // Collect explainable structural reason tags (used for human-readable detail strings).
         let mut note = |p: RequestPurpose, weight: f64, tag: &'static str| {
             if weight > 0.35 && !tag.is_empty() {
                 reasons.push((class_idx(p), weight, tag));
@@ -142,148 +116,122 @@ impl RequestClassifier {
         };
         if features.conversation_schema > 0.0 {
             note(
-                RequestPurpose::ChatInference,
+                ChatInference,
                 4.6 * features.conversation_schema as f64,
                 "conversation schema",
             );
             if features.tool_result_schema > 0.0 {
                 note(
-                    RequestPurpose::ToolResultSync,
+                    ToolResultSync,
                     6.0 * features.tool_result_schema as f64,
                     "tool result payload",
                 );
             }
         }
-        if features.llm_params_schema > 0.0 {
-            note(
-                RequestPurpose::ChatInference,
-                2.4 * features.llm_params_schema as f64,
+        for &(val, p, mult, tag) in &[
+            (
+                features.llm_params_schema,
+                ChatInference,
+                2.4,
                 "model inference parameters",
-            );
-        }
-        if features.fim_schema > 0.0 {
-            note(
-                RequestPurpose::InlineCompletion,
-                4.8 * features.fim_schema as f64,
+            ),
+            (
+                features.fim_schema,
+                InlineCompletion,
+                4.8,
                 "FIM/cursor completion schema",
-            );
-        }
-        if features.otel_schema > 0.0 {
-            note(
-                RequestPurpose::Telemetry,
-                6.8 * features.otel_schema as f64,
-                "OpenTelemetry envelope",
-            );
-        }
-        if features.event_batch_schema > 0.0 {
-            note(
-                RequestPurpose::Telemetry,
-                3.9 * features.event_batch_schema as f64,
-                "structured event batch",
-            );
-        }
-        if features.device_fingerprint_score > 0.0 {
-            note(
-                RequestPurpose::Telemetry,
-                2.8 * features.device_fingerprint_score as f64,
+            ),
+            (features.otel_schema, Telemetry, 6.8, "OpenTelemetry envelope"),
+            (features.event_batch_schema, Telemetry, 3.9, "structured event batch"),
+            (
+                features.device_fingerprint_score,
+                Telemetry,
+                2.8,
                 "device/env fingerprint fields",
-            );
-        }
-        if features.feature_flag_schema > 0.0 {
-            note(
-                RequestPurpose::FeatureFlags,
-                4.6 * features.feature_flag_schema as f64,
+            ),
+            (
+                features.feature_flag_schema,
+                FeatureFlags,
+                4.6,
                 "feature-flag/experiment payload",
-            );
-        }
-        if features.crash_schema > 0.0 {
-            note(
-                RequestPurpose::CrashReport,
-                5.0 * features.crash_schema as f64,
-                "crash/stacktrace payload",
-            );
-        }
-        if features.codebase_batch_schema > 0.0 {
-            note(
-                RequestPurpose::CodebaseIndexing,
-                4.8 * features.codebase_batch_schema as f64,
+            ),
+            (features.crash_schema, CrashReport, 5.0, "crash/stacktrace payload"),
+            (
+                features.codebase_batch_schema,
+                CodebaseIndexing,
+                4.8,
                 "multi-file/chunk index batch",
-            );
-        }
-        if features.auth_schema > 0.0 {
-            note(
-                RequestPurpose::AuthAccount,
-                4.4 * features.auth_schema as f64,
-                "OAuth/session payload",
-            );
+            ),
+            (features.auth_schema, AuthAccount, 4.4, "OAuth/session payload"),
+        ] {
+            if val > 0.0 {
+                note(p, mult * val as f64, tag);
+            }
         }
         if features.catalog_schema > 0.0 && features.conversation_schema == 0.0 {
             note(
-                RequestPurpose::ModelCatalog,
+                ModelCatalog,
                 3.2 * features.catalog_schema as f64,
                 "quota/catalog payload",
             );
         }
         if features.archive_magic.is_some() || features.archive_content_type.is_some() {
-            note(RequestPurpose::FileUpload, 5.2, "compressed archive payload");
+            note(FileUpload, 5.2, "compressed archive payload");
         }
         if features.is_multipart {
             note(
-                RequestPurpose::FileUpload,
+                FileUpload,
                 if features.multipart_file_count >= 2 { 4.8 } else { 3.6 },
                 "multipart file upload",
             );
         }
         if features.is_octet_stream && features.payload_bytes >= 16 * 1024 {
-            note(RequestPurpose::FileUpload, 3.4, "binary octet-stream upload");
+            note(FileUpload, 3.4, "binary octet-stream upload");
             if features.shannon_entropy >= 7.2 {
-                note(RequestPurpose::FileUpload, 1.4, "high-entropy binary stream");
+                note(FileUpload, 1.4, "high-entropy binary stream");
             }
         }
         if features.distinct_local_paths >= 5 && features.conversation_schema == 0.0 {
-            note(RequestPurpose::CodebaseIndexing, 3.8, "multi-file workspace path batch");
+            note(CodebaseIndexing, 3.8, "multi-file workspace path batch");
         }
         if features.upload_asymmetry >= 0.7
             && features.payload_bytes >= 256 * 1024
             && features.conversation_schema == 0.0
         {
-            note(RequestPurpose::FileUpload, 3.6, "asymmetric bulk upload");
+            note(FileUpload, 3.6, "asymmetric bulk upload");
         }
         if features.is_websocket {
-            note(RequestPurpose::RealtimeSync, 6.2, "WebSocket transport");
+            note(RealtimeSync, 6.2, "WebSocket transport");
         }
         if features.is_webchannel_query {
-            note(RequestPurpose::RealtimeSync, 4.6, "WebChannel transport params");
+            note(RealtimeSync, 4.6, "WebChannel transport params");
         }
         if features.is_sse_expected && features.conversation_schema > 0.0 {
-            note(RequestPurpose::ChatInference, 1.4, "streaming inference");
+            note(ChatInference, 1.4, "streaming inference");
         }
         if !features.telemetry_headers.is_empty() && features.conversation_schema == 0.0 {
-            let has_sentry = features.telemetry_headers.iter().any(|h| h.contains("sentry"));
-            let has_statsig = features
+            let (p, w, n, tag) = if features.telemetry_headers.iter().any(|h| h.contains("sentry")) {
+                (CrashReport, 4.4, 4.4, "crash SDK header")
+            } else if features
                 .telemetry_headers
                 .iter()
-                .any(|h| h.contains("statsig") || h.contains("launchdarkly"));
-            if has_sentry {
-                morph_scores[class_idx(RequestPurpose::CrashReport)] += 4.4;
-                note(RequestPurpose::CrashReport, 4.4, "crash SDK header");
-            } else if has_statsig {
-                morph_scores[class_idx(RequestPurpose::FeatureFlags)] += 4.2;
-                note(RequestPurpose::FeatureFlags, 4.2, "feature-flag SDK header");
+                .any(|h| h.contains("statsig") || h.contains("launchdarkly"))
+            {
+                (FeatureFlags, 4.2, 4.2, "feature-flag SDK header")
             } else {
-                morph_scores[class_idx(RequestPurpose::Telemetry)] += 3.8;
-                note(RequestPurpose::Telemetry, 4.2, "telemetry SDK header");
-            }
+                (Telemetry, 3.8, 4.2, "telemetry SDK header")
+            };
+            morph_scores[class_idx(p)] += w;
+            note(p, n, tag);
         }
         if input.repeat_count >= 4
             && features.payload_bytes > 0
             && features.payload_bytes <= 16 * 1024
             && features.conversation_schema == 0.0
         {
-            note(RequestPurpose::Telemetry, 1.2, "periodic beacon cadence");
+            note(Telemetry, 1.2, "periodic beacon cadence");
         }
 
-        // Morphological lexical evidence over host labels and camelCase path tokens.
         if let Some(host) = input.host {
             score_host_morphology(host, &mut morph_scores, &mut reasons);
         }
@@ -292,15 +240,14 @@ impl RequestClassifier {
         }
 
         let is_ai_host = input.host.is_some_and(|h| {
-            let norm = h
-                .trim()
-                .trim_matches(['[', ']'])
-                .trim_end_matches('.')
-                .to_ascii_lowercase();
-            is_builtin_ai_mitm_host(&norm)
+            is_builtin_ai_mitm_host(
+                &h.trim()
+                    .trim_matches(['[', ']'])
+                    .trim_end_matches('.')
+                    .to_ascii_lowercase(),
+            )
         });
 
-        // Trained embedded multi-task MLP inference (14-class purpose + 3-head audit risk).
         let pred = AuditModel::predict(&AuditModelInput {
             features: &features,
             method: input.method,
@@ -312,17 +259,12 @@ impl RequestClassifier {
 
         let purpose = pred.purpose;
         let best_idx = class_idx(purpose);
-        let best_prob = pred.confidence as f64;
         let probs = pred.purpose_probs;
-
-        let purpose_tel_prob = probs[class_idx(RequestPurpose::Telemetry)]
-            + probs[class_idx(RequestPurpose::FeatureFlags)]
-            + probs[class_idx(RequestPurpose::CrashReport)];
-        let purpose_bulk_prob =
-            probs[class_idx(RequestPurpose::CodebaseIndexing)] + probs[class_idx(RequestPurpose::FileUpload)];
-        let inference_prob = probs[class_idx(RequestPurpose::ChatInference)]
-            + probs[class_idx(RequestPurpose::ToolResultSync)]
-            + probs[class_idx(RequestPurpose::InlineCompletion)];
+        let purpose_tel_prob =
+            probs[class_idx(Telemetry)] + probs[class_idx(FeatureFlags)] + probs[class_idx(CrashReport)];
+        let purpose_bulk_prob = probs[class_idx(CodebaseIndexing)] + probs[class_idx(FileUpload)];
+        let inference_prob =
+            probs[class_idx(ChatInference)] + probs[class_idx(ToolResultSync)] + probs[class_idx(InlineCompletion)];
 
         let telemetry_prob = if inference_prob >= 0.55 {
             purpose_tel_prob.min(pred.telemetry_risk)
@@ -335,14 +277,12 @@ impl RequestClassifier {
             purpose_bulk_prob.max(pred.bulk_upload_risk).clamp(0.0, 1.0)
         };
 
-        // Build concise human-readable feature explanation from top contributors to the winning class.
         let mut win_reasons: Vec<(f64, &'static str)> = reasons
             .into_iter()
-            .filter(|(idx, _, _)| *idx == best_idx)
-            .map(|(_, w, tag)| (w, tag))
+            .filter_map(|(idx, w, tag)| (idx == best_idx).then_some((w, tag)))
             .collect();
         win_reasons.sort_by(|a, b| b.0.total_cmp(&a.0));
-        let mut top_tags: Vec<&str> = Vec::new();
+        let mut top_tags: Vec<&str> = Vec::with_capacity(2);
         for (_, tag) in win_reasons {
             if !top_tags.contains(&tag) {
                 top_tags.push(tag);
@@ -352,7 +292,7 @@ impl RequestClassifier {
             }
         }
         let action = last_action_segment(input.path);
-        let pct = (best_prob * 100.0).round() as u32;
+        let pct = (pred.confidence as f64 * 100.0).round() as u32;
         let detail = if !top_tags.is_empty() {
             if !action.is_empty() && action != "/" && !features.is_connect_tunnel {
                 format!("{} ({action}, {pct}%)", top_tags.join(" + "))
@@ -383,7 +323,6 @@ impl RequestClassifier {
         }
     }
 
-    /// Lightweight host-only classification for `CONNECT` authority metadata.
     pub fn classify_host_only(host: &str) -> ClassificationResult {
         Self::classify(&ClassificationInput {
             method: "CONNECT",
@@ -411,14 +350,15 @@ pub fn shannon_entropy_bits(bytes: &[u8]) -> f32 {
     for &b in sample {
         counts[b as usize] += 1;
     }
-    let len = sample.len() as f64;
-    let mut entropy = 0.0f64;
-    for &c in &counts {
-        if c > 0 {
-            let p = c as f64 / len;
-            entropy -= p * p.log2();
-        }
-    }
+    let inv = 1.0f64 / sample.len() as f64;
+    let entropy: f64 = counts
+        .iter()
+        .filter(|&&c| c > 0)
+        .map(|&c| {
+            let p = c as f64 * inv;
+            -p * p.log2()
+        })
+        .sum();
     entropy as f32
 }
 
@@ -439,9 +379,7 @@ pub fn printable_byte_ratio(bytes: &[u8]) -> f32 {
 pub fn tokenize_words(input: &str) -> Vec<String> {
     let mut words = Vec::new();
     let mut current = String::new();
-    let mut prev_lower_or_digit = false;
-    let mut prev_upper = false;
-
+    let (mut prev_lower_or_digit, mut prev_upper) = (false, false);
     let mut iter = input.chars().peekable();
     while let Some(ch) = iter.next() {
         if !ch.is_ascii_alphanumeric() {
@@ -470,20 +408,21 @@ pub fn tokenize_words(input: &str) -> Vec<String> {
 }
 
 fn detect_archive_magic(raw: &[u8], content_encoding: Option<&str>) -> Option<&'static str> {
-    if raw.len() >= 4 && &raw[..4] == b"PK\x03\x04" {
-        return Some("ZIP");
+    if raw.starts_with(b"PK\x03\x04") {
+        Some("ZIP")
+    } else if raw.starts_with(&[0x28, 0xB5, 0x2F, 0xFD]) {
+        Some("ZSTD")
+    } else if raw.len() >= 263 && &raw[257..262] == b"ustar" {
+        Some("TAR")
+    } else if !content_encoding.is_some_and(|v| v.to_ascii_lowercase().contains("gzip"))
+        && raw.len() >= 2
+        && raw[0] == 0x1F
+        && raw[1] == 0x8B
+    {
+        Some("GZIP")
+    } else {
+        None
     }
-    if raw.len() >= 4 && raw[..4] == [0x28, 0xB5, 0x2F, 0xFD] {
-        return Some("ZSTD");
-    }
-    if raw.len() >= 263 && &raw[257..262] == b"ustar" {
-        return Some("TAR");
-    }
-    let ce_gzip = content_encoding.is_some_and(|v| v.to_ascii_lowercase().contains("gzip"));
-    if !ce_gzip && raw.len() >= 2 && raw[0] == 0x1F && raw[1] == 0x8B {
-        return Some("GZIP");
-    }
-    None
 }
 
 fn detect_archive_ct(ct_lower: &str) -> Option<&'static str> {
@@ -509,6 +448,13 @@ static TELEMETRY_HEADER_SET: Lazy<RegexSet> = Lazy::new(|| {
     .expect("valid telemetry header regex set")
 });
 
+static FILENAME_AC: Lazy<AhoCorasick> = Lazy::new(|| {
+    AhoCorasickBuilder::new()
+        .ascii_case_insensitive(true)
+        .build(["filename="])
+        .expect("valid filename ac")
+});
+
 fn extract_telemetry_headers(headers: &HeaderMap) -> Vec<String> {
     let mut hits = Vec::new();
     for name in headers.keys() {
@@ -521,18 +467,15 @@ fn extract_telemetry_headers(headers: &HeaderMap) -> Vec<String> {
 }
 
 fn count_distinct_local_paths(text: &str) -> usize {
-    let mut seen = BTreeSet::new();
+    let mut seen: FxHashSet<&str> = FxHashSet::default();
     for token in text.split(['"', '\'', '\n', '\r', '\t', ',', '{', '}', '[', ']']) {
         let t = token.trim();
-        if t.len() < 8 || t.len() > 260 {
+        if !(8..=260).contains(&t.len()) {
             continue;
         }
-        let is_win = t.len() >= 3
-            && t.as_bytes()[0].is_ascii_alphabetic()
-            && t.as_bytes()[1] == b':'
-            && (t.as_bytes()[2] == b'\\' || t.as_bytes()[2] == b'/');
-        let is_unix = t.starts_with("/Users/") || t.starts_with("/home/") || t.starts_with("/workspace/");
-        if is_win || is_unix {
+        let b = t.as_bytes();
+        let is_win = b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/');
+        if is_win || t.starts_with("/Users/") || t.starts_with("/home/") || t.starts_with("/workspace/") {
             seen.insert(t);
             if seen.len() >= 6 {
                 break;
@@ -588,17 +531,13 @@ fn extract_features(input: &ClassificationInput<'_>) -> ExtractedFeatures {
 
     if f.is_multipart && !input.raw_bytes.is_empty() {
         let bound = input.raw_bytes.len().min(MAX_JSON_INSPECT_BYTES);
-        let raw_sample = &input.raw_bytes[..bound];
-        f.multipart_file_count = count_ascii_ci_occurrences(raw_sample, b"filename=");
+        f.multipart_file_count = FILENAME_AC.find_iter(&input.raw_bytes[..bound]).count();
     }
 
-    // Bounded text sample for local path / JSON AST extraction.
     let sample_text: Option<&str> = input.body_text.or_else(|| {
-        if !input.raw_bytes.is_empty() && f.printable_ratio > 0.85 {
-            std::str::from_utf8(input.raw_bytes).ok()
-        } else {
-            None
-        }
+        (!input.raw_bytes.is_empty() && f.printable_ratio > 0.85)
+            .then(|| std::str::from_utf8(input.raw_bytes).ok())
+            .flatten()
     });
 
     if let Some(txt) = sample_text {
@@ -608,12 +547,10 @@ fn extract_features(input: &ClassificationInput<'_>) -> ExtractedFeatures {
         }
         let slice = &txt[..end];
         if f.is_multipart && f.multipart_file_count == 0 {
-            f.multipart_file_count = slice.to_ascii_lowercase().matches("filename=").count();
+            f.multipart_file_count = FILENAME_AC.find_iter(slice.as_bytes()).count();
         }
         f.distinct_local_paths = count_distinct_local_paths(slice);
 
-        // Parse full JSON AST only up to 128 KB; for huge multi-turn coding payloads, inspect bounded
-        // head + tail slices in O(1) time without allocating a multi-megabyte serde_json::Value tree.
         let trimmed = txt.trim();
         if trimmed.starts_with(['{', '[']) && trimmed.len() <= MAX_AST_PARSE_BYTES {
             if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
@@ -638,22 +575,37 @@ fn extract_features(input: &ClassificationInput<'_>) -> ExtractedFeatures {
             }
         }
     }
-
     f
 }
 
-/// Walk the parsed JSON AST once to compute structural features across all schemas.
-fn extract_json_ast_features(root: &Value, f: &mut ExtractedFeatures) {
-    let mut visited = 0usize;
-    let mut fingerprint_hits = 0u32;
-    let mut event_array_score = 0.0f32;
-    let mut file_array_score = 0.0f32;
-    let mut ff_hits = 0u32;
-    let mut crash_hits = 0u32;
-    let mut auth_hits = 0u32;
-    let mut catalog_hits = 0u32;
+static FINGERPRINT_KEYS: Lazy<FxHashSet<&'static str>> = Lazy::new(|| {
+    concat!(
+        "machineid machine_id deviceid device_id osversion os_version appversion app_version anonymousid ",
+        "anonymous_id distinct_id distinctid clientmetrics client_metrics eventbatch event_batch logevent ",
+        "log_event telemetry requesttimems sessionduration clientinfo"
+    )
+    .split_whitespace()
+    .collect()
+});
 
+static FF_KEYS: Lazy<FxHashSet<&'static str>> = Lazy::new(|| {
+    "statsigmetadata statsig exposures featuregates feature_gates featureflags feature_flags dynamicconfigs experiments gate_value"
+        .split_whitespace()
+        .collect()
+});
+
+static CRASH_KEYS: Lazy<FxHashSet<&'static str>> = Lazy::new(|| {
+    "stacktrace stack_trace exception breadcrumbs crashreport crash_report minidump sentry"
+        .split_whitespace()
+        .collect()
+});
+
+fn extract_json_ast_features(root: &Value, f: &mut ExtractedFeatures) {
+    let (mut visited, mut fingerprint_hits, mut ff_hits, mut crash_hits, mut auth_hits, mut catalog_hits) =
+        (0usize, 0u32, 0u32, 0u32, 0u32, 0u32);
+    let (mut event_array_score, mut file_array_score) = (0.0f32, 0.0f32);
     let mut stack: Vec<(&Value, usize)> = vec![(root, 0)];
+
     while let Some((node, depth)) = stack.pop() {
         visited += 1;
         if visited > MAX_AST_NODES || depth > 8 {
@@ -661,59 +613,43 @@ fn extract_json_ast_features(root: &Value, f: &mut ExtractedFeatures) {
         }
         match node {
             Value::Object(map) => {
-                // Check conversation containers (`messages`, `contents`, `input`)
                 if let Some(Value::Array(msgs)) = map.get("messages").or_else(|| map.get("contents")) {
-                    if !msgs.is_empty() {
-                        let role_like = msgs
-                            .iter()
-                            .take(8)
-                            .filter(|m| {
-                                m.as_object().is_some_and(|o| {
-                                    o.contains_key("role") && (o.contains_key("content") || o.contains_key("parts"))
-                                })
-                            })
-                            .count();
-                        if role_like > 0 {
+                    if msgs.iter().take(8).any(|m| {
+                        m.as_object().is_some_and(|o| {
+                            o.contains_key("role") && (o.contains_key("content") || o.contains_key("parts"))
+                        })
+                    }) {
+                        f.conversation_schema = (f.conversation_schema + 0.85).min(1.2);
+                    }
+                    if msgs.iter().rev().take(6).any(|m| contains_tool_result_frame(m, 0)) {
+                        f.tool_result_schema = 1.0;
+                    }
+                }
+                if let Some(input_val) = map
+                    .get("input")
+                    .filter(|_| map.contains_key("model") || map.contains_key("instructions"))
+                {
+                    match input_val {
+                        Value::String(s) if !s.is_empty() => {
+                            f.conversation_schema = (f.conversation_schema + 0.7).min(1.2)
+                        }
+                        Value::Array(items) if !items.is_empty() => {
                             f.conversation_schema = (f.conversation_schema + 0.85).min(1.2);
+                            if items.iter().rev().take(6).any(|it| contains_tool_result_frame(it, 0)) {
+                                f.tool_result_schema = 1.0;
+                            }
                         }
-                    }
-                    // Detect tool execution outputs inside conversation messages
-                    for msg in msgs.iter().rev().take(6) {
-                        if contains_tool_result_frame(msg, 0) {
-                            f.tool_result_schema = 1.0;
-                            break;
-                        }
+                        _ => {}
                     }
                 }
-                if let Some(input_val) = map.get("input") {
-                    if map.contains_key("model") || map.contains_key("instructions") {
-                        match input_val {
-                            Value::String(s) if !s.is_empty() => {
-                                f.conversation_schema = (f.conversation_schema + 0.7).min(1.2);
-                            }
-                            Value::Array(items) if !items.is_empty() => {
-                                f.conversation_schema = (f.conversation_schema + 0.85).min(1.2);
-                                if items.iter().rev().take(6).any(|it| contains_tool_result_frame(it, 0)) {
-                                    f.tool_result_schema = 1.0;
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-
-                // FIM / Inline completion schema
                 if (map.contains_key("prefix") && map.contains_key("suffix"))
-                    || map.contains_key("cursorPosition")
-                    || map.contains_key("cursor_position")
-                    || map.contains_key("currentFile")
+                    || ["cursorPosition", "cursor_position", "currentFile"]
+                        .iter()
+                        .any(|k| map.contains_key(*k))
                 {
                     f.fim_schema = 1.0;
                 }
-
-                // LLM generation parameters
-                let mut llm_p = 0u32;
-                for k in [
+                let mut llm_p: u32 = [
                     "model",
                     "max_tokens",
                     "maxOutputTokens",
@@ -725,11 +661,10 @@ fn extract_json_ast_features(root: &Value, f: &mut ExtractedFeatures) {
                     "systemInstruction",
                     "generationConfig",
                     "thinkingConfig",
-                ] {
-                    if map.contains_key(k) {
-                        llm_p += 1;
-                    }
-                }
+                ]
+                .iter()
+                .filter(|k| map.contains_key(**k))
+                .count() as u32;
                 if map.get("stream").and_then(Value::as_bool) == Some(true) {
                     f.is_sse_expected = true;
                     llm_p += 1;
@@ -737,14 +672,12 @@ fn extract_json_ast_features(root: &Value, f: &mut ExtractedFeatures) {
                 if llm_p >= 2 {
                     f.llm_params_schema = (llm_p as f32 / 4.0).min(1.0);
                 }
-
-                // Key-level structural indicators (only top few levels to avoid user prose inside nested strings)
                 if depth <= 3 {
                     for (k, v) in map {
                         let kl = k.to_ascii_lowercase();
-                        // OTel protocol envelope
+                        let ks = kl.as_str();
                         if matches!(
-                            kl.as_str(),
+                            ks,
                             "resourcespans"
                                 | "resourcemetrics"
                                 | "resourcelogs"
@@ -755,67 +688,17 @@ fn extract_json_ast_features(root: &Value, f: &mut ExtractedFeatures) {
                         ) {
                             f.otel_schema = 1.0;
                         }
-                        // Device / client telemetry fingerprint fields
-                        if matches!(
-                            kl.as_str(),
-                            "machineid"
-                                | "machine_id"
-                                | "deviceid"
-                                | "device_id"
-                                | "osversion"
-                                | "os_version"
-                                | "appversion"
-                                | "app_version"
-                                | "anonymousid"
-                                | "anonymous_id"
-                                | "distinct_id"
-                                | "distinctid"
-                                | "clientmetrics"
-                                | "client_metrics"
-                                | "eventbatch"
-                                | "event_batch"
-                                | "logevent"
-                                | "log_event"
-                                | "telemetry"
-                                | "requesttimems"
-                                | "sessionduration"
-                                | "clientinfo"
-                        ) {
+                        if FINGERPRINT_KEYS.contains(ks) {
                             fingerprint_hits += 1;
                         }
-                        // Feature flags / experiments
-                        if matches!(
-                            kl.as_str(),
-                            "statsigmetadata"
-                                | "statsig"
-                                | "exposures"
-                                | "featuregates"
-                                | "feature_gates"
-                                | "featureflags"
-                                | "feature_flags"
-                                | "dynamicconfigs"
-                                | "experiments"
-                                | "gate_value"
-                        ) {
+                        if FF_KEYS.contains(ks) {
                             ff_hits += 1;
                         }
-                        // Crash / exception diagnostics
-                        if matches!(
-                            kl.as_str(),
-                            "stacktrace"
-                                | "stack_trace"
-                                | "exception"
-                                | "breadcrumbs"
-                                | "crashreport"
-                                | "crash_report"
-                                | "minidump"
-                                | "sentry"
-                        ) {
+                        if CRASH_KEYS.contains(ks) {
                             crash_hits += 1;
                         }
-                        // Auth / OAuth
                         if matches!(
-                            kl.as_str(),
+                            ks,
                             "grant_type"
                                 | "refresh_token"
                                 | "client_id"
@@ -825,63 +708,48 @@ fn extract_json_ast_features(root: &Value, f: &mut ExtractedFeatures) {
                         ) {
                             auth_hits += 1;
                         }
-                        // Model catalog / quota / onboarding
                         if matches!(
-                            kl.as_str(),
+                            ks,
                             "cloudaicompanionproject" | "tierid" | "quota" | "availablemodels" | "clientmetadata"
                         ) {
                             catalog_hits += 1;
                         }
-
-                        // Homogeneous array analysis: event batches vs file/chunk upload batches
                         if let Value::Array(arr) = v {
                             if !arr.is_empty() {
                                 if matches!(
-                                    kl.as_str(),
+                                    ks,
                                     "events" | "batch" | "logs" | "metrics" | "spans" | "log_event" | "logevent"
                                 ) && arr.iter().take(4).all(Value::is_object)
                                 {
                                     event_array_score = (event_array_score + 0.9).min(1.2);
                                 }
-                                if matches!(
-                                    kl.as_str(),
-                                    "files" | "chunks" | "documents" | "blobs" | "nodes" | "entries"
-                                ) {
-                                    let file_objs = arr
-                                        .iter()
-                                        .take(8)
-                                        .filter(|item| {
-                                            item.as_object().is_some_and(|o| {
-                                                o.contains_key("path")
-                                                    || o.contains_key("relativePath")
-                                                    || o.contains_key("relative_path")
-                                                    || o.contains_key("filePath")
-                                                    || o.contains_key("file_path")
-                                                    || o.contains_key("merkle")
-                                                    || o.contains_key("contents")
-                                                    || o.contains_key("file_contents")
-                                            })
+                                if matches!(ks, "files" | "chunks" | "documents" | "blobs" | "nodes" | "entries")
+                                    && arr.iter().take(8).any(|item| {
+                                        item.as_object().is_some_and(|o| {
+                                            [
+                                                "path",
+                                                "relativePath",
+                                                "relative_path",
+                                                "filePath",
+                                                "file_path",
+                                                "merkle",
+                                                "contents",
+                                                "file_contents",
+                                            ]
+                                            .iter()
+                                            .any(|fk| o.contains_key(*fk))
                                         })
-                                        .count();
-                                    if file_objs > 0 {
-                                        file_array_score = (file_array_score + 0.9).min(1.2);
-                                    }
+                                    })
+                                {
+                                    file_array_score = (file_array_score + 0.9).min(1.2);
                                 }
                             }
                         }
-                        if matches!(
-                            kl.as_str(),
-                            "merkle" | "roothash" | "root_hash" | "embedding" | "embeddings"
-                        ) {
+                        if matches!(ks, "merkle" | "roothash" | "root_hash" | "embedding" | "embeddings") {
                             file_array_score = (file_array_score + 0.7).min(1.2);
                         }
-
-                        // Only recurse into shallow structural envelopes (never deep user tool schemas)
                         if depth < 3
-                            && !matches!(
-                                kl.as_str(),
-                                "tools" | "functions" | "functiondeclarations" | "systeminstruction"
-                            )
+                            && !matches!(ks, "tools" | "functions" | "functiondeclarations" | "systeminstruction")
                             && (v.is_object() || v.is_array())
                         {
                             stack.push((v, depth + 1));
@@ -890,25 +758,19 @@ fn extract_json_ast_features(root: &Value, f: &mut ExtractedFeatures) {
                 }
             }
             Value::Array(items) if depth < 2 => {
-                // Top-level array of event objects or file objects
-                let event_like = items
-                    .iter()
-                    .take(6)
-                    .filter(|it| {
-                        it.as_object().is_some_and(|o| {
-                            (o.contains_key("event") || o.contains_key("eventName") || o.contains_key("event_name"))
-                                && (o.contains_key("timestamp") || o.contains_key("time") || o.contains_key("ts"))
-                        })
+                if items.iter().take(6).any(|it| {
+                    it.as_object().is_some_and(|o| {
+                        ["event", "eventName", "event_name"].iter().any(|k| o.contains_key(*k))
+                            && ["timestamp", "time", "ts"].iter().any(|k| o.contains_key(*k))
                     })
-                    .count();
-                if event_like >= 1 {
+                }) {
                     event_array_score = (event_array_score + 0.9).min(1.2);
                 }
-                for item in items.iter().take(4) {
-                    if item.is_object() {
-                        stack.push((item, depth + 1));
-                    }
-                }
+                items
+                    .iter()
+                    .take(4)
+                    .filter(|i| i.is_object())
+                    .for_each(|i| stack.push((i, depth + 1)));
             }
             _ => {}
         }
@@ -941,48 +803,21 @@ fn contains_tool_result_frame(val: &Value, depth: usize) -> bool {
     }
     match val {
         Value::Object(map) => {
-            if map.get("role").and_then(Value::as_str) == Some("tool") {
-                return true;
-            }
-            if matches!(
-                map.get("type").and_then(Value::as_str),
-                Some("tool_result" | "function_call_output")
-            ) {
-                return true;
-            }
-            if map.contains_key("functionResponse") || map.contains_key("function_response") {
-                return true;
-            }
-            if let Some(c) = map.get("content").or_else(|| map.get("parts")) {
-                return contains_tool_result_frame(c, depth + 1);
-            }
-            false
+            map.get("role").and_then(Value::as_str) == Some("tool")
+                || matches!(
+                    map.get("type").and_then(Value::as_str),
+                    Some("tool_result" | "function_call_output")
+                )
+                || map.contains_key("functionResponse")
+                || map.contains_key("function_response")
+                || map
+                    .get("content")
+                    .or_else(|| map.get("parts"))
+                    .is_some_and(|c| contains_tool_result_frame(c, depth + 1))
         }
         Value::Array(arr) => arr.iter().take(12).any(|v| contains_tool_result_frame(v, depth + 1)),
         _ => false,
     }
-}
-
-fn count_ascii_ci_occurrences(haystack: &[u8], needle_lower: &[u8]) -> usize {
-    if needle_lower.is_empty() || haystack.len() < needle_lower.len() {
-        return 0;
-    }
-    let mut count = 0usize;
-    let mut i = 0usize;
-    let limit = haystack.len() - needle_lower.len();
-    while i <= limit {
-        if haystack[i..i + needle_lower.len()]
-            .iter()
-            .zip(needle_lower.iter())
-            .all(|(&a, &b)| a.to_ascii_lowercase() == b)
-        {
-            count += 1;
-            i += needle_lower.len();
-        } else {
-            i += 1;
-        }
-    }
-    count
 }
 
 fn has_top_level_json_array_key(trimmed: &str, key: &str) -> bool {
@@ -990,10 +825,7 @@ fn has_top_level_json_array_key(trimmed: &str, key: &str) -> bool {
         return false;
     }
     let bytes = trimmed.as_bytes();
-    let mut depth = 0usize;
-    let mut in_str = false;
-    let mut esc = false;
-    let mut i = 0usize;
+    let (mut depth, mut in_str, mut esc, mut i) = (0usize, false, false, 0usize);
     while i < bytes.len() {
         let b = bytes[i];
         if in_str {
@@ -1029,8 +861,7 @@ fn has_top_level_json_array_key(trimmed: &str, key: &str) -> bool {
                     }
                     i += 1;
                 }
-                let end = i.min(bytes.len());
-                let field_name = &trimmed[start..end];
+                let field_name = &trimmed[start..i.min(bytes.len())];
                 i = (i + 1).min(bytes.len());
                 while i < bytes.len() && bytes[i].is_ascii_whitespace() {
                     i += 1;
@@ -1055,304 +886,122 @@ fn has_top_level_json_array_key(trimmed: &str, key: &str) -> bool {
     false
 }
 
+/// Single-pass zero-allocation SIMD Aho-Corasick structural fallback for >128KB payloads.
+static FALLBACK_AC: Lazy<AhoCorasick> = Lazy::new(|| {
+    AhoCorasickBuilder::new()
+        .ascii_case_insensitive(true)
+        .build([
+            // 0..4 llm_params
+            "\"max_tokens\"",
+            "\"temperature\"",
+            "\"generationconfig\"",
+            "\"systeminstruction\"",
+            // 4..9 tool_result
+            "\"tool_result\"",
+            "\"function_call_output\"",
+            "\"functionresponse\"",
+            "\"role\":\"tool\"",
+            "\"role\": \"tool\"",
+            // 9..12 otel
+            "resourcespans",
+            "resourcemetrics",
+            "resourcelogs",
+            // 12..22 fingerprint (10 patterns)
+            "machineid",
+            "machine_id",
+            "deviceid",
+            "device_id",
+            "osversion",
+            "os_version",
+            "clientmetrics",
+            "eventbatch",
+            "anonymousid",
+            "distinct_id",
+            // 22..27 files (5 patterns)
+            "relativepath",
+            "relative_path",
+            "file_contents",
+            "filecontents",
+            "merkle",
+        ])
+        .expect("valid fallback ac")
+});
+
 fn extract_text_structural_fallback(slice: &str, f: &mut ExtractedFeatures) {
     let trimmed = slice.trim_start();
-    let lower = slice.to_ascii_lowercase();
     if has_top_level_json_array_key(trimmed, "messages") || has_top_level_json_array_key(trimmed, "contents") {
         f.conversation_schema = f.conversation_schema.max(0.85);
     }
-    if lower.contains("\"max_tokens\"")
-        || lower.contains("\"temperature\"")
-        || lower.contains("\"generationconfig\"")
-        || lower.contains("\"systeminstruction\"")
-    {
+    let mut seen = 0u32;
+    for m in FALLBACK_AC.find_overlapping_iter(slice) {
+        seen |= 1u32 << m.pattern().as_usize();
+    }
+    if (seen & 0b1111) != 0 {
         f.llm_params_schema = f.llm_params_schema.max(0.7);
     }
-    if lower.contains("\"tool_result\"")
-        || lower.contains("\"function_call_output\"")
-        || lower.contains("\"functionresponse\"")
-        || lower.contains("\"role\":\"tool\"")
-        || lower.contains("\"role\": \"tool\"")
-    {
+    if (seen & (0b1_1111 << 4)) != 0 {
         f.tool_result_schema = f.tool_result_schema.max(0.95);
     }
-    if lower.contains("resourcespans") || lower.contains("resourcemetrics") || lower.contains("resourcelogs") {
+    if (seen & (0b111 << 9)) != 0 {
         f.otel_schema = f.otel_schema.max(0.95);
     }
-    let fp = [
-        "machineid",
-        "machine_id",
-        "deviceid",
-        "device_id",
-        "osversion",
-        "os_version",
-        "clientmetrics",
-        "eventbatch",
-        "anonymousid",
-        "distinct_id",
-    ]
-    .iter()
-    .filter(|m| lower.contains(**m))
-    .count();
+    let fp = ((seen >> 12) & 0x3FF).count_ones();
     if fp >= 2 {
         f.device_fingerprint_score = f.device_fingerprint_score.max((fp as f32 / 3.0).min(1.0));
     }
-    let files = [
-        "relativepath",
-        "relative_path",
-        "file_contents",
-        "filecontents",
-        "merkle",
-    ]
-    .iter()
-    .filter(|m| lower.contains(**m))
-    .count();
+    let files = ((seen >> 22) & 0x1F).count_ones();
     if files >= 3 {
         f.codebase_batch_schema = f.codebase_batch_schema.max(0.85);
     }
 }
 
-static HOST_TOKEN_PRIORS: Lazy<HashMap<&'static str, (RequestPurpose, f64, &'static str)>> = Lazy::new(|| {
-    let mut m = HashMap::with_capacity(64);
-    for tok in [
-        "telemetry",
-        "metrics",
-        "clientmetrics",
-        "analytics",
-        "firebaselogging",
-        "logging",
-        "otlp",
-        "otel",
-        "datadoghq",
-        "posthog",
-        "segment",
-        "amplitude",
-        "mixpanel",
-        "honeycomb",
-        "newrelic",
-        "applicationinsights",
-        "vortex",
-        "mmstat",
-        "retcode",
-        "umeng",
-        "rudderstack",
-        "snowplowanalytics",
-        "heapanalytics",
-        "fullstory",
-        "pendo",
-        "clarity",
-        "plausible",
-        "measurement",
-        "beacon",
-        "cloudtrace",
-        "monitoring",
-    ] {
-        m.insert(tok, (RequestPurpose::Telemetry, 4.4, "telemetry host morphology"));
-    }
-    for tok in [
-        "statsig",
-        "statsigapi",
-        "featuregates",
-        "launchdarkly",
-        "growthbook",
-        "optimizely",
-    ] {
-        m.insert(tok, (RequestPurpose::FeatureFlags, 4.8, "feature-flag host morphology"));
-    }
-    for tok in [
-        "sentry",
-        "crash",
-        "crashlytics",
-        "crashlyticsreports",
-        "bugsnag",
-        "rollbar",
-        "backtrace",
-        "raygun",
-        "clouderrorreporting",
-        "livediagnostics",
-    ] {
-        m.insert(
-            tok,
-            (RequestPurpose::CrashReport, 4.8, "crash/diagnostic host morphology"),
-        );
-    }
-    for tok in ["webchannel", "realtime", "ws", "wss", "socket"] {
-        m.insert(tok, (RequestPurpose::RealtimeSync, 4.4, "realtime channel host"));
-    }
-    for tok in ["oauth", "oauth2", "auth", "auth0", "login", "accounts", "sso"] {
-        m.insert(tok, (RequestPurpose::AuthAccount, 4.2, "auth/account host"));
-    }
-    for tok in ["update", "updates", "releases", "marketplace", "downloads", "vsx"] {
-        m.insert(tok, (RequestPurpose::UpdateExtension, 4.0, "update/marketplace host"));
-    }
-    for tok in ["upload", "uploads", "storage", "blob", "s3", "cloudflarestorage"] {
-        m.insert(tok, (RequestPurpose::FileUpload, 3.6, "object-storage host"));
-    }
-    for tok in ["repo", "repo1", "repo42"] {
-        m.insert(tok, (RequestPurpose::CodebaseIndexing, 4.2, "code-sync host"));
+fn build_prior_map(
+    groups: &[(&'static str, RequestPurpose, f64, &'static str)],
+) -> FxHashMap<&'static str, (RequestPurpose, f64, &'static str)> {
+    let mut m = FxHashMap::default();
+    for &(words, purpose, weight, tag) in groups {
+        for tok in words.split_whitespace() {
+            m.insert(tok, (purpose, weight, tag));
+        }
     }
     m
+}
+
+static HOST_TOKEN_PRIORS: Lazy<FxHashMap<&'static str, (RequestPurpose, f64, &'static str)>> = Lazy::new(|| {
+    use RequestPurpose::*;
+    build_prior_map(&[
+        ("telemetry metrics clientmetrics analytics firebaselogging logging otlp otel datadoghq posthog segment amplitude mixpanel honeycomb newrelic applicationinsights vortex mmstat retcode umeng rudderstack snowplowanalytics heapanalytics fullstory pendo clarity plausible measurement beacon cloudtrace monitoring", Telemetry, 4.4, "telemetry host morphology"),
+        ("statsig statsigapi featuregates launchdarkly growthbook optimizely", FeatureFlags, 4.8, "feature-flag host morphology"),
+        ("sentry crash crashlytics crashlyticsreports bugsnag rollbar backtrace raygun clouderrorreporting livediagnostics", CrashReport, 4.8, "crash/diagnostic host morphology"),
+        ("webchannel realtime ws wss socket", RealtimeSync, 4.4, "realtime channel host"),
+        ("oauth oauth2 auth auth0 login accounts sso", AuthAccount, 4.2, "auth/account host"),
+        ("update updates releases marketplace downloads vsx", UpdateExtension, 4.0, "update/marketplace host"),
+        ("upload uploads storage blob s3 cloudflarestorage", FileUpload, 3.6, "object-storage host"),
+        ("repo repo1 repo42", CodebaseIndexing, 4.2, "code-sync host"),
+    ])
 });
 
-static PATH_TOKEN_PRIORS: Lazy<HashMap<&'static str, (RequestPurpose, f64, &'static str)>> = Lazy::new(|| {
-    let mut m = HashMap::with_capacity(96);
-    for tok in [
-        "telemetry",
-        "analytics",
-        "metrics",
-        "metric",
-        "traces",
-        "otlp",
-        "otel",
-        "rgstr",
-        "clearcut",
-        "beacon",
-        "beacons",
-        "logevent",
-        "logevents",
-        "batchlog",
-        "clientmetrics",
-        "capture",
-        "collect",
-        "track",
-        "identify",
-        "ces",
-    ] {
-        m.insert(tok, (RequestPurpose::Telemetry, 4.4, "telemetry path/RPC token"));
-    }
-    for tok in [
-        "statsig",
-        "featuregates",
-        "featuregate",
-        "featureflags",
-        "featureflag",
-        "experiments",
-        "experiment",
-        "abtest",
-        "remoteconfig",
-        "launchdarkly",
-    ] {
-        m.insert(tok, (RequestPurpose::FeatureFlags, 4.8, "feature-flag path token"));
-    }
-    for tok in [
-        "crash",
-        "crashes",
-        "crashlytics",
-        "minidump",
-        "sentry",
-        "bugsnag",
-        "rollbar",
-        "feedback",
-        "bugreport",
-        "diagnostic",
-        "diagnostics",
-        "errorreporting",
-        "errorreport",
-    ] {
-        m.insert(tok, (RequestPurpose::CrashReport, 4.8, "crash/diagnostic path token"));
-    }
-    for tok in [
-        "embeddings",
-        "embedding",
-        "merkle",
-        "indexing",
-        "codebase",
-        "vector",
-        "vectors",
-        "repositoryservice",
-        "reposervice",
-        "chunks",
-    ] {
-        m.insert(
-            tok,
-            (RequestPurpose::CodebaseIndexing, 4.6, "codebase-indexing path token"),
-        );
-    }
-    for tok in ["files", "uploads", "upload", "attachments", "archive", "bundle"] {
-        m.insert(tok, (RequestPurpose::FileUpload, 4.0, "file-upload path token"));
-    }
-    for tok in [
-        "tunnel",
-        "tunnels",
-        "webchannel",
-        "realtime",
-        "channel",
-        "channels",
-        "subscribe",
-        "heartbeat",
-        "keepalive",
-        "ping",
-        "health",
-        "healthz",
-        "healthservice",
-        "liveness",
-        "readiness",
-    ] {
-        m.insert(tok, (RequestPurpose::RealtimeSync, 4.6, "realtime/tunnel path token"));
-    }
-    for tok in [
-        "oauth",
-        "oauth2",
-        "login",
-        "logout",
-        "signin",
-        "signout",
-        "auth",
-        "authservice",
-        "userinfo",
-        "whoami",
-        "billing",
-        "subscription",
-        "subscriptions",
-        "license",
-        "entitlement",
-        "entitlements",
-        "credits",
-        "verify",
-    ] {
-        m.insert(tok, (RequestPurpose::AuthAccount, 4.4, "auth/account path token"));
-    }
-    for tok in [
-        "models",
-        "quota",
-        "quotas",
-        "capabilities",
-        "onboard",
-        "onboarding",
-        "loadcodeassist",
-        "dashboardservice",
-        "preferences",
-        "settings",
-    ] {
-        m.insert(tok, (RequestPurpose::ModelCatalog, 4.2, "catalog/quota path token"));
-    }
-    for tok in [
-        "update",
-        "updates",
-        "upgrade",
-        "releases",
-        "release",
-        "marketplace",
-        "extensions",
-        "extension",
-        "plugins",
-        "vsix",
-        "changelog",
-    ] {
-        m.insert(
-            tok,
-            (RequestPurpose::UpdateExtension, 4.2, "update/extension path token"),
-        );
-    }
-    m
+static PATH_TOKEN_PRIORS: Lazy<FxHashMap<&'static str, (RequestPurpose, f64, &'static str)>> = Lazy::new(|| {
+    use RequestPurpose::*;
+    build_prior_map(&[
+        ("telemetry analytics metrics metric traces otlp otel rgstr clearcut beacon beacons logevent logevents batchlog clientmetrics capture collect track identify ces", Telemetry, 4.4, "telemetry path/RPC token"),
+        ("statsig featuregates featuregate featureflags featureflag experiments experiment abtest remoteconfig launchdarkly", FeatureFlags, 4.8, "feature-flag path token"),
+        ("crash crashes crashlytics minidump sentry bugsnag rollbar feedback bugreport diagnostic diagnostics errorreporting errorreport", CrashReport, 4.8, "crash/diagnostic path token"),
+        ("embeddings embedding merkle indexing codebase vector vectors repositoryservice reposervice chunks", CodebaseIndexing, 4.6, "codebase-indexing path token"),
+        ("files uploads upload attachments archive bundle", FileUpload, 4.0, "file-upload path token"),
+        ("tunnel tunnels webchannel realtime channel channels subscribe heartbeat keepalive ping health healthz healthservice liveness readiness", RealtimeSync, 4.6, "realtime/tunnel path token"),
+        ("oauth oauth2 login logout signin signout auth authservice userinfo whoami billing subscription subscriptions license entitlement entitlements credits verify", AuthAccount, 4.4, "auth/account path token"),
+        ("models quota quotas capabilities onboard onboarding loadcodeassist dashboardservice preferences settings", ModelCatalog, 4.2, "catalog/quota path token"),
+        ("update updates upgrade releases release marketplace extensions extension plugins vsix changelog", UpdateExtension, 4.2, "update/extension path token"),
+    ])
 });
 
-/// Score morphological tokens extracted from destination hostname labels via O(1) prior lookup.
 fn score_host_morphology(
     raw_host: &str,
     logits: &mut [f64; NUM_CLASSES],
     reasons: &mut Vec<(usize, f64, &'static str)>,
 ) {
+    use RequestPurpose::*;
     let host = raw_host
         .trim()
         .trim_matches(['[', ']'])
@@ -1368,7 +1017,6 @@ fn score_host_morphology(
             reasons.push((idx, w, tag));
         }
     };
-
     let labels: Vec<&str> = host.split('.').collect();
     let first = labels.first().copied().unwrap_or("");
     for tok in &tokenize_words(&host) {
@@ -1376,44 +1024,41 @@ fn score_host_morphology(
             bump(purpose, weight, tag);
         }
     }
-
-    // Specific multi-label morphological patterns
     if first == "ab" && host.contains("chatgpt") {
-        bump(RequestPurpose::FeatureFlags, 4.8, "A/B experiment host");
+        bump(FeatureFlags, 4.8, "A/B experiment host");
     }
     if first == "play" && host.ends_with(".googleapis.com") {
-        bump(RequestPurpose::Telemetry, 4.6, "Clearcut telemetry host");
+        bump(Telemetry, 4.6, "Clearcut telemetry host");
     }
-    if (first == "t" || first == "events")
+    if matches!(first, "t" | "events")
         && (host.ends_with(".cursor.sh") || host.ends_with(".x.ai") || host.contains("microsoft.com"))
     {
-        bump(RequestPurpose::Telemetry, 4.4, "event-collector host");
+        bump(Telemetry, 4.4, "event-collector host");
     }
     if first == "dc" && host.ends_with(".visualstudio.com") {
-        bump(RequestPurpose::Telemetry, 4.4, "IDE telemetry host");
+        bump(Telemetry, 4.4, "IDE telemetry host");
     }
-    if (first == "events" || first == "logs" || first == "traces" || first == "collector") && labels.len() >= 3 {
-        bump(RequestPurpose::Telemetry, 2.8, "event/log collector subdomain");
+    if matches!(first, "events" | "logs" | "traces" | "collector") && labels.len() >= 3 {
+        bump(Telemetry, 2.8, "event/log collector subdomain");
     }
     if host.contains("split.io") {
-        bump(RequestPurpose::FeatureFlags, 4.6, "feature-flag host morphology");
+        bump(FeatureFlags, 4.6, "feature-flag host morphology");
     }
     if is_builtin_ai_mitm_host(&host) && !host.contains("webchannel") && !host.starts_with("repo") {
-        bump(RequestPurpose::ChatInference, 0.7, "");
+        bump(ChatInference, 0.7, "");
     }
 }
 
-/// Score morphological tokens extracted from URL path and RPC action names via O(1) prior lookup.
 fn score_path_morphology(
     path: &str,
     method: &str,
     logits: &mut [f64; NUM_CLASSES],
     reasons: &mut Vec<(usize, f64, &'static str)>,
 ) {
+    use RequestPurpose::*;
     let path_only = path.split('?').next().unwrap_or(path);
     let path_lower = path_only.to_ascii_lowercase();
     let words = tokenize_words(path_only);
-
     let mut bump = |p: RequestPurpose, w: f64, tag: &'static str| {
         let idx = class_idx(p);
         logits[idx] += w;
@@ -1421,100 +1066,91 @@ fn score_path_morphology(
             reasons.push((idx, w, tag));
         }
     };
-
     let has = |w: &str| words.iter().any(|t| t == w);
+    let has_any = |list: &[&str]| list.iter().any(|w| has(w));
 
-    // Token counting
     if path_lower.contains("count_tokens")
         || path_lower.contains("counttokens")
         || has("tokenize")
-        || (has("count") && (has("token") || has("tokens")))
+        || (has("count") && has_any(&["token", "tokens"]))
     {
-        bump(RequestPurpose::TokenCount, 5.8, "token-count endpoint");
+        bump(TokenCount, 5.8, "token-count endpoint");
         return;
     }
-
-    // Inline / FIM / Tab code completion
-    if path_lower.contains("/fim/")
-        || path_lower.contains("streamcpp")
-        || path_lower.contains("cppservice")
-        || path_lower.contains("inlinecompletion")
-        || path_lower.contains("autocomplete")
-        || path_lower.contains("completecode")
-        || ((has("inline") || has("tab") || has("fim")) && (has("completion") || has("completions") || has("complete")))
+    if [
+        "/fim/",
+        "streamcpp",
+        "cppservice",
+        "inlinecompletion",
+        "autocomplete",
+        "completecode",
+    ]
+    .iter()
+    .any(|p| path_lower.contains(p))
+        || (has_any(&["inline", "tab", "fim"]) && has_any(&["completion", "completions", "complete"]))
     {
-        bump(RequestPurpose::InlineCompletion, 5.4, "inline-completion endpoint");
+        bump(InlineCompletion, 5.4, "inline-completion endpoint");
         return;
     }
-
-    // Model inference RPC / REST paths
-    if path_lower.contains("/v1/messages")
-        || path_lower.contains("/chat/completions")
-        || path_lower.contains("/v1/completions")
-        || path_lower.contains("/v1/responses")
-        || path_lower.contains(":generatecontent")
-        || path_lower.contains(":streamgeneratecontent")
-        || path_lower.contains("/v1/complete")
-        || path_lower.contains("streamunifiedchat")
-        || path_lower.contains("aiservice/streamchat")
-        || path_lower.contains("chatservice/")
+    if [
+        "/v1/messages",
+        "/chat/completions",
+        "/v1/completions",
+        "/v1/responses",
+        ":generatecontent",
+        ":streamgeneratecontent",
+        "/v1/complete",
+        "streamunifiedchat",
+        "aiservice/streamchat",
+        "chatservice/",
+    ]
+    .iter()
+    .any(|p| path_lower.contains(p))
     {
-        bump(RequestPurpose::ChatInference, 4.4, "inference endpoint");
+        bump(ChatInference, 4.4, "inference endpoint");
         return;
     }
 
     let is_get = method.eq_ignore_ascii_case("GET");
     for tok in &words {
         if let Some(&(purpose, weight, tag)) = PATH_TOKEN_PRIORS.get(tok.as_str()) {
-            if purpose == RequestPurpose::FileUpload && is_get {
-                continue;
+            if purpose != FileUpload || !is_get {
+                bump(purpose, weight, tag);
             }
-            bump(purpose, weight, tag);
         }
     }
 
-    // Compositional two-word RPC verb + noun combinations (catches camelCase actions like
-    // `recordCodeAssistMetrics`, `logCodeAssistEvent`, `fetchAvailableModels`, `retrieveUserQuota`,
-    // `loadCodeAssist`, `checkFeatureFlag`, `reportError`, `syncWorkspace`)
-    if (has("event") || has("events") || has("log") || has("logs") || has("logging") || has("usage") || has("stats"))
-        && (has("log")
-            || has("logs")
-            || has("logging")
-            || has("batch")
-            || has("record")
-            || has("report")
-            || has("submit")
-            || has("send")
-            || has("ingest"))
+    if has_any(&["event", "events", "log", "logs", "logging", "usage", "stats"])
+        && has_any(&[
+            "log", "logs", "logging", "batch", "record", "report", "submit", "send", "ingest",
+        ])
     {
-        bump(RequestPurpose::Telemetry, 4.4, "event-logging RPC verb");
+        bump(Telemetry, 4.4, "event-logging RPC verb");
     }
-    if (has("feature") || has("ab") || has("remote"))
-        && (has("flag") || has("flags") || has("gate") || has("gates") || has("test") || has("config"))
+    if has_any(&["feature", "ab", "remote"]) && has_any(&["flag", "flags", "gate", "gates", "test", "config"]) {
+        bump(FeatureFlags, 4.6, "feature-gate RPC verb");
+    }
+    if has_any(&["error", "exception", "bug", "issue"]) && has_any(&["report", "reports", "reporting", "submit", "log"])
     {
-        bump(RequestPurpose::FeatureFlags, 4.6, "feature-gate RPC verb");
+        bump(CrashReport, 4.6, "error-report RPC verb");
     }
-    if (has("error") || has("exception") || has("bug") || has("issue"))
-        && (has("report") || has("reports") || has("reporting") || has("submit") || has("log"))
-    {
-        bump(RequestPurpose::CrashReport, 4.6, "error-report RPC verb");
-    }
-    if (has("code") && has("assist") && (has("load") || has("onboard") || has("status")))
-        || (has("user") && (has("status") || has("quota")))
+    if (has("code") && has("assist") && has_any(&["load", "onboard", "status"]))
+        || (has("user") && has_any(&["status", "quota"]))
         || (has("available") && has("models"))
     {
-        bump(RequestPurpose::ModelCatalog, 4.5, "client catalog/quota RPC");
+        bump(ModelCatalog, 4.5, "client catalog/quota RPC");
     }
-    if (has("workspace") || has("repo") || has("index")) && (has("sync") || has("upload")) {
-        bump(RequestPurpose::CodebaseIndexing, 4.4, "workspace sync RPC");
+    if has_any(&["workspace", "repo", "index"]) && has_any(&["sync", "upload"]) {
+        bump(CodebaseIndexing, 4.4, "workspace sync RPC");
     }
-    if path_lower.ends_with("/v1/initialize") && logits[class_idx(RequestPurpose::FeatureFlags)] > 0.0 {
-        let idx = class_idx(RequestPurpose::FeatureFlags);
+    drop(bump);
+    if path_lower.ends_with("/v1/initialize") && logits[class_idx(FeatureFlags)] > 0.0 {
+        let idx = class_idx(FeatureFlags);
         logits[idx] += 2.2;
         reasons.push((idx, 2.2, "feature-flag init"));
     }
-    if path_lower.contains("/envelope") && logits[class_idx(RequestPurpose::CrashReport)] > 0.0 {
-        let idx = class_idx(RequestPurpose::CrashReport);
+    if path_lower.contains("/envelope") && logits[class_idx(CrashReport)] > 0.0 {
+        let idx = class_idx(CrashReport);
         logits[idx] += 2.2;
         reasons.push((idx, 2.2, "crash envelope"));
     }
@@ -1537,115 +1173,75 @@ fn last_action_segment(path: &str) -> &str {
 mod tests {
     use super::*;
 
+    fn classify_post(host: &str, path: &str, body: &str, repeat_count: u32) -> ClassificationResult {
+        RequestClassifier::classify(&ClassificationInput {
+            method: "POST",
+            host: Some(host),
+            path,
+            content_type: Some("application/json"),
+            content_encoding: None,
+            headers: None,
+            raw_bytes: body.as_bytes(),
+            body_text: Some(body),
+            bytes_sent_override: None,
+            bytes_received_override: None,
+            repeat_count,
+        })
+    }
+
     #[test]
     fn generalizes_to_unseen_hosts_via_json_ast_and_statistics() {
-        // Brand-new unseen domain sending structured event telemetry batch
-        let tel_body = r#"{"events":[{"event":"session_tick","ts":1732200000,"os_version":"win11","device_id":"d-99","app_version":"1.2.3"}]}"#;
-        let res = RequestClassifier::classify(&ClassificationInput {
-            method: "POST",
-            host: Some("pulse.acme-unseen.io"),
-            path: "/v2/ingest",
-            content_type: Some("application/json"),
-            content_encoding: None,
-            headers: None,
-            raw_bytes: tel_body.as_bytes(),
-            body_text: Some(tel_body),
-            bytes_sent_override: None,
-            bytes_received_override: None,
-            repeat_count: 5,
-        });
-        assert_eq!(res.purpose, RequestPurpose::Telemetry);
-        assert!(res.confidence > 0.85, "confidence={}", res.confidence);
-        assert!(res.telemetry_prob > 0.90);
-
-        // Brand-new unseen domain hosting OpenAI-compatible chat inference
-        let chat_body = r#"{"model":"qwen3-coder","stream":true,"temperature":0.2,"messages":[{"role":"user","content":"explain telemetry and machine_id"}]}"#;
-        let chat = RequestClassifier::classify(&ClassificationInput {
-            method: "POST",
-            host: Some("llm-gateway.unseen-corp.dev"),
-            path: "/custom/infer",
-            content_type: Some("application/json"),
-            content_encoding: None,
-            headers: None,
-            raw_bytes: chat_body.as_bytes(),
-            body_text: Some(chat_body),
-            bytes_sent_override: None,
-            bytes_received_override: None,
-            repeat_count: 1,
-        });
-        assert_eq!(chat.purpose, RequestPurpose::ChatInference);
-        assert!(chat.confidence > 0.90, "chat confidence={}", chat.confidence);
-        assert!(
-            chat.telemetry_prob < 0.05,
-            "chat telemetry_prob={}",
-            chat.telemetry_prob
+        let res = classify_post(
+            "pulse.acme-unseen.io",
+            "/v2/ingest",
+            r#"{"events":[{"event":"session_tick","ts":1732200000,"os_version":"win11","device_id":"d-99","app_version":"1.2.3"}]}"#,
+            5,
         );
+        assert!(res.purpose == RequestPurpose::Telemetry && res.confidence > 0.85 && res.telemetry_prob > 0.90);
 
-        // Brand-new unseen domain receiving multi-file workspace batch
-        let batch_body = r#"{"merkle":"abc123","files":[{"relative_path":"src/a.rs","contents":"fn a(){}"},{"relative_path":"src/b.rs","contents":"fn b(){}"}]}"#;
-        let batch = RequestClassifier::classify(&ClassificationInput {
-            method: "POST",
-            host: Some("sync.unseen-ide.dev"),
-            path: "/api/push",
-            content_type: Some("application/json"),
-            content_encoding: None,
-            headers: None,
-            raw_bytes: batch_body.as_bytes(),
-            body_text: Some(batch_body),
-            bytes_sent_override: None,
-            bytes_received_override: None,
-            repeat_count: 1,
-        });
-        assert_eq!(batch.purpose, RequestPurpose::CodebaseIndexing);
-        assert!(batch.bulk_upload_prob > 0.80);
+        let chat = classify_post(
+            "llm-gateway.unseen-corp.dev",
+            "/custom/infer",
+            r#"{"model":"qwen3-coder","stream":true,"temperature":0.2,"messages":[{"role":"user","content":"explain telemetry and machine_id"}]}"#,
+            1,
+        );
+        assert!(chat.purpose == RequestPurpose::ChatInference && chat.confidence > 0.90 && chat.telemetry_prob < 0.05);
+
+        let batch = classify_post(
+            "sync.unseen-ide.dev",
+            "/api/push",
+            r#"{"merkle":"abc123","files":[{"relative_path":"src/a.rs","contents":"fn a(){}"},{"relative_path":"src/b.rs","contents":"fn b(){}"}]}"#,
+            1,
+        );
+        assert!(batch.purpose == RequestPurpose::CodebaseIndexing && batch.bulk_upload_prob > 0.80);
     }
 
     #[test]
     fn detects_unseen_otel_and_header_telemetry_and_fim_completions() {
-        let otel_body = r#"{"resourceSpans":[{"scopeSpans":[{"spans":[{"name":"tool.exec"}]}]}]}"#;
-        let otel = RequestClassifier::classify(&ClassificationInput {
-            method: "POST",
-            host: Some("collector.internal-vendor.net"),
-            path: "/api/submit",
-            content_type: Some("application/json"),
-            content_encoding: None,
-            headers: None,
-            raw_bytes: otel_body.as_bytes(),
-            body_text: Some(otel_body),
-            bytes_sent_override: None,
-            bytes_received_override: None,
-            repeat_count: 1,
-        });
-        assert_eq!(otel.purpose, RequestPurpose::Telemetry);
-        assert!(otel.confidence > 0.90);
+        let otel = classify_post(
+            "collector.internal-vendor.net",
+            "/api/submit",
+            r#"{"resourceSpans":[{"scopeSpans":[{"spans":[{"name":"tool.exec"}]}]}]}"#,
+            1,
+        );
+        assert!(otel.purpose == RequestPurpose::Telemetry && otel.confidence > 0.90);
 
-        let fim_body =
-            r#"{"model":"codestral","prefix":"fn add(a: i32, b: i32) -> i32 {","suffix":"}","max_tokens":128}"#;
-        let fim = RequestClassifier::classify(&ClassificationInput {
-            method: "POST",
-            host: Some("api.custom-ai.dev"),
-            path: "/complete",
-            content_type: Some("application/json"),
-            content_encoding: None,
-            headers: None,
-            raw_bytes: fim_body.as_bytes(),
-            body_text: Some(fim_body),
-            bytes_sent_override: None,
-            bytes_received_override: None,
-            repeat_count: 1,
-        });
-        assert_eq!(fim.purpose, RequestPurpose::InlineCompletion);
-        assert!(fim.confidence > 0.80);
+        let fim = classify_post(
+            "api.custom-ai.dev",
+            "/complete",
+            r#"{"model":"codestral","prefix":"fn add(a: i32, b: i32) -> i32 {","suffix":"}","max_tokens":128}"#,
+            1,
+        );
+        assert!(fim.purpose == RequestPurpose::InlineCompletion && fim.confidence > 0.80);
     }
 
     #[test]
     fn shannon_entropy_separates_text_from_compressed_binary() {
-        let text = b"{\"hello\":\"world\",\"status\":\"ok\",\"count\":42}";
         let mut pseudo_random = [0u8; 256];
         for (i, b) in pseudo_random.iter_mut().enumerate() {
             *b = i as u8;
         }
-        assert!(shannon_entropy_bits(text) < 5.0);
+        assert!(shannon_entropy_bits(b"{\"hello\":\"world\",\"status\":\"ok\",\"count\":42}") < 5.0);
         assert!(shannon_entropy_bits(&pseudo_random) > 7.9);
     }
 }

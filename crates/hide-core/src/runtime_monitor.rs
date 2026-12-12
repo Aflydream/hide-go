@@ -12,24 +12,22 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const PROCESS_CACHE_TTL: Duration = Duration::from_secs(4);
 const TCP_OWNER_CACHE_TTL: Duration = Duration::from_secs(30);
 const MAX_TCP_OWNER_CACHE: usize = 512;
 
-/// Snapshot of a single running OS process.
 #[derive(Debug, Clone)]
 pub struct ProcessEntry {
     pub pid: u32,
     pub ppid: u32,
     pub name: String,
     pub exe_path: Option<String>,
-    /// Unix epoch seconds when the process started, if available from the OS.
     pub started_epoch_secs: Option<u64>,
 }
 
-/// Resolved local client process behind an incoming proxy TCP connection.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ClientAttribution {
@@ -43,7 +41,6 @@ pub struct ClientAttribution {
 }
 
 impl ClientAttribution {
-    /// Concise display label stored on audit records (e.g. `"node.exe (via Pi)"`).
     pub fn display_label(&self) -> String {
         match (self.is_companion, self.harness) {
             (true, Some(h)) => format!("{} (via {})", self.process_name, h.display_name()),
@@ -52,17 +49,14 @@ impl ClientAttribution {
     }
 }
 
-/// Companion or child process running alongside a detected AI harness.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct CompanionProcessInfo {
     pub pid: u32,
     pub name: String,
-    /// `"child"` (descendant in process tree) or `"sibling"` (same install directory).
     pub relation: String,
 }
 
-/// Live runtime status for a harness that is currently executing on this machine.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct RunningHarnessNotice {
@@ -77,14 +71,12 @@ pub struct RunningHarnessNotice {
     pub companions: Vec<CompanionProcessInfo>,
 }
 
-/// Listening local TCP loopback endpoint owned by another local process.
 #[derive(Debug, Clone)]
 pub struct LocalListener {
     pub port: u16,
     pub pid: u32,
 }
 
-/// Cached process-tree snapshot with fast PID lookup and parent/child traversal.
 #[derive(Debug, Clone, Default)]
 pub struct ProcessSnapshot {
     pub by_pid: HashMap<u32, ProcessEntry>,
@@ -104,15 +96,10 @@ impl ProcessSnapshot {
         Self { by_pid, children }
     }
 
-    /// Walk up the parent chain from `pid` (bounded depth to guard against PID reuse cycles).
     pub fn ancestors(&self, pid: u32) -> Vec<&ProcessEntry> {
-        let mut out = Vec::new();
-        let mut seen = HashSet::new();
-        let mut cur = pid;
+        let (mut out, mut seen, mut cur) = (Vec::new(), HashSet::new(), pid);
         for _ in 0..16 {
-            let Some(entry) = self.by_pid.get(&cur) else {
-                break;
-            };
+            let Some(entry) = self.by_pid.get(&cur) else { break };
             if !seen.insert(cur) {
                 break;
             }
@@ -125,13 +112,8 @@ impl ProcessSnapshot {
         out
     }
 
-    /// Collect all descendant PIDs below `root_pid` (breadth-first, cycle-safe).
     pub fn descendants(&self, root_pid: u32) -> Vec<&ProcessEntry> {
-        let mut out = Vec::new();
-        let mut visited = HashSet::new();
-        visited.insert(root_pid);
-        let mut queue = VecDeque::new();
-        queue.push_back(root_pid);
+        let (mut out, mut visited, mut queue) = (Vec::new(), HashSet::from([root_pid]), VecDeque::from([root_pid]));
         while let Some(pid) = queue.pop_front() {
             if let Some(kids) = self.children.get(&pid) {
                 for &kid in kids {
@@ -153,12 +135,11 @@ impl ProcessSnapshot {
 
 type PeerAttributionCache = HashMap<(u16, u16), (Instant, Option<ClientAttribution>)>;
 
-/// Shared runtime monitor cached inside `GatewayState`.
 pub struct RuntimeMonitor {
     gateway_started_epoch: u64,
     connect_epochs: RwLock<HashMap<HarnessKind, u64>>,
     proc_cache: RwLock<Option<(Instant, ProcessSnapshot)>>,
-    profile_cache: RwLock<Option<(Instant, Vec<HarnessProfile>)>>,
+    profile_cache: RwLock<Option<(Instant, Arc<Vec<HarnessProfile>>)>>,
     peer_cache: RwLock<PeerAttributionCache>,
 }
 
@@ -180,24 +161,27 @@ impl RuntimeMonitor {
     }
 
     pub fn update_cached_profiles(&self, profiles: Vec<HarnessProfile>) {
-        *self.profile_cache.write() = Some((Instant::now(), profiles));
+        *self.profile_cache.write() = Some((Instant::now(), Arc::new(profiles)));
     }
 
-    pub fn cached_profiles_or_static(&self, proxy_port: u16) -> Vec<HarnessProfile> {
+    /// Zero-clone Arc view of cached harness profiles (replaces cloning ~120 strings per request).
+    pub fn cached_profiles_arc(&self, proxy_port: u16) -> Arc<Vec<HarnessProfile>> {
         if let Some((at, profiles)) = self.profile_cache.read().as_ref() {
             if at.elapsed() < Duration::from_secs(60) {
                 return profiles.clone();
             }
         }
-        crate::harness::get_all_harness_profiles(proxy_port)
+        Arc::new(crate::harness::get_all_harness_profiles(proxy_port))
+    }
+
+    pub fn cached_profiles_or_static(&self, proxy_port: u16) -> Vec<HarnessProfile> {
+        (*self.cached_profiles_arc(proxy_port)).clone()
     }
 
     pub fn gateway_started_epoch(&self) -> u64 {
         self.gateway_started_epoch
     }
 
-    /// Record when a harness was just connected via Hide-Go so already-running processes
-    /// started before that instant are flagged as needing a restart until live traffic arrives.
     pub fn mark_harness_connected(&self, kind: HarnessKind) {
         self.connect_epochs.write().insert(kind, now_epoch_secs());
     }
@@ -213,8 +197,6 @@ impl RuntimeMonitor {
         fresh
     }
 
-    /// Attribute an incoming loopback proxy connection (`peer_addr -> server_port`) to its
-    /// originating local process and (via process tree / install dir affinity) parent harness.
     pub fn attribute_connection(
         &self,
         peer_addr: Option<SocketAddr>,
@@ -231,8 +213,7 @@ impl RuntimeMonitor {
                 return cached.clone();
             }
         }
-        let pid = lookup_local_tcp_owner_pid(addr, server_port);
-        let attr = pid.and_then(|p| {
+        let attr = lookup_local_tcp_owner_pid(addr, server_port).and_then(|p| {
             let snap = self.snapshot();
             resolve_pid_attribution(&snap, p, profiles)
         });
@@ -247,7 +228,6 @@ impl RuntimeMonitor {
         attr
     }
 
-    /// Inspect all running harnesses, their companion/child processes, and restart reminders.
     pub fn inspect_running_harnesses(&self, profiles: &[HarnessProfile]) -> Vec<RunningHarnessNotice> {
         let snap = self.snapshot();
         let connect_epochs = self.connect_epochs.read().clone();
@@ -276,29 +256,62 @@ fn normalized_path_lower(p: &str) -> String {
     p.trim().replace('\\', "/").to_ascii_lowercase()
 }
 
-/// Match a single process to a `HarnessKind` using binary stem and install-directory affinity.
+type HarnessProcSpec = (
+    HarnessKind,
+    &'static [&'static str],
+    &'static [&'static str],
+    &'static [&'static str],
+);
+
+const HARNESS_PROC_TABLE: &[HarnessProcSpec] = &[
+    (HarnessKind::ClaudeCode, &["claude", "claude-code"], &[], &[]),
+    (HarnessKind::Codex, &["codex"], &[], &[]),
+    (
+        HarnessKind::Antigravity,
+        &["antigravity", "agy"],
+        &[],
+        &["/antigravity/", "/.gemini/antigravity/"],
+    ),
+    (HarnessKind::Zcode, &["zcode"], &[], &["/zcode/"]),
+    (
+        HarnessKind::Qoder,
+        &["qoder", "qodercn"],
+        &[],
+        &["/qoder/", "/qodercn/"],
+    ),
+    (HarnessKind::Cursor, &["cursor"], &[], &["/cursor/"]),
+    (HarnessKind::GrokBuild, &["grok", "grok-build", "grok bot"], &[], &[]),
+    (
+        HarnessKind::Pi,
+        &["pi"],
+        &[],
+        &["/@earendil-works/pi-coding-agent/", "/.pi/agent/"],
+    ),
+    (
+        HarnessKind::OpenKodo,
+        &["openkodo", "openkodo-code"],
+        &["openkodod"],
+        &["/openkodo/"],
+    ),
+];
+
 pub fn match_process_harness(entry: &ProcessEntry, profiles: &[HarnessProfile]) -> Option<HarnessKind> {
     let stem = normalized_stem(&entry.name);
     let exe_norm = entry.exe_path.as_deref().map(normalized_path_lower);
 
-    // 1. Direct executable-name / install-root affinity against discovered harness paths.
-    for profile in profiles {
-        if let Some(ref exe) = exe_norm {
+    if let Some(ref exe) = exe_norm {
+        for profile in profiles {
             for install_path in &profile.install_paths {
                 let ip = normalized_path_lower(install_path);
                 if ip.is_empty() {
                     continue;
                 }
-                // Match either exact binary or an executable living inside the app's install tree
-                // (ignoring generic shared directories like `~/.config` or `.../npm`).
                 if *exe == ip {
                     return Some(profile.kind);
                 }
-                if !ip.ends_with("/npm")
-                    && !ip.ends_with("/.local/bin")
-                    && !ip.ends_with(".json")
-                    && !ip.ends_with(".toml")
-                    && !ip.ends_with(".cmd")
+                if !["/npm", "/.local/bin", ".json", ".toml", ".cmd"]
+                    .iter()
+                    .any(|s| ip.ends_with(s))
                 {
                     let dir_prefix = if ip.ends_with('/') { ip } else { format!("{ip}/") };
                     if exe.starts_with(&dir_prefix) {
@@ -309,114 +322,67 @@ pub fn match_process_harness(entry: &ProcessEntry, profiles: &[HarnessProfile]) 
         }
     }
 
-    // 2. Canonical binary stem matching for CLI / desktop harnesses.
-    match stem.as_str() {
-        "claude" | "claude-code" => Some(HarnessKind::ClaudeCode),
-        "codex" => Some(HarnessKind::Codex),
-        "antigravity" | "agy" => Some(HarnessKind::Antigravity),
-        "zcode" => Some(HarnessKind::Zcode),
-        "qoder" | "qodercn" => Some(HarnessKind::Qoder),
-        "cursor" => Some(HarnessKind::Cursor),
-        "grok" | "grok-build" | "grok bot" => Some(HarnessKind::GrokBuild),
-        "pi" => Some(HarnessKind::Pi),
-        "openkodo" | "openkodo-code" | "openkodod" => Some(HarnessKind::OpenKodo),
-        _ => {
-            // Check path components for bundled helpers (e.g. `.../antigravity/.../language_server...`)
-            if let Some(ref exe) = exe_norm {
-                if exe.contains("/antigravity/") || exe.contains("/.gemini/antigravity/") {
-                    return Some(HarnessKind::Antigravity);
-                }
-                if exe.contains("/cursor/") {
-                    return Some(HarnessKind::Cursor);
-                }
-                if exe.contains("/qoder/") || exe.contains("/qodercn/") {
-                    return Some(HarnessKind::Qoder);
-                }
-                if exe.contains("/zcode/") {
-                    return Some(HarnessKind::Zcode);
-                }
-                if exe.contains("/@earendil-works/pi-coding-agent/") || exe.contains("/.pi/agent/") {
-                    return Some(HarnessKind::Pi);
-                }
-                if exe.contains("/openkodo/") {
-                    return Some(HarnessKind::OpenKodo);
-                }
-            }
-            None
+    for &(kind, primary, helper_stems, _) in HARNESS_PROC_TABLE {
+        if primary.contains(&stem.as_str()) || helper_stems.contains(&stem.as_str()) {
+            return Some(kind);
         }
     }
+    if let Some(ref exe) = exe_norm {
+        for &(kind, _, _, path_frags) in HARNESS_PROC_TABLE {
+            if path_frags.iter().any(|f| exe.contains(f)) {
+                return Some(kind);
+            }
+        }
+    }
+    None
 }
 
 fn is_primary_harness_binary(kind: HarnessKind, stem: &str) -> bool {
-    match kind {
-        HarnessKind::ClaudeCode => matches!(stem, "claude" | "claude-code"),
-        HarnessKind::Codex => stem == "codex",
-        HarnessKind::Antigravity => matches!(stem, "antigravity" | "agy"),
-        HarnessKind::Zcode => stem == "zcode",
-        HarnessKind::Qoder => matches!(stem, "qoder" | "qodercn"),
-        HarnessKind::Cursor => stem == "cursor",
-        HarnessKind::GrokBuild => matches!(stem, "grok" | "grok-build" | "grok bot"),
-        HarnessKind::Pi => stem == "pi",
-        HarnessKind::OpenKodo => matches!(stem, "openkodo" | "openkodo-code"),
-        HarnessKind::Generic => false,
-    }
+    HARNESS_PROC_TABLE
+        .iter()
+        .find(|&&(k, _, _, _)| k == kind)
+        .is_some_and(|&(_, primary, _, _)| primary.contains(&stem))
 }
 
-/// Resolve a local PID to its `ClientAttribution`, walking ancestors to attribute child/companion
-/// processes (MCP servers, language servers, crash handlers, shell helpers) back to their harness.
 pub fn resolve_pid_attribution(
     snap: &ProcessSnapshot,
     pid: u32,
     profiles: &[HarnessProfile],
 ) -> Option<ClientAttribution> {
     let entry = snap.by_pid.get(&pid)?;
-    let self_stem = normalized_stem(&entry.name);
-    if let Some(kind) = match_process_harness(entry, profiles) {
-        let is_companion = !is_primary_harness_binary(kind, &self_stem);
-        return Some(ClientAttribution {
-            pid,
-            process_name: entry.name.clone(),
-            exe_path: entry.exe_path.clone(),
-            harness: Some(kind),
-            is_companion,
-        });
-    }
-    for ancestor in snap.ancestors(pid).into_iter().skip(1) {
-        if let Some(kind) = match_process_harness(ancestor, profiles) {
-            return Some(ClientAttribution {
-                pid,
-                process_name: entry.name.clone(),
-                exe_path: entry.exe_path.clone(),
-                harness: Some(kind),
-                is_companion: true,
-            });
-        }
-    }
+    let (harness, is_companion) = if let Some(kind) = match_process_harness(entry, profiles) {
+        (
+            Some(kind),
+            !is_primary_harness_binary(kind, &normalized_stem(&entry.name)),
+        )
+    } else if let Some(kind) = snap
+        .ancestors(pid)
+        .into_iter()
+        .skip(1)
+        .find_map(|anc| match_process_harness(anc, profiles))
+    {
+        (Some(kind), true)
+    } else {
+        (None, false)
+    };
     Some(ClientAttribution {
         pid,
         process_name: entry.name.clone(),
         exe_path: entry.exe_path.clone(),
-        harness: None,
-        is_companion: false,
+        harness,
+        is_companion,
     })
 }
 
 fn exe_install_dir(exe: &str) -> Option<String> {
-    let parent = Path::new(exe).parent()?;
-    let norm = normalized_path_lower(&parent.to_string_lossy());
-    if norm.len() < 8
-        || norm.ends_with("/system32")
-        || norm.ends_with("/bin")
-        || norm.ends_with("/usr/bin")
-        || norm.ends_with("/npm")
-    {
-        return None;
-    }
-    Some(norm)
+    let norm = normalized_path_lower(&Path::new(exe).parent()?.to_string_lossy());
+    (norm.len() >= 8
+        && !["/system32", "/bin", "/usr/bin", "/npm"]
+            .iter()
+            .any(|s| norm.ends_with(s)))
+    .then_some(norm)
 }
 
-/// Evaluate all running harnesses, their companion/child processes, and whether a restart
-/// reminder should be shown because the process predates Hide-Go/connect with zero live traffic.
 pub fn evaluate_running_harnesses(
     snap: &ProcessSnapshot,
     profiles: &[HarnessProfile],
@@ -426,11 +392,7 @@ pub fn evaluate_running_harnesses(
     let own_pid = std::process::id();
     let mut grouped: HashMap<HarnessKind, Vec<&ProcessEntry>> = HashMap::new();
     for entry in snap.by_pid.values() {
-        if entry.pid == own_pid {
-            continue;
-        }
-        let stem = normalized_stem(&entry.name);
-        if stem.starts_with("hide-go") {
+        if entry.pid == own_pid || normalized_stem(&entry.name).starts_with("hide-go") {
             continue;
         }
         if let Some(kind) = match_process_harness(entry, profiles) {
@@ -440,12 +402,9 @@ pub fn evaluate_running_harnesses(
 
     let mut out = Vec::new();
     for profile in profiles {
-        let Some(entries) = grouped.get(&profile.kind) else {
+        let Some(entries) = grouped.get(&profile.kind).filter(|v| !v.is_empty()) else {
             continue;
         };
-        if entries.is_empty() {
-            continue;
-        }
         let primary_entries: Vec<&ProcessEntry> = entries
             .iter()
             .copied()
@@ -460,24 +419,20 @@ pub fn evaluate_running_harnesses(
         let mut running_pids: Vec<u32> = roots.iter().map(|e| e.pid).collect();
         running_pids.sort_unstable();
         let primary_process = roots.first().map(|e| e.name.clone()).unwrap_or_default();
-
-        let reference_epoch = connect_epochs
+        let ref_epoch = connect_epochs
             .get(&profile.kind)
             .copied()
             .unwrap_or(gateway_started_epoch)
             .max(gateway_started_epoch);
-
         let started_before_gateway = roots
             .iter()
-            .any(|e| e.started_epoch_secs.is_some_and(|s| s + 2 < reference_epoch));
+            .any(|e| e.started_epoch_secs.is_some_and(|s| s + 2 < ref_epoch));
 
-        // Discover child + sibling companion processes running alongside this harness.
-        let root_pid_set: HashSet<u32> = running_pids.iter().copied().collect();
         let root_dirs: HashSet<String> = roots
             .iter()
             .filter_map(|e| e.exe_path.as_deref().and_then(exe_install_dir))
             .collect();
-        let mut seen_comp: HashSet<u32> = root_pid_set.clone();
+        let mut seen_comp: HashSet<u32> = running_pids.iter().copied().collect();
         let mut companions: Vec<CompanionProcessInfo> = Vec::new();
 
         for &root_pid in &running_pids {
@@ -486,14 +441,13 @@ pub fn evaluate_running_harnesses(
                     continue;
                 }
                 let stem = normalized_stem(&desc.name);
-                if stem.starts_with("hide-go") || is_primary_harness_binary(profile.kind, &stem) {
-                    continue;
+                if !stem.starts_with("hide-go") && !is_primary_harness_binary(profile.kind, &stem) {
+                    companions.push(CompanionProcessInfo {
+                        pid: desc.pid,
+                        name: desc.name.clone(),
+                        relation: "child".to_string(),
+                    });
                 }
-                companions.push(CompanionProcessInfo {
-                    pid: desc.pid,
-                    name: desc.name.clone(),
-                    relation: "child".to_string(),
-                });
             }
         }
         for entry in snap.by_pid.values() {
@@ -509,8 +463,7 @@ pub fn evaluate_running_harnesses(
                 .as_deref()
                 .and_then(exe_install_dir)
                 .is_some_and(|d| root_dirs.contains(&d));
-            let same_harness_helper = !same_dir && match_process_harness(entry, profiles) == Some(profile.kind);
-            if same_dir || same_harness_helper {
+            if same_dir || match_process_harness(entry, profiles) == Some(profile.kind) {
                 companions.push(CompanionProcessInfo {
                     pid: entry.pid,
                     name: entry.name.clone(),
@@ -525,8 +478,6 @@ pub fn evaluate_running_harnesses(
         companions.truncate(12);
 
         let has_live_traffic = profile.traffic_count > 0;
-        let needs_restart = profile.configured && !has_live_traffic && started_before_gateway;
-
         out.push(RunningHarnessNotice {
             kind: profile.kind,
             running_pids,
@@ -534,14 +485,13 @@ pub fn evaluate_running_harnesses(
             started_before_gateway,
             configured: profile.configured,
             has_live_traffic,
-            needs_restart,
+            needs_restart: profile.configured && !has_live_traffic && started_before_gateway,
             companions,
         });
     }
     out
 }
 
-/// Enumerate local loopback TCP listeners (`127.0.0.1:<port>`) and their owning PIDs.
 pub fn list_local_loopback_listeners() -> Vec<LocalListener> {
     #[cfg(windows)]
     {
@@ -557,7 +507,6 @@ pub fn list_local_loopback_listeners() -> Vec<LocalListener> {
     }
 }
 
-/// Look up the owning PID for an established loopback TCP connection `(peer_addr -> 127.0.0.1:server_port)`.
 pub fn lookup_local_tcp_owner_pid(peer_addr: SocketAddr, server_port: u16) -> Option<u32> {
     #[cfg(windows)]
     {
@@ -589,19 +538,14 @@ fn capture_os_process_snapshot() -> ProcessSnapshot {
     }
 }
 
-/// Capture an uncached live OS process snapshot (used before destructive actions like stop-peer).
 pub fn fresh_process_snapshot() -> ProcessSnapshot {
     capture_os_process_snapshot()
 }
 
-/// Terminate a verified user-owned local peer process cleanly (used only when the user
-/// explicitly chooses "Stop conflicting proxy" inside the conflict resolution modal).
 pub fn terminate_local_process(pid: u32) -> Result<(), String> {
     terminate_verified_local_process(pid, None, None)
 }
 
-/// Terminate a local process only after re-verifying executable path and start time on the live
-/// process handle to prevent PID-reuse races.
 pub fn terminate_verified_local_process(
     pid: u32,
     expected_exe_path: Option<&str>,
@@ -628,7 +572,7 @@ pub fn terminate_verified_local_process(
         }
         #[cfg(not(target_os = "linux"))]
         let _ = expected_exe_path;
-        let kill_bin = if std::path::Path::new("/bin/kill").is_file() {
+        let kill_bin = if Path::new("/bin/kill").is_file() {
             "/bin/kill"
         } else {
             "kill"
@@ -656,7 +600,6 @@ mod win32 {
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
     const PROCESS_TERMINATE: u32 = 0x0001;
     const MAX_PATH: usize = 260;
-
     const AF_INET: u32 = 2;
     const AF_INET6: u32 = 23;
     const TCP_TABLE_OWNER_PID_LISTENER: u32 = 3;
@@ -716,18 +659,13 @@ mod win32 {
         fn Process32FirstW(h_snapshot: *mut c_void, lppe: *mut PROCESSENTRY32W) -> i32;
         fn Process32NextW(h_snapshot: *mut c_void, lppe: *mut PROCESSENTRY32W) -> i32;
         fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32) -> *mut c_void;
-        fn QueryFullProcessImageNameW(
-            h_process: *mut c_void,
-            dw_flags: u32,
-            lp_exe_name: *mut u16,
-            lpdw_size: *mut u32,
-        ) -> i32;
+        fn QueryFullProcessImageNameW(h: *mut c_void, flags: u32, name: *mut u16, size: *mut u32) -> i32;
         fn GetProcessTimes(
-            h_process: *mut c_void,
-            lp_creation_time: *mut FILETIME,
-            lp_exit_time: *mut FILETIME,
-            lp_kernel_time: *mut FILETIME,
-            lp_user_time: *mut FILETIME,
+            h: *mut c_void,
+            c: *mut FILETIME,
+            e: *mut FILETIME,
+            k: *mut FILETIME,
+            u: *mut FILETIME,
         ) -> i32;
         fn TerminateProcess(h_process: *mut c_void, u_exit_code: u32) -> i32;
         fn CloseHandle(h_object: *mut c_void) -> i32;
@@ -735,24 +673,13 @@ mod win32 {
 
     #[link(name = "iphlpapi")]
     extern "system" {
-        fn GetExtendedTcpTable(
-            p_tcp_table: *mut c_void,
-            pdw_size: *mut u32,
-            b_order: i32,
-            ul_af: u32,
-            table_class: u32,
-            reserved: u32,
-        ) -> u32;
+        fn GetExtendedTcpTable(table: *mut c_void, size: *mut u32, order: i32, af: u32, cls: u32, res: u32) -> u32;
     }
 
     struct SafeHandle(*mut c_void);
     impl SafeHandle {
         fn new(raw: *mut c_void) -> Option<Self> {
-            if raw.is_null() || raw == INVALID_HANDLE_VALUE {
-                None
-            } else {
-                Some(Self(raw))
-            }
+            (!raw.is_null() && raw != INVALID_HANDLE_VALUE).then_some(Self(raw))
         }
     }
     impl Drop for SafeHandle {
@@ -763,70 +690,47 @@ mod win32 {
         }
     }
 
-    fn filetime_to_epoch_secs(ft: &FILETIME) -> Option<u64> {
-        const WINDOWS_TO_UNIX_EPOCH_100NS: u64 = 116_444_736_000_000_000;
-        let ticks = ((ft.dw_high_date_time as u64) << 32) | (ft.dw_low_date_time as u64);
-        ticks.checked_sub(WINDOWS_TO_UNIX_EPOCH_100NS).map(|d| d / 10_000_000)
-    }
-
-    fn query_process_meta(pid: u32) -> (Option<String>, Option<u64>) {
-        let Some(handle) = SafeHandle::new(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) }) else {
-            return (None, None);
-        };
+    fn query_handle_exe(h: *mut c_void) -> Option<String> {
         let mut buf = [0u16; 1024];
         let mut len = buf.len() as u32;
-        let exe_path = if unsafe { QueryFullProcessImageNameW(handle.0, 0, buf.as_mut_ptr(), &mut len) } != 0
+        (unsafe { QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) } != 0
             && len > 0
-            && (len as usize) <= buf.len()
-        {
-            Some(String::from_utf16_lossy(&buf[..len as usize]))
-        } else {
-            None
-        };
-        let mut created = FILETIME::default();
-        let mut exit = FILETIME::default();
-        let mut kernel = FILETIME::default();
-        let mut user = FILETIME::default();
-        let started = if unsafe { GetProcessTimes(handle.0, &mut created, &mut exit, &mut kernel, &mut user) } != 0 {
-            filetime_to_epoch_secs(&created)
-        } else {
-            None
-        };
-        (exe_path, started)
+            && (len as usize) <= buf.len())
+        .then(|| String::from_utf16_lossy(&buf[..len as usize]))
+    }
+
+    fn query_handle_started(h: *mut c_void) -> Option<u64> {
+        const WINDOWS_TO_UNIX_100NS: u64 = 116_444_736_000_000_000;
+        let (mut c, mut e, mut k, mut u) = (
+            FILETIME::default(),
+            FILETIME::default(),
+            FILETIME::default(),
+            FILETIME::default(),
+        );
+        (unsafe { GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u) } != 0).then_some(())?;
+        let ticks = ((c.dw_high_date_time as u64) << 32) | (c.dw_low_date_time as u64);
+        ticks.checked_sub(WINDOWS_TO_UNIX_100NS).map(|d| d / 10_000_000)
     }
 
     pub fn capture_processes() -> Vec<ProcessEntry> {
         let Some(snap) = SafeHandle::new(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
             return Vec::new();
         };
-        let mut entry = PROCESSENTRY32W {
-            dw_size: std::mem::size_of::<PROCESSENTRY32W>() as u32,
-            cnt_usage: 0,
-            th32_process_id: 0,
-            th32_default_heap_id: 0,
-            th32_module_id: 0,
-            cnt_threads: 0,
-            th32_parent_process_id: 0,
-            pc_pri_class_base: 0,
-            dw_flags: 0,
-            sz_exe_file: [0u16; MAX_PATH],
-        };
+        let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+        entry.dw_size = std::mem::size_of::<PROCESSENTRY32W>() as u32;
         let mut out = Vec::with_capacity(256);
         let mut ok = unsafe { Process32FirstW(snap.0, &mut entry) };
         while ok != 0 {
             let pid = entry.th32_process_id;
             if pid > 4 {
-                let nul = entry
-                    .sz_exe_file
-                    .iter()
-                    .position(|&c| c == 0)
-                    .unwrap_or(entry.sz_exe_file.len());
-                let name = String::from_utf16_lossy(&entry.sz_exe_file[..nul]);
-                let (exe_path, started_epoch_secs) = query_process_meta(pid);
+                let nul = entry.sz_exe_file.iter().position(|&c| c == 0).unwrap_or(MAX_PATH);
+                let (exe_path, started_epoch_secs) =
+                    SafeHandle::new(unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) })
+                        .map_or((None, None), |h| (query_handle_exe(h.0), query_handle_started(h.0)));
                 out.push(ProcessEntry {
                     pid,
                     ppid: entry.th32_parent_process_id,
-                    name,
+                    name: String::from_utf16_lossy(&entry.sz_exe_file[..nul]),
                     exe_path,
                     started_epoch_secs,
                 });
@@ -836,133 +740,100 @@ mod win32 {
         out
     }
 
-    fn fetch_tcp_table_bytes(af: u32, table_class: u32) -> Option<Vec<u8>> {
+    fn fetch_tcp_rows<T: Copy>(af: u32, table_class: u32) -> Vec<T> {
         let mut size: u32 = 0;
-        let first = unsafe { GetExtendedTcpTable(std::ptr::null_mut(), &mut size, 0, af, table_class, 0) };
-        if first != ERROR_INSUFFICIENT_BUFFER || size < 4 {
-            return None;
+        if unsafe { GetExtendedTcpTable(std::ptr::null_mut(), &mut size, 0, af, table_class, 0) }
+            != ERROR_INSUFFICIENT_BUFFER
+            || size < 4
+        {
+            return Vec::new();
         }
+        let mut buf = Vec::new();
+        let mut ok = false;
         for _ in 0..4 {
-            let mut buf = vec![0u8; size as usize + 256];
-            let mut actual_size = buf.len() as u32;
-            let rc = unsafe {
-                GetExtendedTcpTable(buf.as_mut_ptr() as *mut c_void, &mut actual_size, 0, af, table_class, 0)
-            };
-            if rc == NO_ERROR && (actual_size as usize) >= 4 {
-                buf.truncate(actual_size as usize);
-                return Some(buf);
+            buf = vec![0u8; size as usize + 256];
+            let mut actual = buf.len() as u32;
+            let rc =
+                unsafe { GetExtendedTcpTable(buf.as_mut_ptr() as *mut c_void, &mut actual, 0, af, table_class, 0) };
+            if rc == NO_ERROR && (actual as usize) >= 4 {
+                buf.truncate(actual as usize);
+                ok = true;
+                break;
             }
-            if rc == ERROR_INSUFFICIENT_BUFFER && actual_size > size {
-                size = actual_size;
-                continue;
+            if rc == ERROR_INSUFFICIENT_BUFFER && actual > size {
+                size = actual;
+            } else {
+                return Vec::new();
             }
-            return None;
         }
-        None
-    }
-
-    fn fetch_ipv4_tcp_rows(table_class: u32) -> Vec<MibTcpRowOwnerPid> {
-        let Some(buf) = fetch_tcp_table_bytes(AF_INET, table_class) else {
+        if !ok {
             return Vec::new();
-        };
-        let count = u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
-        let row_size = std::mem::size_of::<MibTcpRowOwnerPid>();
-        let max_rows = buf.len().saturating_sub(4) / row_size;
-        let n = count.min(max_rows);
-        let mut rows = Vec::with_capacity(n);
-        for i in 0..n {
-            let offset = 4 + i * row_size;
-            let row = unsafe { std::ptr::read_unaligned(buf.as_ptr().add(offset) as *const MibTcpRowOwnerPid) };
-            rows.push(row);
         }
-        rows
-    }
-
-    fn fetch_ipv6_tcp_rows(table_class: u32) -> Vec<MibTcp6RowOwnerPid> {
-        let Some(buf) = fetch_tcp_table_bytes(AF_INET6, table_class) else {
-            return Vec::new();
-        };
         let count = u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
-        let row_size = std::mem::size_of::<MibTcp6RowOwnerPid>();
-        let max_rows = buf.len().saturating_sub(4) / row_size;
-        let n = count.min(max_rows);
-        let mut rows = Vec::with_capacity(n);
-        for i in 0..n {
-            let offset = 4 + i * row_size;
-            let row = unsafe { std::ptr::read_unaligned(buf.as_ptr().add(offset) as *const MibTcp6RowOwnerPid) };
-            rows.push(row);
-        }
-        rows
+        let row_size = std::mem::size_of::<T>();
+        let n = count.min(buf.len().saturating_sub(4) / row_size);
+        (0..n)
+            .map(|i| unsafe { std::ptr::read_unaligned(buf.as_ptr().add(4 + i * row_size) as *const T) })
+            .collect()
     }
 
     #[inline]
-    fn net_port_to_host(raw: u32) -> u16 {
+    fn net_port(raw: u32) -> u16 {
         u16::from_be((raw & 0xFFFF) as u16)
-    }
-
-    #[inline]
-    fn is_ipv4_loopback_or_any(addr_ne: u32) -> bool {
-        let octets = addr_ne.to_ne_bytes();
-        octets == [127, 0, 0, 1] || octets == [0, 0, 0, 0]
-    }
-
-    #[inline]
-    fn is_ipv6_loopback_or_any(octets: &[u8; 16]) -> bool {
-        *octets == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
-            || *octets == [0u8; 16]
-            || *octets == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1]
     }
 
     pub fn lookup_tcp_owner_pid(peer_addr: SocketAddr, server_port: u16) -> Option<u32> {
         let client_port = peer_addr.port();
         match peer_addr.ip() {
             IpAddr::V4(v4) => {
-                let target_ip = u32::from_ne_bytes(v4.octets());
-                for row in fetch_ipv4_tcp_rows(TCP_TABLE_OWNER_PID_CONNECTIONS) {
-                    if row.local_addr == target_ip
-                        && net_port_to_host(row.local_port) == client_port
-                        && net_port_to_host(row.remote_port) == server_port
-                        && row.owning_pid > 4
-                    {
-                        return Some(row.owning_pid);
-                    }
-                }
+                let target = u32::from_ne_bytes(v4.octets());
+                fetch_tcp_rows::<MibTcpRowOwnerPid>(AF_INET, TCP_TABLE_OWNER_PID_CONNECTIONS)
+                    .into_iter()
+                    .find(|r| {
+                        r.local_addr == target
+                            && net_port(r.local_port) == client_port
+                            && net_port(r.remote_port) == server_port
+                            && r.owning_pid > 4
+                    })
+                    .map(|r| r.owning_pid)
             }
             IpAddr::V6(v6) => {
-                let target_octets = v6.octets();
-                for row in fetch_ipv6_tcp_rows(TCP_TABLE_OWNER_PID_CONNECTIONS) {
-                    if row.local_addr == target_octets
-                        && net_port_to_host(row.local_port) == client_port
-                        && net_port_to_host(row.remote_port) == server_port
-                        && row.owning_pid > 4
-                    {
-                        return Some(row.owning_pid);
-                    }
-                }
+                let target = v6.octets();
+                fetch_tcp_rows::<MibTcp6RowOwnerPid>(AF_INET6, TCP_TABLE_OWNER_PID_CONNECTIONS)
+                    .into_iter()
+                    .find(|r| {
+                        r.local_addr == target
+                            && net_port(r.local_port) == client_port
+                            && net_port(r.remote_port) == server_port
+                            && r.owning_pid > 4
+                    })
+                    .map(|r| r.owning_pid)
             }
         }
-        None
     }
 
     pub fn list_loopback_tcp_listeners() -> Vec<LocalListener> {
-        let mut out: Vec<LocalListener> = fetch_ipv4_tcp_rows(TCP_TABLE_OWNER_PID_LISTENER)
+        let mut out: Vec<LocalListener> = fetch_tcp_rows::<MibTcpRowOwnerPid>(AF_INET, TCP_TABLE_OWNER_PID_LISTENER)
             .into_iter()
-            .filter(|r| is_ipv4_loopback_or_any(r.local_addr) && r.owning_pid > 4)
-            .map(|r| LocalListener {
-                port: net_port_to_host(r.local_port),
-                pid: r.owning_pid,
+            .filter(|r| matches!(r.local_addr.to_ne_bytes(), [127, 0, 0, 1] | [0, 0, 0, 0]) && r.owning_pid > 4)
+            .filter_map(|r| {
+                let port = net_port(r.local_port);
+                (port > 0).then_some(LocalListener {
+                    port,
+                    pid: r.owning_pid,
+                })
             })
-            .filter(|l| l.port > 0)
             .collect();
-        for r in fetch_ipv6_tcp_rows(TCP_TABLE_OWNER_PID_LISTENER) {
-            if is_ipv6_loopback_or_any(&r.local_addr) && r.owning_pid > 4 {
-                let port = net_port_to_host(r.local_port);
-                if port > 0 && !out.iter().any(|l| l.port == port && l.pid == r.owning_pid) {
-                    out.push(LocalListener {
-                        port,
-                        pid: r.owning_pid,
-                    });
-                }
+        for r in fetch_tcp_rows::<MibTcp6RowOwnerPid>(AF_INET6, TCP_TABLE_OWNER_PID_LISTENER) {
+            let is_lo = r.local_addr == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
+                || r.local_addr == [0u8; 16]
+                || r.local_addr == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1];
+            let port = net_port(r.local_port);
+            if is_lo && r.owning_pid > 4 && port > 0 && !out.iter().any(|l| l.port == port && l.pid == r.owning_pid) {
+                out.push(LocalListener {
+                    port,
+                    pid: r.owning_pid,
+                });
             }
         }
         out
@@ -980,39 +851,17 @@ mod win32 {
                 "unable to open process {pid} (insufficient permissions or already exited)"
             ));
         };
-        if expected_exe_path.is_some() || expected_started_epoch_secs.is_some() {
-            if let Some(expected_exe) = expected_exe_path {
-                let mut buf = [0u16; 1024];
-                let mut len = buf.len() as u32;
-                let live_exe = if unsafe { QueryFullProcessImageNameW(handle.0, 0, buf.as_mut_ptr(), &mut len) } != 0
-                    && len > 0
-                    && (len as usize) <= buf.len()
-                {
-                    Some(String::from_utf16_lossy(&buf[..len as usize]))
-                } else {
-                    None
-                };
-                if !live_exe
-                    .as_deref()
-                    .is_some_and(|p| p.eq_ignore_ascii_case(expected_exe))
-                {
-                    return Err(format!("process {pid} executable changed; refusing to terminate"));
-                }
+        if let Some(expected_exe) = expected_exe_path {
+            if !query_handle_exe(handle.0)
+                .as_deref()
+                .is_some_and(|p| p.eq_ignore_ascii_case(expected_exe))
+            {
+                return Err(format!("process {pid} executable changed; refusing to terminate"));
             }
-            if let Some(expected_started) = expected_started_epoch_secs {
-                let mut created = FILETIME::default();
-                let mut exit = FILETIME::default();
-                let mut kernel = FILETIME::default();
-                let mut user = FILETIME::default();
-                let live_started =
-                    if unsafe { GetProcessTimes(handle.0, &mut created, &mut exit, &mut kernel, &mut user) } != 0 {
-                        filetime_to_epoch_secs(&created)
-                    } else {
-                        None
-                    };
-                if live_started != Some(expected_started) {
-                    return Err(format!("process {pid} start time changed; refusing to terminate"));
-                }
+        }
+        if let Some(expected_started) = expected_started_epoch_secs {
+            if query_handle_started(handle.0) != Some(expected_started) {
+                return Err(format!("process {pid} start time changed; refusing to terminate"));
             }
         }
         if unsafe { TerminateProcess(handle.0, 0) } != 0 {
@@ -1026,92 +875,70 @@ mod win32 {
 #[cfg(target_os = "linux")]
 mod linux {
     use super::{LocalListener, ProcessEntry, SocketAddr};
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::fs;
 
     pub fn capture_processes() -> Vec<ProcessEntry> {
         let Ok(entries) = fs::read_dir("/proc") else {
             return Vec::new();
         };
-        let mut out = Vec::new();
-        for ent in entries.flatten() {
-            let Ok(pid) = ent.file_name().to_string_lossy().parse::<u32>() else {
-                continue;
-            };
-            let base = ent.path();
-            let name = fs::read_to_string(base.join("comm"))
-                .map(|s| s.trim().to_string())
-                .unwrap_or_default();
-            if name.is_empty() {
-                continue;
-            }
-            let ppid = fs::read_to_string(base.join("stat"))
-                .ok()
-                .and_then(|s| s.rsplit_once(')').map(|(_, rest)| rest.to_string()))
-                .and_then(|rest| rest.split_whitespace().nth(1).and_then(|p| p.parse::<u32>().ok()))
-                .unwrap_or(0);
-            let exe_path = fs::read_link(base.join("exe"))
-                .ok()
-                .map(|p| p.to_string_lossy().into_owned());
-            out.push(ProcessEntry {
-                pid,
-                ppid,
-                name,
-                exe_path,
-                started_epoch_secs: None,
-            });
-        }
-        out
+        entries
+            .flatten()
+            .filter_map(|ent| {
+                let pid = ent.file_name().to_string_lossy().parse::<u32>().ok()?;
+                let base = ent.path();
+                let name = fs::read_to_string(base.join("comm")).ok()?.trim().to_string();
+                if name.is_empty() {
+                    return None;
+                }
+                let ppid = fs::read_to_string(base.join("stat"))
+                    .ok()
+                    .and_then(|s| s.rsplit_once(')')?.1.split_whitespace().nth(1)?.parse::<u32>().ok())
+                    .unwrap_or(0);
+                let exe_path = fs::read_link(base.join("exe"))
+                    .ok()
+                    .map(|p| p.to_string_lossy().into_owned());
+                Some(ProcessEntry {
+                    pid,
+                    ppid,
+                    name,
+                    exe_path,
+                    started_epoch_secs: None,
+                })
+            })
+            .collect()
     }
 
     fn parse_proc_net_tcp_file(path: &str) -> Vec<(String, u16, u16, u8, u64)> {
         let Ok(raw) = fs::read_to_string(path) else {
             return Vec::new();
         };
-        let mut rows = Vec::new();
-        for line in raw.lines().skip(1) {
-            let cols: Vec<&str> = line.split_whitespace().collect();
-            if cols.len() < 10 {
-                continue;
-            }
-            let Some((la, lp)) = cols[1].split_once(':') else {
-                continue;
-            };
-            let Some((_, rp)) = cols[2].split_once(':') else {
-                continue;
-            };
-            let (Ok(lp), Ok(rp), Ok(st), Ok(inode)) = (
-                u16::from_str_radix(lp, 16),
-                u16::from_str_radix(rp, 16),
-                u8::from_str_radix(cols[3], 16),
-                cols[9].parse::<u64>(),
-            ) else {
-                continue;
-            };
-            rows.push((la.to_ascii_uppercase(), lp, rp, st, inode));
-        }
-        rows
+        raw.lines()
+            .skip(1)
+            .filter_map(|line| {
+                let cols: Vec<&str> = line.split_whitespace().collect();
+                if cols.len() < 10 {
+                    return None;
+                }
+                let (la, lp) = cols[1].split_once(':')?;
+                let (_, rp) = cols[2].split_once(':')?;
+                Some((
+                    la.to_ascii_uppercase(),
+                    u16::from_str_radix(lp, 16).ok()?,
+                    u16::from_str_radix(rp, 16).ok()?,
+                    u8::from_str_radix(cols[3], 16).ok()?,
+                    cols[9].parse::<u64>().ok()?,
+                ))
+            })
+            .collect()
     }
 
-    fn is_proc_loopback_or_any(hex_addr: &str) -> bool {
-        matches!(
-            hex_addr,
-            "0100007F"
-                | "00000000"
-                | "00000000000000000000000001000000"
-                | "00000000000000000000000000000000"
-                | "0000000000000000FFFF00000100007F"
-        )
-    }
-
-    fn map_inodes_to_pids(target_inodes: &std::collections::HashSet<u64>) -> HashMap<u64, u32> {
+    fn map_inodes_to_pids(target_inodes: &HashSet<u64>) -> HashMap<u64, u32> {
         let mut map = HashMap::new();
         if target_inodes.is_empty() {
             return map;
         }
-        let Ok(entries) = fs::read_dir("/proc") else {
-            return map;
-        };
+        let Ok(entries) = fs::read_dir("/proc") else { return map };
         for ent in entries.flatten() {
             let Ok(pid) = ent.file_name().to_string_lossy().parse::<u32>() else {
                 continue;
@@ -1120,18 +947,17 @@ mod linux {
                 continue;
             };
             for fd in fds.flatten() {
-                let Ok(target) = fs::read_link(fd.path()) else {
-                    continue;
-                };
-                let s = target.to_string_lossy();
-                let Some(inner) = s.strip_prefix("socket:[").and_then(|r| r.strip_suffix(']')) else {
-                    continue;
-                };
-                let Ok(inode) = inner.parse::<u64>() else {
-                    continue;
-                };
-                if target_inodes.contains(&inode) {
-                    map.insert(inode, pid);
+                if let Ok(target) = fs::read_link(fd.path()) {
+                    let s = target.to_string_lossy();
+                    if let Some(inode) = s
+                        .strip_prefix("socket:[")
+                        .and_then(|r| r.strip_suffix(']'))
+                        .and_then(|x| x.parse().ok())
+                    {
+                        if target_inodes.contains(&inode) {
+                            map.insert(inode, pid);
+                        }
+                    }
                 }
             }
         }
@@ -1139,32 +965,38 @@ mod linux {
     }
 
     pub fn lookup_tcp_owner_pid(peer_addr: SocketAddr, server_port: u16) -> Option<u32> {
-        let client_port = peer_addr.port();
-        let file = match peer_addr {
-            SocketAddr::V4(_) => "/proc/net/tcp",
-            SocketAddr::V6(_) => "/proc/net/tcp6",
+        let file = if peer_addr.is_ipv4() {
+            "/proc/net/tcp"
+        } else {
+            "/proc/net/tcp6"
         };
-        let rows = parse_proc_net_tcp_file(file);
-        let inode = rows
+        let inode = parse_proc_net_tcp_file(file)
             .into_iter()
-            .find(|(_, lp, rp, st, inode)| *st == 0x01 && *lp == client_port && *rp == server_port && *inode > 0)
-            .map(|r| r.4)?;
-        let mut set = std::collections::HashSet::new();
-        set.insert(inode);
-        map_inodes_to_pids(&set).remove(&inode)
+            .find(|(_, lp, rp, st, inode)| *st == 0x01 && *lp == peer_addr.port() && *rp == server_port && *inode > 0)?
+            .4;
+        map_inodes_to_pids(&HashSet::from([inode])).remove(&inode)
     }
 
     pub fn list_loopback_tcp_listeners() -> Vec<LocalListener> {
-        let mut rows: Vec<(u16, u64)> = Vec::new();
-        for path in ["/proc/net/tcp", "/proc/net/tcp6"] {
-            for (la, lp, _, st, inode) in parse_proc_net_tcp_file(path) {
-                if st == 0x0A && lp > 0 && inode > 0 && is_proc_loopback_or_any(&la) {
-                    rows.push((lp, inode));
-                }
-            }
-        }
-        let set: std::collections::HashSet<u64> = rows.iter().map(|r| r.1).collect();
-        let owners = map_inodes_to_pids(&set);
+        let rows: Vec<(u16, u64)> = ["/proc/net/tcp", "/proc/net/tcp6"]
+            .into_iter()
+            .flat_map(parse_proc_net_tcp_file)
+            .filter(|(la, lp, _, st, inode)| {
+                *st == 0x0A
+                    && *lp > 0
+                    && *inode > 0
+                    && matches!(
+                        la.as_str(),
+                        "0100007F"
+                            | "00000000"
+                            | "00000000000000000000000001000000"
+                            | "00000000000000000000000000000000"
+                            | "0000000000000000FFFF00000100007F"
+                    )
+            })
+            .map(|(_, lp, _, _, inode)| (lp, inode))
+            .collect();
+        let owners = map_inodes_to_pids(&rows.iter().map(|r| r.1).collect());
         let mut out: Vec<LocalListener> = Vec::new();
         for (port, inode) in rows {
             if let Some(&pid) = owners.get(&inode) {
@@ -1187,60 +1019,63 @@ mod tests {
         let mut profiles = get_all_harness_profiles(18787);
         for p in &mut profiles {
             if p.kind == HarnessKind::Pi {
-                p.installed = true;
-                p.configured = true;
-                p.install_paths = vec![r"C:\Users\dev\AppData\Roaming\npm\pi.cmd".to_string()];
-            }
-            if p.kind == HarnessKind::Cursor {
-                p.installed = true;
-                p.configured = true;
-                p.install_paths = vec![r"C:\Users\dev\AppData\Local\Programs\cursor\Cursor.exe".to_string()];
+                (p.installed, p.configured, p.install_paths) =
+                    (true, true, vec![r"C:\Users\dev\AppData\Roaming\npm\pi.cmd".to_string()]);
+            } else if p.kind == HarnessKind::Cursor {
+                (p.installed, p.configured, p.install_paths) = (
+                    true,
+                    true,
+                    vec![r"C:\Users\dev\AppData\Local\Programs\cursor\Cursor.exe".to_string()],
+                );
             }
         }
-
+        let mk = |pid, ppid, name: &str, exe: &str, ts| ProcessEntry {
+            pid,
+            ppid,
+            name: name.to_string(),
+            exe_path: Some(exe.to_string()),
+            started_epoch_secs: Some(ts),
+        };
         let snap = ProcessSnapshot::from_entries(vec![
-            ProcessEntry {
-                pid: 1000,
-                ppid: 1,
-                name: "pi.exe".to_string(),
-                exe_path: Some(r"C:\Users\dev\AppData\Roaming\npm\pi.exe".to_string()),
-                started_epoch_secs: Some(1_700_000_000),
-            },
-            ProcessEntry {
-                pid: 1001,
-                ppid: 1000,
-                name: "node.exe".to_string(),
-                exe_path: Some(r"C:\Program Files\nodejs\node.exe".to_string()),
-                started_epoch_secs: Some(1_700_000_005),
-            },
-            ProcessEntry {
-                pid: 2000,
-                ppid: 1,
-                name: "Cursor.exe".to_string(),
-                exe_path: Some(r"C:\Users\dev\AppData\Local\Programs\cursor\Cursor.exe".to_string()),
-                started_epoch_secs: Some(1_700_000_010),
-            },
-            ProcessEntry {
-                pid: 2001,
-                ppid: 1,
-                name: "crashpad_handler.exe".to_string(),
-                exe_path: Some(r"C:\Users\dev\AppData\Local\Programs\cursor\crashpad_handler.exe".to_string()),
-                started_epoch_secs: Some(1_700_000_011),
-            },
+            mk(
+                1000,
+                1,
+                "pi.exe",
+                r"C:\Users\dev\AppData\Roaming\npm\pi.exe",
+                1_700_000_000,
+            ),
+            mk(
+                1001,
+                1000,
+                "node.exe",
+                r"C:\Program Files\nodejs\node.exe",
+                1_700_000_005,
+            ),
+            mk(
+                2000,
+                1,
+                "Cursor.exe",
+                r"C:\Users\dev\AppData\Local\Programs\cursor\Cursor.exe",
+                1_700_000_010,
+            ),
+            mk(
+                2001,
+                1,
+                "crashpad_handler.exe",
+                r"C:\Users\dev\AppData\Local\Programs\cursor\crashpad_handler.exe",
+                1_700_000_011,
+            ),
         ]);
 
-        // Child MCP/node process under Pi attributes back to Pi as companion
         let attr_child = resolve_pid_attribution(&snap, 1001, &profiles).unwrap();
         assert_eq!(attr_child.harness, Some(HarnessKind::Pi));
         assert!(attr_child.is_companion);
         assert_eq!(attr_child.display_label(), "node.exe (via Pi)");
 
-        // Sibling crashpad helper inside Cursor's install dir attributes back to Cursor
         let attr_sib = resolve_pid_attribution(&snap, 2001, &profiles).unwrap();
         assert_eq!(attr_sib.harness, Some(HarnessKind::Cursor));
         assert!(attr_sib.is_companion);
 
-        // Gateway started AFTER both processes, zero live traffic -> both need restart
         let notices = evaluate_running_harnesses(&snap, &profiles, 1_700_000_500, &HashMap::new());
         let pi_notice = notices.iter().find(|n| n.kind == HarnessKind::Pi).unwrap();
         assert!(pi_notice.needs_restart);
@@ -1256,7 +1091,6 @@ mod tests {
             .iter()
             .any(|c| c.pid == 2001 && c.relation == "sibling"));
 
-        // Once live traffic arrives for Pi, restart reminder clears immediately
         profiles
             .iter_mut()
             .find(|p| p.kind == HarnessKind::Pi)
