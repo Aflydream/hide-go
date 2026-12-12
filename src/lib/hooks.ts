@@ -1,25 +1,59 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { flushSync } from 'react-dom';
-import { NOT_MODIFIED } from './api';
+import { NOT_MODIFIED } from './http';
 
-/**
- * Poll an async source. Pauses while the window is hidden, never overlaps requests, skips state
- * updates on `NOT_MODIFIED` (HTTP 304), and keeps the last good value when a refresh fails.
- */
+export function runViewTransition(update: () => void, onDone?: () => void) {
+  if (typeof document.startViewTransition !== 'function') {
+    update();
+    if (onDone) queueMicrotask(onDone);
+    return;
+  }
+  const t = document.startViewTransition(() => flushSync(update));
+  if (onDone) t.finished.finally(onDone);
+}
+
+/** Persistent localStorage preference synced across tabs. */
+export function useStoredPref<T extends string>(key: string, valid: readonly T[], fallback: T) {
+  const read = useCallback((): T => {
+    try {
+      const raw = localStorage.getItem(key);
+      if (raw && (valid as readonly string[]).includes(raw)) return raw as T;
+    } catch { /* ignore */ }
+    return fallback;
+  }, [key, valid, fallback]);
+
+  const [pref, setPrefState] = useState<T>(read);
+
+  useEffect(() => {
+    const onStorage = (e: StorageEvent) => { if (e.key === key) setPrefState(read()); };
+    window.addEventListener('storage', onStorage);
+    return () => window.removeEventListener('storage', onStorage);
+  }, [key, read]);
+
+  const setPref = useCallback((next: T) => {
+    setPrefState(next);
+    try {
+      if (next === fallback) localStorage.removeItem(key);
+      else localStorage.setItem(key, next);
+    } catch { /* ignore */ }
+  }, [key, fallback]);
+
+  return [pref, setPref] as const;
+}
+
+/** Poll an async source. Pauses while hidden, never overlaps, skips state updates on 304. */
 export function usePoll<T>(fetcher: () => Promise<T | typeof NOT_MODIFIED>, intervalMs: number, enabled = true) {
   const [data, setData] = useState<T | null>(null);
   const [error, setError] = useState<Error | null>(null);
   const [loading, setLoading] = useState(true);
   const inFlight = useRef<Promise<T | typeof NOT_MODIFIED> | null>(null);
-  const mountedRef = useRef(true);
+  const mounted = useRef(true);
   const fetcherRef = useRef(fetcher);
   fetcherRef.current = fetcher;
 
   useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
+    mounted.current = true;
+    return () => { mounted.current = false; };
   }, []);
 
   const refresh = useCallback(async () => {
@@ -27,19 +61,17 @@ export function usePoll<T>(fetcher: () => Promise<T | typeof NOT_MODIFIED>, inte
     const p = (async () => {
       try {
         const next = await fetcherRef.current();
-        if (mountedRef.current) {
-          if (next !== NOT_MODIFIED) {
-            setData(next);
-          }
+        if (mounted.current) {
+          if (next !== NOT_MODIFIED) setData(next);
           setError(null);
         }
         return next;
       } catch (e) {
-        if (mountedRef.current) setError(e as Error);
+        if (mounted.current) setError(e as Error);
         throw e;
       } finally {
         inFlight.current = null;
-        if (mountedRef.current) setLoading(false);
+        if (mounted.current) setLoading(false);
       }
     })();
     inFlight.current = p;
@@ -49,18 +81,10 @@ export function usePoll<T>(fetcher: () => Promise<T | typeof NOT_MODIFIED>, inte
   useEffect(() => {
     if (!enabled) return;
     refresh().catch(() => {});
-    const tick = () => {
-      if (!document.hidden) refresh().catch(() => {});
-    };
+    const tick = () => { if (!document.hidden) refresh().catch(() => {}); };
     const timer = window.setInterval(tick, intervalMs);
-    const onVisible = () => {
-      if (!document.hidden) refresh().catch(() => {});
-    };
-    document.addEventListener('visibilitychange', onVisible);
-    return () => {
-      window.clearInterval(timer);
-      document.removeEventListener('visibilitychange', onVisible);
-    };
+    document.addEventListener('visibilitychange', tick);
+    return () => { window.clearInterval(timer); document.removeEventListener('visibilitychange', tick); };
   }, [enabled, intervalMs, refresh]);
 
   return { data, error, loading, refresh, setData };
@@ -71,11 +95,9 @@ const ROUTES: Route[] = ['overview', 'traffic', 'policy', 'integrations', 'vault
 
 function parseHashRoute() {
   const [path, query = ''] = window.location.hash.replace(/^#\/?/, '').split('?');
-  const route = (ROUTES.includes(path as Route) ? path : 'overview') as Route;
-  return { route, params: new URLSearchParams(query) };
+  return { route: (ROUTES.includes(path as Route) ? path : 'overview') as Route, params: new URLSearchParams(query) };
 }
 
-/** Hash routing: `#/traffic?id=…`. Survives reloads, needs no server routes. */
 export function useRoute() {
   const [state, setState] = useState(parseHashRoute);
   const routeRef = useRef(state.route);
@@ -84,27 +106,17 @@ export function useRoute() {
   useEffect(() => {
     const onHash = () => {
       const next = parseHashRoute();
-      const routeChanged = next.route !== routeRef.current;
-      const focusHeading = () => document.getElementById('view-title')?.focus({ preventScroll: true });
-
-      if (!routeChanged || typeof document.startViewTransition !== 'function') {
-        setState(next);
-        if (routeChanged) queueMicrotask(focusHeading);
-        return;
-      }
-
-      const transition = document.startViewTransition(() => {
-        flushSync(() => setState(next));
-      });
-      transition.finished.finally(focusHeading);
+      if (next.route === routeRef.current) { setState(next); return; }
+      runViewTransition(() => setState(next), () => document.getElementById('view-title')?.focus({ preventScroll: true }));
     };
     window.addEventListener('hashchange', onHash);
     return () => window.removeEventListener('hashchange', onHash);
   }, []);
+
   const navigate = useCallback((route: Route, params?: Record<string, string>) => {
-    const q = params ? `?${new URLSearchParams(params).toString()}` : '';
-    window.location.hash = `/${route}${q}`;
+    window.location.hash = `/${route}${params ? `?${new URLSearchParams(params).toString()}` : ''}`;
   }, []);
+
   return { ...state, navigate };
 }
 

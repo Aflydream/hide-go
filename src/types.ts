@@ -1,16 +1,28 @@
 export type HarnessKind = 'claude-code' | 'codex' | 'antigravity' | 'zcode' | 'qoder' | 'cursor' | 'grok-build' | 'pi' | 'openkodo' | 'generic';
-
 export type TrafficCategory = 'interactive-prompt' | 'codebase-indexing' | 'telemetry' | 'tool-execution-sync';
-
 export type PrivacyMode = 'audit-only' | 'auto-desensitize' | 'all-hide';
-
 export type CoverTheme = 'botanical-garden' | 'library-catalog' | 'bakery-recipe';
-
 export type ToolCallSecretPolicy = 'never' | 'file-edits-only' | 'always';
-
 export type UiLanguage = 'system' | 'zh-CN' | 'en';
-
 export type Severity = 'critical' | 'high' | 'medium' | 'low';
+export type HostRiskKind = 'telemetry' | 'upload-storage' | 'ai-api' | 'general';
+export type AuditSeverity = 'info' | 'warn' | 'high';
+export type UploadedFileRisk = 'normal' | 'config' | 'sensitive';
+export type AutoConnectMode = 'configFile' | 'envVar' | 'manual';
+export type ConflictResolutionAction = 'stop-peer' | 'switch-hidego-audit' | 'dismiss';
+
+export type FindingKind =
+  | 'api-key' | 'private-key' | 'database-url' | 'internal-ip' | 'internal-domain'
+  | 'project-path' | 'email-or-pii' | 'git-metadata' | 'env-secret' | 'custom-keyword' | 'proprietary-code-symbol';
+
+export type RequestPurpose =
+  | 'chat-inference' | 'tool-result-sync' | 'inline-completion' | 'token-count' | 'codebase-indexing'
+  | 'file-upload' | 'telemetry' | 'feature-flags' | 'crash-report' | 'model-catalog'
+  | 'auth-account' | 'realtime-sync' | 'update-extension' | 'other-api';
+
+export type AuditSignalKind =
+  | 'telemetry-endpoint' | 'telemetry-payload' | 'telemetry-header' | 'feature-flag-tracking'
+  | 'crash-diagnostics' | 'archive-upload' | 'bulk-codebase-upload' | 'large-outbound-payload' | 'sensitive-data-exfil';
 
 export interface AllHideConfig {
   enableIsomorphicCamouflage: boolean;
@@ -19,19 +31,6 @@ export interface AllHideConfig {
   enableTelemetryChaff: boolean;
   strictLiteralMasking: boolean;
 }
-
-export type FindingKind =
-  | 'api-key'
-  | 'private-key'
-  | 'database-url'
-  | 'internal-ip'
-  | 'internal-domain'
-  | 'project-path'
-  | 'email-or-pii'
-  | 'git-metadata'
-  | 'env-secret'
-  | 'custom-keyword'
-  | 'proprietary-code-symbol';
 
 export interface LeakFinding {
   kind: FindingKind;
@@ -71,41 +70,15 @@ export interface HideConfig {
   mitmBypassHosts?: string[];
 }
 
-export type HostRiskKind = 'telemetry' | 'upload-storage' | 'ai-api' | 'general';
+export interface AuditSignal { kind: AuditSignalKind; severity: AuditSeverity; detail: string; }
 
-export type RequestPurpose =
-  | 'chat-inference'
-  | 'tool-result-sync'
-  | 'inline-completion'
-  | 'token-count'
-  | 'codebase-indexing'
-  | 'file-upload'
-  | 'telemetry'
-  | 'feature-flags'
-  | 'crash-report'
-  | 'model-catalog'
-  | 'auth-account'
-  | 'realtime-sync'
-  | 'update-extension'
-  | 'other-api';
-
-export type AuditSignalKind =
-  | 'telemetry-endpoint'
-  | 'telemetry-payload'
-  | 'telemetry-header'
-  | 'feature-flag-tracking'
-  | 'crash-diagnostics'
-  | 'archive-upload'
-  | 'bulk-codebase-upload'
-  | 'large-outbound-payload'
-  | 'sensitive-data-exfil';
-
-export type AuditSeverity = 'info' | 'warn' | 'high';
-
-export interface AuditSignal {
-  kind: AuditSignalKind;
-  severity: AuditSeverity;
-  detail: string;
+export interface UploadedFileEntry {
+  path: string;
+  sizeBytes?: number | null;
+  source: string;
+  container?: string | null;
+  contentType?: string | null;
+  risk: UploadedFileRisk;
 }
 
 export interface HarnessAuditSummary {
@@ -165,7 +138,7 @@ export interface UpdateDownloadResult {
   launched: boolean;
 }
 
-export interface TrafficSummary {
+interface TrafficRecordBase {
   id: string;
   timestamp: string;
   harness: HarnessKind;
@@ -183,44 +156,30 @@ export interface TrafficSummary {
   simulated: boolean;
   requestBytes: number;
   responseBytes: number;
-  findingCount: number;
-  topSeverity: Severity | null;
   auditSignals?: AuditSignal[];
   restoredCount: number;
   withheldCount: number;
 }
 
-export interface TrafficAuditRecord {
-  id: string;
-  timestamp: string;
-  harness: HarnessKind;
-  clientProcess?: string | null;
-  category: TrafficCategory;
-  purpose?: RequestPurpose;
-  purposeConfidence?: number;
-  purposeDetail?: string;
-  method: string;
-  endpoint: string;
+export interface TrafficSummary extends TrafficRecordBase {
+  findingCount: number;
+  topSeverity: Severity | null;
+  uploadedFileCount?: number;
+  sensitiveFileCount?: number;
+  uploadedFilesPreview?: string[];
+}
+
+export interface TrafficAuditRecord extends TrafficRecordBase {
   upstreamVendor: string;
-  appliedMode: PrivacyMode;
-  actionTaken: string;
-  status: number;
-  latencyMs: number;
-  simulated: boolean;
   localRequestPayload: string;
   vendorVisiblePayload: string;
   vendorRawResponse: string;
   localRestoredResponse: string;
-  requestBytes: number;
-  responseBytes: number;
   truncated: boolean;
   findings: LeakFinding[];
-  auditSignals?: AuditSignal[];
-  restoredCount: number;
-  withheldCount: number;
+  uploadedFiles?: UploadedFileEntry[];
+  uploadedFileTotal?: number;
 }
-
-export type AutoConnectMode = 'configFile' | 'envVar' | 'manual';
 
 export interface HarnessProfile {
   kind: HarnessKind;
@@ -293,17 +252,8 @@ export interface GatewayStatus {
   harnessAudit?: HarnessAuditSummary[];
 }
 
-export interface RuleValidation {
-  valid: boolean;
-  message?: string;
-  matches?: string[];
-}
-
-export interface CompanionProcessInfo {
-  pid: number;
-  name: string;
-  relation: 'child' | 'sibling' | string;
-}
+export interface RuleValidation { valid: boolean; message?: string; matches?: string[]; }
+export interface CompanionProcessInfo { pid: number; name: string; relation: 'child' | 'sibling' | string; }
 
 export interface RunningHarnessNotice {
   kind: HarnessKind;
@@ -347,10 +297,4 @@ export interface RuntimeHealthResponse {
   configDrifts?: HarnessConfigDrift[];
 }
 
-export type ConflictResolutionAction = 'stop-peer' | 'switch-hidego-audit' | 'dismiss';
-
-export interface ConflictResolutionResult {
-  ok: boolean;
-  action: string;
-  message: string;
-}
+export interface ConflictResolutionResult { ok: boolean; action: string; message: string; }

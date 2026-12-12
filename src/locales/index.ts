@@ -5,38 +5,18 @@ export type Locale = 'zh-CN' | 'en';
 export type Messages = typeof zhCN;
 export type MessageKey = keyof Messages;
 
-const enMessages: Messages = en;
-
 export const DEFAULT_FALLBACK_LOCALE: Locale = 'en';
-
-export const MESSAGES: Record<Locale, Messages> = {
-  'zh-CN': zhCN,
-  en: enMessages,
-};
+export const MESSAGES: Record<Locale, Messages> = { 'zh-CN': zhCN, en };
 
 export interface LocaleMeta {
   code: Locale;
   nativeName: string;
   intlTag: string;
-  nameKey: MessageKey;
-  descriptionKey: MessageKey;
 }
 
 export const SUPPORTED_LOCALES: LocaleMeta[] = [
-  {
-    code: 'zh-CN',
-    nativeName: '简体中文',
-    intlTag: 'zh-CN',
-    nameKey: 'locale.zhCnName',
-    descriptionKey: 'locale.zhCnDesc',
-  },
-  {
-    code: 'en',
-    nativeName: 'English',
-    intlTag: 'en-US',
-    nameKey: 'locale.enName',
-    descriptionKey: 'locale.enDesc',
-  },
+  { code: 'zh-CN', nativeName: '简体中文', intlTag: 'zh-CN' },
+  { code: 'en', nativeName: 'English', intlTag: 'en-US' },
 ];
 
 export const LOCALE_META: Record<Locale, LocaleMeta> = {
