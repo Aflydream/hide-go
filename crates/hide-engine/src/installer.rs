@@ -1,19 +1,24 @@
 use crate::chrome_bridge::{daemon_bin_name, desktop_bin_name, is_reparse_or_symlink, uninstall_bin_name, ChromeHost};
 #[cfg(windows)]
 use crate::chrome_bridge::{hidden_command_path, windows_system_executable};
+use crate::ui_host::default_webview_data_dir;
 use flate2::read::GzDecoder;
-use hide_core::ca::{CaManager, RealCaTrustAdapter};
-use hide_core::config::{HideConfig, UiLanguage};
-use hide_core::harness::HarnessProfile;
-use hide_core::harness_detect::{detect_all_harness_profiles, disconnect_all_managed, HarnessActionResult};
+use hide_core::{
+    ca::{CaManager, RealCaTrustAdapter},
+    config::{HideConfig, UiLanguage},
+    harness::HarnessProfile,
+    harness_detect::{detect_all_harness_profiles, disconnect_all_managed, HarnessActionResult},
+};
 use hide_launcher::shared_lib_file_name;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc,
+};
 use tar::{Archive, EntryType};
 
 const MAX_ARCHIVE_BYTES: usize = 256 * 1024 * 1024;
@@ -26,6 +31,15 @@ pub struct SetupStepStatus {
     pub label: String,
     pub state: &'static str,
     pub detail: Option<String>,
+}
+
+fn step(id: &str, label: &str, state: &'static str, detail: impl Into<String>) -> SetupStepStatus {
+    SetupStepStatus {
+        id: id.into(),
+        label: label.into(),
+        state,
+        detail: Some(detail.into()),
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -159,22 +173,21 @@ pub fn default_install_dir() -> PathBuf {
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
             .or_else(home_dir)
-            .unwrap_or_else(|| PathBuf::from("C:\\ProgramData"))
+            .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"))
             .join("Hide-Go")
     }
     #[cfg(target_os = "macos")]
     {
         home_dir()
             .unwrap_or_else(|| PathBuf::from("/tmp"))
-            .join("Applications")
-            .join("Hide-Go")
+            .join("Applications/Hide-Go")
     }
     #[cfg(all(not(windows), not(target_os = "macos")))]
     {
         std::env::var_os("XDG_DATA_HOME")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
-            .or_else(|| home_dir().map(|h| h.join(".local").join("share")))
+            .or_else(|| home_dir().map(|h| h.join(".local/share")))
             .unwrap_or_else(|| PathBuf::from("/tmp"))
             .join("hide-go")
     }
@@ -183,9 +196,8 @@ pub fn default_install_dir() -> PathBuf {
 pub fn manifest_path(install_dir: &Path) -> PathBuf {
     install_dir.join("install-manifest.json")
 }
-
 pub fn payload_manifest_path(package_root: &Path) -> PathBuf {
-    package_root.join("data").join("payload-manifest.json")
+    package_root.join("data/payload-manifest.json")
 }
 
 fn normalize_path_lexical(path: &Path) -> PathBuf {
@@ -232,12 +244,14 @@ pub fn validate_install_dir(dir: &Path) -> Result<(), String> {
         return Err("不能将 Hide-Go 直接安装到磁盘根目录".into());
     }
 
-    let mut blocked_exact: Vec<PathBuf> = Vec::new();
+    let mut blocked: Vec<PathBuf> = Vec::new();
     if let Some(home) = home_dir() {
-        blocked_exact.push(home.join("Desktop"));
-        blocked_exact.push(home.join("Documents"));
-        blocked_exact.push(home.join("Downloads"));
-        blocked_exact.push(home);
+        blocked.extend([
+            home.join("Desktop"),
+            home.join("Documents"),
+            home.join("Downloads"),
+            home,
+        ]);
     }
     for key in [
         "LOCALAPPDATA",
@@ -251,39 +265,35 @@ pub fn validate_install_dir(dir: &Path) -> Result<(), String> {
         "TEMP",
     ] {
         if let Some(val) = std::env::var_os(key).filter(|v| !v.is_empty()) {
-            blocked_exact.push(PathBuf::from(val));
+            blocked.push(PathBuf::from(val));
         }
     }
-    blocked_exact.push(std::env::temp_dir());
-    for unix_sys in [
-        "/Applications",
-        "/Users",
-        "/home",
-        "/tmp",
-        "/var",
-        "/etc",
-        "/usr",
-        "/usr/local",
-        "/bin",
-        "/sbin",
-        "/System",
-        "/Library",
-    ] {
-        blocked_exact.push(PathBuf::from(unix_sys));
-    }
+    blocked.push(std::env::temp_dir());
+    blocked.extend(
+        [
+            "/Applications",
+            "/Users",
+            "/home",
+            "/tmp",
+            "/var",
+            "/etc",
+            "/usr",
+            "/usr/local",
+            "/bin",
+            "/sbin",
+            "/System",
+            "/Library",
+        ]
+        .into_iter()
+        .map(PathBuf::from),
+    );
 
-    let mut check_candidates = vec![norm.clone()];
-    // Resolve the nearest existing ancestor so symlinked/junctioned prefixes are caught against protected roots.
-    let mut suffix = Vec::new();
-    let mut cur = norm.as_path();
+    let mut candidates = vec![norm.clone()];
+    let (mut suffix, mut cur) = (Vec::new(), norm.as_path());
     while !cur.exists() {
-        let Some(name) = cur.file_name() else {
-            break;
-        };
+        let Some(name) = cur.file_name() else { break };
         suffix.push(name.to_os_string());
-        let Some(parent) = cur.parent() else {
-            break;
-        };
+        let Some(parent) = cur.parent() else { break };
         cur = parent;
     }
     if cur.exists() {
@@ -293,14 +303,14 @@ pub fn validate_install_dir(dir: &Path) -> Result<(), String> {
             }
             let resolved_norm = normalize_path_lexical(&resolved);
             if !same_path(&resolved_norm, &norm) {
-                check_candidates.push(resolved_norm);
+                candidates.push(resolved_norm);
             }
         }
     }
 
-    for candidate in &check_candidates {
-        for blocked in &blocked_exact {
-            if same_path(candidate, &normalize_path_lexical(blocked)) {
+    for candidate in &candidates {
+        for b in &blocked {
+            if same_path(candidate, &normalize_path_lexical(b)) {
                 return Err(format!(
                     "拒绝使用系统或用户关键目录作为安装目录: {}",
                     candidate.display()
@@ -308,20 +318,18 @@ pub fn validate_install_dir(dir: &Path) -> Result<(), String> {
             }
         }
         #[cfg(windows)]
-        {
-            for key in ["SYSTEMROOT", "WINDIR"] {
-                if let Some(win_dir) = std::env::var_os(key).filter(|v| !v.is_empty()) {
-                    let win_norm = normalize_path_lexical(&PathBuf::from(win_dir));
-                    let cand_s = candidate.to_string_lossy().to_ascii_lowercase();
-                    let win_s = win_norm.to_string_lossy().to_ascii_lowercase();
-                    if cand_s == win_s || cand_s.starts_with(&format!("{win_s}\\")) {
-                        return Err("不能将 Hide-Go 安装到 Windows 系统目录下".into());
-                    }
+        for key in ["SYSTEMROOT", "WINDIR"] {
+            if let Some(win_dir) = std::env::var_os(key).filter(|v| !v.is_empty()) {
+                let win_s = normalize_path_lexical(&PathBuf::from(win_dir))
+                    .to_string_lossy()
+                    .to_ascii_lowercase();
+                let cand_s = candidate.to_string_lossy().to_ascii_lowercase();
+                if cand_s == win_s || cand_s.starts_with(&format!("{win_s}\\")) {
+                    return Err("不能将 Hide-Go 安装到 Windows 系统目录下".into());
                 }
             }
         }
     }
-
     for ancestor in norm.ancestors() {
         if ancestor.exists() && is_reparse_or_symlink(ancestor) {
             return Err(format!(
@@ -336,14 +344,13 @@ pub fn validate_install_dir(dir: &Path) -> Result<(), String> {
 static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn format_io_permission_hint(err: &std::io::Error) -> &'static str {
-    if err.kind() == std::io::ErrorKind::PermissionDenied {
-        if cfg!(windows) {
-            " (permission denied: choose a user-writable folder such as %LOCALAPPDATA%\\Hide-Go / 目标目录无写入权限，请选择 %LOCALAPPDATA%\\Hide-Go 等用户可写目录)"
-        } else {
-            " (permission denied: choose a user-writable directory / 目标目录缺少写入权限，请选择用户可写目录)"
-        }
+    if err.kind() != std::io::ErrorKind::PermissionDenied {
+        return "";
+    }
+    if cfg!(windows) {
+        " (permission denied: choose a user-writable folder such as %LOCALAPPDATA%\\Hide-Go / 目标目录无写入权限，请选择 %LOCALAPPDATA%\\Hide-Go 等用户可写目录)"
     } else {
-        ""
+        " (permission denied: choose a user-writable directory / 目标目录缺少写入权限，请选择用户可写目录)"
     }
 }
 
@@ -446,8 +453,7 @@ fn atomic_write_bytes(dest: &Path, bytes: &[u8], executable: bool) -> Result<(),
                 if !retryable || attempt == 9 {
                     break;
                 }
-                let backoff_ms = 50 + u64::from(attempt) * 25;
-                std::thread::sleep(std::time::Duration::from_millis(backoff_ms));
+                std::thread::sleep(std::time::Duration::from_millis(50 + u64::from(attempt) * 25));
             }
         }
     }
@@ -522,108 +528,55 @@ fn build_linux_desktop_entry(desktop_bin: &Path, icon_path: &Path) -> Result<Str
 }
 
 #[cfg(windows)]
-const WINDOWS_UNINSTALL_REG_KEY: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Hide-Go";
-
-#[cfg(windows)]
-struct RegKeyGuard(windows::Win32::System::Registry::HKEY);
-
-#[cfg(windows)]
-impl Drop for RegKeyGuard {
-    fn drop(&mut self) {
-        // SAFETY: closes a registry key handle opened via `RegCreateKeyExW` or `RegOpenKeyExW`.
-        unsafe {
-            let _ = windows::Win32::System::Registry::RegCloseKey(self.0);
-        }
-    }
-}
+const WINDOWS_UNINSTALL_REG_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Hide-Go";
 
 #[cfg(windows)]
 fn windows_registered_install_dir() -> Option<PathBuf> {
-    use windows::core::HSTRING;
-    use windows::Win32::Foundation::ERROR_SUCCESS;
-    use windows::Win32::System::Registry::{
-        RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, REG_SZ, REG_VALUE_TYPE,
-    };
-
-    let subkey = HSTRING::from(WINDOWS_UNINSTALL_REG_KEY);
-    let val_name = HSTRING::from("InstallLocation");
-    let mut hkey = HKEY::default();
-    // SAFETY: queries the per-user uninstall key for Hide-Go if present.
-    let open_err = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, &subkey, None, KEY_READ, &mut hkey) };
-    if open_err != ERROR_SUCCESS {
-        return None;
-    }
-    let _guard = RegKeyGuard(hkey);
-
-    let mut val_type = REG_VALUE_TYPE::default();
-    let mut byte_len: u32 = 0;
-    // SAFETY: first call measures buffer length for `InstallLocation`.
-    let q1 = unsafe { RegQueryValueExW(hkey, &val_name, None, Some(&mut val_type), None, Some(&mut byte_len)) };
-    if q1 != ERROR_SUCCESS || val_type != REG_SZ || byte_len == 0 || byte_len > 32 * 1024 {
-        return None;
-    }
-    let mut buf = vec![0u8; byte_len as usize];
-    // SAFETY: second call populates allocated byte buffer of `byte_len`.
-    let q2 = unsafe {
-        RegQueryValueExW(
-            hkey,
-            &val_name,
-            None,
-            Some(&mut val_type),
-            Some(buf.as_mut_ptr()),
-            Some(&mut byte_len),
-        )
-    };
-    if q2 != ERROR_SUCCESS || val_type != REG_SZ {
-        return None;
-    }
-    let used = &buf[..(byte_len as usize).min(buf.len())];
-    let wide: Vec<u16> = used
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|&[lo, hi]| u16::from_le_bytes([lo, hi]))
-        .take_while(|&ch| ch != 0)
-        .collect();
-    let raw = String::from_utf16(&wide).ok()?;
+    use hide_core::win_reg::{RegKey, KEY_READ};
+    let key = RegKey::open_hkcu(WINDOWS_UNINSTALL_REG_KEY, KEY_READ).ok()?;
+    let raw = key.read_sz("InstallLocation")?;
     let trimmed = raw.trim();
     (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
 }
 
+fn read_manifest_if_valid(dir: &Path, require_match: bool) -> Option<InstallManifest> {
+    let mp = manifest_path(dir);
+    if is_reparse_or_symlink(&mp) {
+        return None;
+    }
+    let m: InstallManifest = std::fs::read_to_string(&mp)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())?;
+    if require_match && (m.install_dir.trim().is_empty() || !same_path(Path::new(&m.install_dir), dir)) {
+        return None;
+    }
+    Some(m)
+}
+
 pub fn detect_existing_install() -> Option<InstallManifest> {
-    let default_dir = default_install_dir();
-    let mut candidates = vec![default_dir];
+    let mut candidates = vec![default_install_dir()];
     #[cfg(windows)]
     if let Some(reg_dir) = windows_registered_install_dir() {
         if !candidates.iter().any(|c| same_path(c, &reg_dir)) {
             candidates.push(reg_dir);
         }
     }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(parent) = exe.parent() {
-            if manifest_path(parent).is_file() && !candidates.iter().any(|c| same_path(c, parent)) {
-                candidates.push(parent.to_path_buf());
-            }
+    if let Some(parent) = std::env::current_exe()
+        .ok()
+        .and_then(|e| e.parent().map(Path::to_path_buf))
+    {
+        if manifest_path(&parent).is_file() && !candidates.iter().any(|c| same_path(c, &parent)) {
+            candidates.push(parent);
         }
     }
-    for dir in candidates {
-        let mp = manifest_path(&dir);
-        if is_reparse_or_symlink(&mp) {
-            continue;
-        }
-        if let Ok(raw) = std::fs::read_to_string(&mp) {
-            if let Ok(manifest) = serde_json::from_str::<InstallManifest>(&raw) {
-                return Some(manifest);
-            }
-        }
-    }
-    None
+    candidates
+        .into_iter()
+        .find_map(|dir| read_manifest_if_valid(&dir, false))
 }
 
 pub fn same_path(a: &Path, b: &Path) -> bool {
     let norm = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    let na = norm(a);
-    let nb = norm(b);
+    let (na, nb) = (norm(a), norm(b));
     #[cfg(windows)]
     {
         na.to_string_lossy().eq_ignore_ascii_case(&nb.to_string_lossy())
@@ -634,7 +587,6 @@ pub fn same_path(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// Abstract host OS side effects so installer logic can be tested cleanly inside a TempDir.
 pub trait SystemOps {
     fn stop_running_processes(&self);
     fn create_shortcuts(
@@ -663,7 +615,6 @@ pub trait SystemOps {
 pub struct RealSystemOps {
     chrome: Arc<dyn ChromeHost>,
 }
-
 impl RealSystemOps {
     pub fn new(chrome: Arc<dyn ChromeHost>) -> Self {
         Self { chrome }
@@ -671,7 +622,7 @@ impl RealSystemOps {
 }
 
 fn installed_icon_path(install_dir: &Path, name: &str) -> PathBuf {
-    let modular = install_dir.join("resources").join("icons").join(name);
+    let modular = install_dir.join("resources/icons").join(name);
     if modular.is_file() {
         modular
     } else {
@@ -700,32 +651,29 @@ impl SystemOps for RealSystemOps {
             let mut created = Vec::new();
             let icon = installed_icon_path(install_dir, "icon.ico");
             let zh = self.chrome.detect_system_locale() == "zh-CN";
-            let app_desc = if zh {
-                "Hide-Go 本地隐私网关"
+            let (app_desc, uninst_name, uninst_desc) = if zh {
+                ("Hide-Go 本地隐私网关", "卸载 Hide-Go.lnk", "卸载 Hide-Go")
             } else {
-                "Hide-Go Local Privacy Gateway"
+                (
+                    "Hide-Go Local Privacy Gateway",
+                    "Uninstall Hide-Go.lnk",
+                    "Uninstall Hide-Go",
+                )
             };
-            let uninst_name = if zh {
-                "卸载 Hide-Go.lnk"
-            } else {
-                "Uninstall Hide-Go.lnk"
-            };
-            let uninst_desc = if zh { "卸载 Hide-Go" } else { "Uninstall Hide-Go" };
             if shortcuts.desktop {
-                if let Some(desktop_dir) = windows_desktop_dir().or_else(|| home_dir().map(|h| h.join("Desktop"))) {
-                    let desktop_lnk = desktop_dir.join("Hide-Go.lnk");
-                    create_windows_shortcut(&desktop_lnk, desktop_bin, "", install_dir, &icon, app_desc, false)?;
-                    created.push(desktop_lnk.to_string_lossy().into_owned());
+                if let Some(d) = windows_desktop_dir().or_else(|| home_dir().map(|h| h.join("Desktop"))) {
+                    let lnk = d.join("Hide-Go.lnk");
+                    create_windows_shortcut(&lnk, desktop_bin, "", install_dir, &icon, app_desc, false)?;
+                    created.push(lnk.to_string_lossy().into_owned());
                 }
             }
             if shortcuts.start_menu {
-                if let Some(programs_dir) = windows_programs_dir() {
-                    let menu_dir = programs_dir.join("Hide-Go");
-                    let app_lnk = menu_dir.join("Hide-Go.lnk");
+                if let Some(programs) = windows_programs_dir() {
+                    let menu = programs.join("Hide-Go");
+                    let app_lnk = menu.join("Hide-Go.lnk");
                     create_windows_shortcut(&app_lnk, desktop_bin, "", install_dir, &icon, app_desc, false)?;
                     created.push(app_lnk.to_string_lossy().into_owned());
-
-                    let uninst_lnk = menu_dir.join(uninst_name);
+                    let uninst_lnk = menu.join(uninst_name);
                     create_windows_shortcut(
                         &uninst_lnk,
                         uninstall_bin,
@@ -742,30 +690,23 @@ impl SystemOps for RealSystemOps {
         }
         #[cfg(target_os = "macos")]
         {
-            let _ = uninstall_bin;
+            let _ = (uninstall_bin, install_dir);
             let mut created = Vec::new();
             if let Some(home) = home_dir() {
                 let app_dir = home.join("Applications/Hide-Go.app/Contents");
                 let macos_dir = app_dir.join("MacOS");
                 std::fs::create_dir_all(&macos_dir).map_err(|e| e.to_string())?;
-                let launcher = macos_dir.join("Hide-Go");
-                let quoted_bin = shell_single_quote(&desktop_bin.to_string_lossy())?;
-                let script = format!("#!/bin/sh\nexec {quoted_bin} \"$@\"\n");
-                atomic_write_bytes(&launcher, script.as_bytes(), true)?;
+                let script = format!(
+                    "#!/bin/sh\nexec {} \"$@\"\n",
+                    shell_single_quote(&desktop_bin.to_string_lossy())?
+                );
+                atomic_write_bytes(&macos_dir.join("Hide-Go"), script.as_bytes(), true)?;
                 let safe_ver = xml_escape(env!("CARGO_PKG_VERSION"))?;
                 let plist = format!(
-                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
-                     <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
-                     <plist version=\"1.0\"><dict>\n\
-                     <key>CFBundleName</key><string>Hide-Go</string>\n\
-                     <key>CFBundleIdentifier</key><string>com.aflydream.hidego</string>\n\
-                     <key>CFBundleExecutable</key><string>Hide-Go</string>\n\
-                     <key>CFBundleVersion</key><string>{safe_ver}</string>\n\
-                     </dict></plist>\n",
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n<key>CFBundleName</key><string>Hide-Go</string>\n<key>CFBundleIdentifier</key><string>com.aflydream.hidego</string>\n<key>CFBundleExecutable</key><string>Hide-Go</string>\n<key>CFBundleVersion</key><string>{safe_ver}</string>\n</dict></plist>\n"
                 );
                 atomic_write_bytes(&app_dir.join("Info.plist"), plist.as_bytes(), false)?;
                 created.push(home.join("Applications/Hide-Go.app").to_string_lossy().into_owned());
-                let _ = install_dir;
             }
             Ok(created)
         }
@@ -775,18 +716,17 @@ impl SystemOps for RealSystemOps {
             let mut created = Vec::new();
             if let Some(home) = home_dir() {
                 let icon_target = home.join(".local/share/icons/hicolor/128x128/apps/hide-go.png");
-                if let Some(parent) = icon_target.parent() {
-                    std::fs::create_dir_all(parent).map_err(|e| format!("failed to create icon dir: {e}"))?;
+                if let Some(p) = icon_target.parent() {
+                    std::fs::create_dir_all(p).map_err(|e| format!("failed to create icon dir: {e}"))?;
                 }
                 atomic_copy_file(&installed_icon_path(install_dir, "icon.png"), &icon_target, false)
                     .map_err(|e| format!("failed to copy desktop icon: {e}"))?;
                 created.push(icon_target.to_string_lossy().into_owned());
-
                 let entry_body = build_linux_desktop_entry(desktop_bin, &icon_target)?;
                 if shortcuts.start_menu {
                     let app_entry = home.join(".local/share/applications/hide-go.desktop");
-                    if let Some(parent) = app_entry.parent() {
-                        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                    if let Some(p) = app_entry.parent() {
+                        std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
                     }
                     atomic_write_bytes(&app_entry, entry_body.as_bytes(), false)?;
                     created.push(app_entry.to_string_lossy().into_owned());
@@ -847,23 +787,23 @@ impl SystemOps for RealSystemOps {
     fn set_autostart(&self, daemon_bin: &Path, enabled: bool) -> Result<(), String> {
         #[cfg(windows)]
         {
-            let Some(lnk_path) = windows_startup_shortcut_path() else {
+            let Some(lnk) = windows_startup_dir().map(|s| s.join("Hide-Go Daemon.lnk")) else {
                 return Ok(());
             };
             if enabled {
                 if is_reparse_or_symlink(daemon_bin) {
                     return Err("守护进程可执行文件是符号链接，拒绝创建自启快捷方式".into());
                 }
-                let working_dir = daemon_bin.parent().unwrap_or_else(|| Path::new("."));
-                let icon = installed_icon_path(working_dir, "icon.ico");
+                let wd = daemon_bin.parent().unwrap_or_else(|| Path::new("."));
+                let icon = installed_icon_path(wd, "icon.ico");
                 let desc = if self.chrome.detect_system_locale() == "zh-CN" {
                     "Hide-Go 本地隐私网关守护进程"
                 } else {
                     "Hide-Go Local Privacy Gateway Daemon"
                 };
-                create_windows_shortcut(&lnk_path, daemon_bin, "--background", working_dir, &icon, desc, true)?;
-            } else if lnk_path.exists() && !is_reparse_or_symlink(&lnk_path) {
-                std::fs::remove_file(&lnk_path).map_err(|e| e.to_string())?;
+                create_windows_shortcut(&lnk, daemon_bin, "--background", wd, &icon, desc, true)?;
+            } else if lnk.exists() && !is_reparse_or_symlink(&lnk) {
+                std::fs::remove_file(&lnk).map_err(|e| e.to_string())?;
             }
             Ok(())
         }
@@ -874,19 +814,12 @@ impl SystemOps for RealSystemOps {
             };
             let plist_path = home.join("Library/LaunchAgents/com.aflydream.hidego.plist");
             if enabled {
-                if let Some(parent) = plist_path.parent() {
-                    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                if let Some(p) = plist_path.parent() {
+                    std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
                 }
-                let escaped_bin = xml_escape(&daemon_bin.to_string_lossy())?;
+                let escaped = xml_escape(&daemon_bin.to_string_lossy())?;
                 let plist = format!(
-                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
-                     <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
-                     <plist version=\"1.0\"><dict>\n\
-                     <key>Label</key><string>com.aflydream.hidego</string>\n\
-                     <key>ProgramArguments</key><array><string>{escaped_bin}</string></array>\n\
-                     <key>RunAtLoad</key><true/>\n\
-                     <key>KeepAlive</key><true/>\n\
-                     </dict></plist>\n",
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n<key>Label</key><string>com.aflydream.hidego</string>\n<key>ProgramArguments</key><array><string>{escaped}</string></array>\n<key>RunAtLoad</key><true/>\n<key>KeepAlive</key><true/>\n</dict></plist>\n"
                 );
                 atomic_write_bytes(&plist_path, plist.as_bytes(), false)?;
             } else if plist_path.exists() && !is_reparse_or_symlink(&plist_path) {
@@ -899,18 +832,18 @@ impl SystemOps for RealSystemOps {
             let Some(home) = home_dir() else {
                 return Ok(());
             };
-            let autostart_file = home.join(".config/autostart/hide-go-daemon.desktop");
+            let file = home.join(".config/autostart/hide-go-daemon.desktop");
             if enabled {
-                if let Some(parent) = autostart_file.parent() {
-                    std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+                if let Some(p) = file.parent() {
+                    std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
                 }
-                let exec_escaped = desktop_entry_escape(&daemon_bin.to_string_lossy())?;
                 let body = format!(
-                    "[Desktop Entry]\nType=Application\nName=Hide-Go Daemon\nExec=\"{exec_escaped}\"\nX-GNOME-Autostart-enabled=true\n",
+                    "[Desktop Entry]\nType=Application\nName=Hide-Go Daemon\nExec=\"{}\"\nX-GNOME-Autostart-enabled=true\n",
+                    desktop_entry_escape(&daemon_bin.to_string_lossy())?
                 );
-                atomic_write_bytes(&autostart_file, body.as_bytes(), false)?;
-            } else if autostart_file.exists() && !is_reparse_or_symlink(&autostart_file) {
-                std::fs::remove_file(&autostart_file).map_err(|e| e.to_string())?;
+                atomic_write_bytes(&file, body.as_bytes(), false)?;
+            } else if file.exists() && !is_reparse_or_symlink(&file) {
+                std::fs::remove_file(&file).map_err(|e| e.to_string())?;
             }
             Ok(())
         }
@@ -919,7 +852,8 @@ impl SystemOps for RealSystemOps {
     fn unregister_uninstaller(&self) -> Result<(), String> {
         #[cfg(windows)]
         {
-            windows_unregister_uninstaller()
+            hide_core::win_reg::delete_hkcu_tree(WINDOWS_UNINSTALL_REG_KEY)
+                .map_err(|e| format!("清理系统卸载注册表项失败: {e}"))
         }
         #[cfg(not(windows))]
         {
@@ -963,24 +897,12 @@ impl SystemOps for RealSystemOps {
     fn remove_ca_trust(&self, ca_dir: &Path) -> Result<String, String> {
         if ca_dir.join("hide-go-ca.crt").is_file() && ca_dir.join("hide-go-ca.key").is_file() {
             let mgr = CaManager::load_or_create(ca_dir.to_path_buf(), Arc::new(RealCaTrustAdapter))?;
-            let status = mgr.status();
-            if status.installed_in_os_store {
-                let removed = mgr.remove_trust()?;
-                return Ok(removed.os_trust_detail);
+            if mgr.status().installed_in_os_store {
+                return Ok(mgr.remove_trust()?.os_trust_detail);
             }
         }
         Ok("无需移除系统根证书".to_string())
     }
-}
-
-#[cfg(windows)]
-fn windows_system_powershell() -> PathBuf {
-    windows_system_executable(r"WindowsPowerShell\v1.0\powershell.exe")
-}
-
-#[cfg(windows)]
-fn windows_startup_shortcut_path() -> Option<PathBuf> {
-    windows_startup_dir().map(|startup| startup.join("Hide-Go Daemon.lnk"))
 }
 
 fn is_allowed_shortcut_path(p: &Path) -> bool {
@@ -990,67 +912,41 @@ fn is_allowed_shortcut_path(p: &Path) -> bool {
     let norm = normalize_path_lexical(p);
     #[cfg(windows)]
     {
-        let ext_ok = norm
+        if !norm
             .extension()
             .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("lnk"));
-        if !ext_ok {
+            .is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
+        {
             return false;
         }
-        if let Some(d) = windows_desktop_dir().or_else(|| home_dir().map(|h| h.join("Desktop"))) {
-            if same_path(&norm, &normalize_path_lexical(&d.join("Hide-Go.lnk"))) {
-                return true;
-            }
-        }
-        if let Some(startup) = windows_startup_dir() {
-            let startup_lnk = normalize_path_lexical(&startup.join("Hide-Go Daemon.lnk"));
-            if same_path(&norm, &startup_lnk) {
-                return true;
-            }
-        }
-        if let Some(programs) = windows_programs_dir() {
-            let programs_hidego = normalize_path_lexical(&programs.join("Hide-Go"));
-            if let Some(parent) = norm.parent() {
-                if same_path(parent, &programs_hidego) {
-                    return true;
-                }
-            }
-        }
-        false
+        let matches_desktop = windows_desktop_dir()
+            .or_else(|| home_dir().map(|h| h.join("Desktop")))
+            .is_some_and(|d| same_path(&norm, &normalize_path_lexical(&d.join("Hide-Go.lnk"))));
+        let matches_startup = windows_startup_dir()
+            .is_some_and(|s| same_path(&norm, &normalize_path_lexical(&s.join("Hide-Go Daemon.lnk"))));
+        let matches_programs = windows_programs_dir().is_some_and(|pr| {
+            norm.parent()
+                .is_some_and(|par| same_path(par, &normalize_path_lexical(&pr.join("Hide-Go"))))
+        });
+        matches_desktop || matches_startup || matches_programs
     }
     #[cfg(target_os = "macos")]
     {
-        home_dir()
-            .map(|h| same_path(&norm, &normalize_path_lexical(&h.join("Applications/Hide-Go.app"))))
-            .unwrap_or(false)
+        home_dir().is_some_and(|h| same_path(&norm, &normalize_path_lexical(&h.join("Applications/Hide-Go.app"))))
     }
     #[cfg(all(not(windows), not(target_os = "macos")))]
     {
-        let Some(home) = home_dir() else {
-            return false;
-        };
-        let allowed = [
-            home.join(".local/share/applications/hide-go.desktop"),
-            home.join("Desktop/Hide-Go.desktop"),
-            home.join(".local/share/icons/hicolor/128x128/apps/hide-go.png"),
-            home.join(".config/autostart/hide-go-daemon.desktop"),
-        ];
-        allowed.iter().any(|a| same_path(&norm, &normalize_path_lexical(a)))
+        home_dir().is_some_and(|h| {
+            [
+                ".local/share/applications/hide-go.desktop",
+                "Desktop/Hide-Go.desktop",
+                ".local/share/icons/hicolor/128x128/apps/hide-go.png",
+                ".config/autostart/hide-go-daemon.desktop",
+            ]
+            .iter()
+            .any(|rel| same_path(&norm, &normalize_path_lexical(&h.join(rel))))
+        })
     }
-}
-
-#[cfg(windows)]
-fn encode_utf16_nul(s: &str) -> Vec<u8> {
-    use std::os::windows::ffi::OsStrExt;
-    let wide: Vec<u16> = std::ffi::OsStr::new(s)
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    let mut bytes = Vec::with_capacity(wide.len() * 2);
-    for ch in wide {
-        bytes.extend_from_slice(&ch.to_le_bytes());
-    }
-    bytes
 }
 
 #[cfg(windows)]
@@ -1058,24 +954,18 @@ fn dir_total_size_bytes(dir: &Path, depth: usize) -> u64 {
     if depth > 8 || is_reparse_or_symlink(dir) {
         return 0;
     }
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return 0;
-    };
-    let mut total = 0u64;
-    for entry in entries.flatten() {
+    let Ok(entries) = std::fs::read_dir(dir) else { return 0 };
+    entries.flatten().fold(0u64, |total, entry| {
         let p = entry.path();
         if is_reparse_or_symlink(&p) {
-            continue;
+            return total;
         }
-        if let Ok(meta) = entry.metadata() {
-            if meta.is_file() {
-                total = total.saturating_add(meta.len());
-            } else if meta.is_dir() {
-                total = total.saturating_add(dir_total_size_bytes(&p, depth + 1));
-            }
+        match entry.metadata() {
+            Ok(m) if m.is_file() => total.saturating_add(m.len()),
+            Ok(m) if m.is_dir() => total.saturating_add(dir_total_size_bytes(&p, depth + 1)),
+            _ => total,
         }
-    }
-    total
+    })
 }
 
 #[cfg(windows)]
@@ -1085,54 +975,9 @@ fn windows_register_uninstaller(
     icon_path: &Path,
     version: &str,
 ) -> Result<(), String> {
-    use windows::core::{HSTRING, PCWSTR};
-    use windows::Win32::Foundation::ERROR_SUCCESS;
-    use windows::Win32::System::Registry::{
-        RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_DWORD, REG_OPTION_NON_VOLATILE, REG_SZ,
-    };
-
-    let subkey = HSTRING::from(WINDOWS_UNINSTALL_REG_KEY);
-    let mut hkey = HKEY::default();
-    // SAFETY: creates or opens our per-user Uninstall registry key under `HKCU`.
-    let open_err = unsafe {
-        RegCreateKeyExW(
-            HKEY_CURRENT_USER,
-            &subkey,
-            None,
-            PCWSTR::null(),
-            REG_OPTION_NON_VOLATILE,
-            KEY_WRITE,
-            None,
-            &mut hkey,
-            None,
-        )
-    };
-    if open_err != ERROR_SUCCESS {
-        return Err(format!("注册系统卸载项失败: win32 error {}", open_err.0));
-    }
-    let _guard = RegKeyGuard(hkey);
-
-    let set_sz = |name: &str, value: &str| -> Result<(), String> {
-        let hname = HSTRING::from(name);
-        let bytes = encode_utf16_nul(value);
-        // SAFETY: `hkey` is open for `KEY_WRITE` and `bytes` is a valid NUL-terminated UTF-16 buffer.
-        let err = unsafe { RegSetValueExW(hkey, &hname, None, REG_SZ, Some(&bytes)) };
-        if err != ERROR_SUCCESS {
-            return Err(format!("写入卸载注册表值 {name} 失败: win32 error {}", err.0));
-        }
-        Ok(())
-    };
-    let set_dword = |name: &str, value: u32| -> Result<(), String> {
-        let hname = HSTRING::from(name);
-        let bytes = value.to_le_bytes();
-        // SAFETY: `hkey` is open for `KEY_WRITE` and `bytes` is a 4-byte little-endian DWORD.
-        let err = unsafe { RegSetValueExW(hkey, &hname, None, REG_DWORD, Some(&bytes)) };
-        if err != ERROR_SUCCESS {
-            return Err(format!("写入卸载注册表值 {name} 失败: win32 error {}", err.0));
-        }
-        Ok(())
-    };
-
+    use hide_core::win_reg::{RegKey, KEY_WRITE};
+    let key = RegKey::create_hkcu(WINDOWS_UNINSTALL_REG_KEY, KEY_WRITE)
+        .map_err(|e| format!("注册系统卸载项失败: win32 error {e}"))?;
     let display_icon = if icon_path.is_file() {
         format!("{},0", icon_path.display())
     } else {
@@ -1140,33 +985,23 @@ fn windows_register_uninstaller(
     };
     let install_loc = install_dir.to_string_lossy().into_owned();
     let uninstall_cmd = format!("\"{}\" --uninstall", uninstall_bin.display());
-    let quiet_uninstall_cmd = format!("\"{}\" --uninstall --silent", uninstall_bin.display());
+    let quiet_cmd = format!("\"{}\" --uninstall --silent", uninstall_bin.display());
     let estimated_kb = (dir_total_size_bytes(install_dir, 0) / 1024).clamp(1, u32::MAX as u64) as u32;
-
-    set_sz("DisplayName", "Hide-Go")?;
-    set_sz("DisplayVersion", version)?;
-    set_sz("Publisher", "Hide-Go")?;
-    set_sz("InstallLocation", &install_loc)?;
-    set_sz("DisplayIcon", &display_icon)?;
-    set_sz("UninstallString", &uninstall_cmd)?;
-    set_sz("QuietUninstallString", &quiet_uninstall_cmd)?;
-    set_dword("NoModify", 1)?;
-    set_dword("NoRepair", 1)?;
-    set_dword("EstimatedSize", estimated_kb)?;
-    Ok(())
-}
-
-#[cfg(windows)]
-fn windows_unregister_uninstaller() -> Result<(), String> {
-    use windows::core::HSTRING;
-    use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_SUCCESS};
-    use windows::Win32::System::Registry::{RegDeleteTreeW, HKEY_CURRENT_USER};
-
-    let subkey = HSTRING::from(WINDOWS_UNINSTALL_REG_KEY);
-    // SAFETY: deletes our per-user Uninstall registry key under `HKCU`.
-    let err = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, &subkey) };
-    if err != ERROR_SUCCESS && err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND {
-        return Err(format!("清理系统卸载注册表项失败: win32 error {}", err.0));
+    for (name, val) in [
+        ("DisplayName", "Hide-Go"),
+        ("DisplayVersion", version),
+        ("Publisher", "Hide-Go"),
+        ("InstallLocation", install_loc.as_str()),
+        ("DisplayIcon", display_icon.as_str()),
+        ("UninstallString", uninstall_cmd.as_str()),
+        ("QuietUninstallString", quiet_cmd.as_str()),
+    ] {
+        key.write_sz(name, Some(val))
+            .map_err(|e| format!("写入卸载注册表值 {name} 失败: {e}"))?;
+    }
+    for (name, val) in [("NoModify", 1), ("NoRepair", 1), ("EstimatedSize", estimated_kb)] {
+        key.write_dword(name, val)
+            .map_err(|e| format!("写入卸载注册表值 {name} 失败: {e}"))?;
     }
     Ok(())
 }
@@ -1197,25 +1032,19 @@ fn create_windows_shortcut(
         }
         std::fs::create_dir_all(parent).map_err(|e| format!("failed to create shortcut folder: {e}"))?;
     }
-
     struct ComGuard(bool);
     impl Drop for ComGuard {
         fn drop(&mut self) {
             if self.0 {
-                // SAFETY: balanced with a successful `CoInitializeEx` on this thread.
                 unsafe { CoUninitialize() };
             }
         }
     }
-
-    // SAFETY: ensures COM is initialized on the calling thread for ShellLink instantiation.
     let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
     if hr.is_err() && hr != RPC_E_CHANGED_MODE {
         return Err(format!("COM 初始化失败: {}", windows::core::Error::from(hr)));
     }
     let _com_guard = ComGuard(hr.is_ok());
-
-    // SAFETY: creates and writes a standard Windows ShellLink (`.lnk`) file via documented COM APIs.
     unsafe {
         let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)
             .map_err(|e| format!("创建 ShellLink 对象失败: {e}"))?;
@@ -1233,13 +1062,9 @@ fn create_windows_shortcut(
         link.SetDescription(&HSTRING::from(description))
             .map_err(|e| format!("设置快捷方式描述失败: {e}"))?;
         if minimized {
-            const SW_SHOWMINNOACTIVE: i32 = 7;
-            link.SetShowCmd(windows::Win32::UI::WindowsAndMessaging::SHOW_WINDOW_CMD(
-                SW_SHOWMINNOACTIVE,
-            ))
-            .map_err(|e| format!("设置快捷方式窗口模式失败: {e}"))?;
+            link.SetShowCmd(windows::Win32::UI::WindowsAndMessaging::SHOW_WINDOW_CMD(7))
+                .map_err(|e| format!("设置快捷方式窗口模式失败: {e}"))?;
         }
-
         let persist: IPersistFile = link.cast().map_err(|e| format!("查询 IPersistFile 接口失败: {e}"))?;
         persist
             .Save(&HSTRING::from(lnk_path.as_os_str()), true)
@@ -1252,8 +1077,6 @@ fn create_windows_shortcut(
 fn windows_known_folder(folder_id: &windows::core::GUID) -> Option<PathBuf> {
     use windows::Win32::System::Com::CoTaskMemFree;
     use windows::Win32::UI::Shell::{SHGetKnownFolderPath, KNOWN_FOLDER_FLAG};
-
-    // SAFETY: queries the specified known folder GUID and frees the returned shell string via `CoTaskMemFree`.
     unsafe {
         let pwstr = SHGetKnownFolderPath(folder_id, KNOWN_FOLDER_FLAG(0), None).ok()?;
         let path = pwstr.to_string().ok().filter(|s| !s.is_empty()).map(PathBuf::from);
@@ -1272,14 +1095,7 @@ fn windows_programs_dir() -> Option<PathBuf> {
     windows_known_folder(&windows::Win32::UI::Shell::FOLDERID_Programs).or_else(|| {
         std::env::var_os("APPDATA")
             .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .map(|appdata| {
-                appdata
-                    .join("Microsoft")
-                    .join("Windows")
-                    .join("Start Menu")
-                    .join("Programs")
-            })
+            .map(|a| PathBuf::from(a).join(r"Microsoft\Windows\Start Menu\Programs"))
     })
 }
 
@@ -1294,30 +1110,24 @@ fn unix_update_user_path(dir: &Path, add: bool) -> Result<(), String> {
     let Some(home) = home_dir() else {
         return Ok(());
     };
-    let quoted_dir = if add {
-        Some(shell_single_quote(&dir.to_string_lossy())?)
-    } else {
-        None
-    };
-    let start = "# >>> hide-go PATH >>>";
-    let end = "# <<< hide-go PATH <<<";
-    let files: Vec<PathBuf> = [".zshrc", ".bashrc", ".profile"]
+    let quoted_dir = add.then(|| shell_single_quote(&dir.to_string_lossy())).transpose()?;
+    let (start, end) = ("# >>> hide-go PATH >>>", "# <<< hide-go PATH <<<");
+    let existing_files: Vec<PathBuf> = [".zshrc", ".bashrc", ".profile"]
         .iter()
         .map(|f| home.join(f))
         .filter(|p| p.exists() && !is_reparse_or_symlink(p))
         .collect();
-    let targets = if files.is_empty() {
+    let targets = if existing_files.is_empty() {
         vec![home.join(".profile")]
     } else {
-        files
+        existing_files
     };
     for path in targets {
         if is_reparse_or_symlink(&path) {
             continue;
         }
         let existing = std::fs::read_to_string(&path).unwrap_or_default();
-        let mut kept: Vec<&str> = Vec::new();
-        let mut skipping = false;
+        let (mut kept, mut skipping) = (Vec::new(), false);
         for line in existing.lines() {
             if line.trim() == start {
                 skipping = true;
@@ -1365,7 +1175,7 @@ fn has_required_package_files(root: &Path) -> bool {
         && !is_reparse_or_symlink(root)
         && is_regular_non_symlink_file(&root.join(shared_lib_file_name("hide_engine")))
         && is_regular_non_symlink_file(&root.join(shared_lib_file_name("hide_chrome")))
-        && is_regular_non_symlink_file(&root.join("data").join("app.tar.gz"))
+        && is_regular_non_symlink_file(&root.join("data/app.tar.gz"))
 }
 
 pub fn discover_package_root(exe_dir: Option<&Path>) -> Option<PathBuf> {
@@ -1375,10 +1185,11 @@ pub fn discover_package_root(exe_dir: Option<&Path>) -> Option<PathBuf> {
         #[cfg(target_os = "macos")]
         candidates.push(dir.join("../Resources"));
     }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            candidates.push(dir.to_path_buf());
-        }
+    if let Some(dir) = std::env::current_exe()
+        .ok()
+        .and_then(|e| e.parent().map(Path::to_path_buf))
+    {
+        candidates.push(dir);
     }
     candidates.into_iter().find(|dir| has_required_package_files(dir))
 }
@@ -1390,42 +1201,38 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 fn load_payload_manifest(package_root: &Path, required: bool) -> Result<Option<PayloadManifest>, String> {
-    let manifest_file = payload_manifest_path(package_root);
-    if is_reparse_or_symlink(&manifest_file) {
-        return Err(format!("安装清单 {} 是符号链接，拒绝读取", manifest_file.display()));
+    let mf = payload_manifest_path(package_root);
+    if is_reparse_or_symlink(&mf) {
+        return Err(format!("安装清单 {} 是符号链接，拒绝读取", mf.display()));
     }
-    if !manifest_file.is_file() {
-        if required {
-            return Err(format!(
-                "安装包缺少校验清单 {}，请重新完整解压",
-                manifest_file.display()
-            ));
-        }
-        return Ok(None);
+    if !mf.is_file() {
+        return if required {
+            Err(format!("安装包缺少校验清单 {}，请重新完整解压", mf.display()))
+        } else {
+            Ok(None)
+        };
     }
-    let raw = std::fs::read_to_string(&manifest_file)
-        .map_err(|e| format!("读取安装包校验清单 {} 失败: {e}", manifest_file.display()))?;
-    let manifest = serde_json::from_str::<PayloadManifest>(raw.trim_start_matches('\u{feff}'))
-        .map_err(|e| format!("解析安装包校验清单 {} 失败: {e}", manifest_file.display()))?;
-    Ok(Some(manifest))
+    let raw = std::fs::read_to_string(&mf).map_err(|e| format!("读取安装包校验清单 {} 失败: {e}", mf.display()))?;
+    serde_json::from_str::<PayloadManifest>(raw.trim_start_matches('\u{feff}'))
+        .map(Some)
+        .map_err(|e| format!("解析安装包校验清单 {} 失败: {e}", mf.display()))
 }
 
 pub fn has_install_payload(source: &PayloadSource) -> bool {
     if let Some(emb) = source.embedded_archive {
         return !emb.bytes.is_empty() && !emb.sha256.trim().is_empty();
     }
-    let Some(root) = source.package_root.as_deref() else {
+    let Some(root) = source.package_root.as_deref().filter(|r| has_required_package_files(r)) else {
         return false;
     };
-    if !has_required_package_files(root) {
-        return false;
-    }
     match load_payload_manifest(root, source.require_manifest) {
-        Ok(Some(manifest)) => {
-            manifest.files.contains_key(&shared_lib_file_name("hide_engine"))
-                && manifest.files.contains_key(&shared_lib_file_name("hide_chrome"))
-                && manifest.files.contains_key("data/app.tar.gz")
-        }
+        Ok(Some(m)) => [
+            shared_lib_file_name("hide_engine"),
+            shared_lib_file_name("hide_chrome"),
+            "data/app.tar.gz".into(),
+        ]
+        .iter()
+        .all(|k| m.files.contains_key(k)),
         Ok(None) => true,
         Err(_) => false,
     }
@@ -1450,17 +1257,13 @@ fn is_allowed_archive_entry_rel(
         || rel == daemon_bin
         || rel == engine_lib
         || rel == chrome_lib
-        || rel == "resources"
-        || rel == "resources/ui"
+        || matches!(
+            rel,
+            "resources" | "resources/ui" | "resources/locales" | "resources/icons"
+        )
         || rel.starts_with("resources/ui/")
-        || rel == "resources/locales"
         || rel.starts_with("resources/locales/")
-        || rel == "resources/icons"
         || rel.starts_with("resources/icons/")
-}
-
-fn is_archive_executable(rel: &str, desktop_bin: &str, daemon_bin: &str, engine_lib: &str, chrome_lib: &str) -> bool {
-    rel == desktop_bin || rel == daemon_bin || rel == engine_lib || rel == chrome_lib
 }
 
 fn collect_dev_copy_files(root: &Path, sub: &str, out: &mut Vec<String>) -> Result<(), String> {
@@ -1469,8 +1272,7 @@ fn collect_dev_copy_files(root: &Path, sub: &str, out: &mut Vec<String>) -> Resu
         return Ok(());
     }
     for entry in std::fs::read_dir(&dir).map_err(|e| format!("读取目录 {} 失败: {e}", dir.display()))? {
-        let entry = entry.map_err(|e| format!("遍历目录项失败: {e}"))?;
-        let path = entry.path();
+        let path = entry.map_err(|e| format!("遍历目录项失败: {e}"))?.path();
         if is_reparse_or_symlink(&path) {
             return Err(format!("拒绝读取符号链接文件: {}", path.display()));
         }
@@ -1495,34 +1297,26 @@ struct StagedFile {
 
 fn extract_app_tar_gz(archive_bytes: &[u8], require_runtime_libs: bool) -> Result<Vec<StagedFile>, String> {
     if archive_bytes.len() > MAX_ARCHIVE_BYTES {
-        return Err("安装包数据归档超出安全体积上限".to_string());
+        return Err("安装包数据归档超出安全体积上限".into());
     }
-    let desktop_bin = desktop_bin_name();
-    let daemon_bin = daemon_bin_name();
-    let engine_lib = shared_lib_file_name("hide_engine");
-    let chrome_lib = shared_lib_file_name("hide_chrome");
-
-    let gz = GzDecoder::new(archive_bytes);
-    let mut archive = Archive::new(gz);
+    let (desktop_bin, daemon_bin) = (desktop_bin_name(), daemon_bin_name());
+    let (engine_lib, chrome_lib) = (shared_lib_file_name("hide_engine"), shared_lib_file_name("hide_chrome"));
+    let mut archive = Archive::new(GzDecoder::new(archive_bytes));
     let entries = archive.entries().map_err(|e| format!("解析安装包数据归档失败: {e}"))?;
 
-    let mut staged = Vec::new();
-    let mut total_bytes: usize = 0;
-    let mut saw_desktop = false;
-    let mut saw_daemon = false;
-    let mut saw_ui_index = false;
-    let mut saw_engine_lib = false;
-    let mut saw_chrome_lib = false;
+    let (mut staged, mut total_bytes) = (Vec::new(), 0usize);
+    let (mut saw_desktop, mut saw_daemon, mut saw_ui, mut saw_engine, mut saw_chrome) =
+        (false, false, false, false, false);
 
     for entry in entries {
         let mut entry = entry.map_err(|e| format!("读取安装包归档条目失败: {e}"))?;
-        let entry_type = entry.header().entry_type();
-        if entry_type == EntryType::Directory {
-            let raw_path = entry
-                .path()
-                .map_err(|e| format!("归档目录路径无效: {e}"))?
-                .to_string_lossy()
-                .replace('\\', "/");
+        let etype = entry.header().entry_type();
+        let raw_path = entry
+            .path()
+            .map_err(|e| format!("归档路径无效: {e}"))?
+            .to_string_lossy()
+            .replace('\\', "/");
+        if etype == EntryType::Directory {
             let trimmed = raw_path.strip_prefix("./").unwrap_or(&raw_path).trim_end_matches('/');
             if trimmed.is_empty() || trimmed == "." {
                 continue;
@@ -1533,29 +1327,22 @@ fn extract_app_tar_gz(archive_bytes: &[u8], require_runtime_libs: bool) -> Resul
             }
             continue;
         }
-        if entry_type != EntryType::Regular {
-            return Err("安装包归档包含不支持的符号链接或特殊条目".to_string());
+        if etype != EntryType::Regular {
+            return Err("安装包归档包含不支持的符号链接或特殊条目".into());
         }
-
-        let raw_path = entry
-            .path()
-            .map_err(|e| format!("归档文件路径无效: {e}"))?
-            .to_string_lossy()
-            .replace('\\', "/");
         let rel = raw_path.strip_prefix("./").unwrap_or(&raw_path);
         validate_relative_asset_path(rel)?;
         if !is_allowed_archive_entry_rel(rel, desktop_bin, daemon_bin, &engine_lib, &chrome_lib) {
             return Err(format!("安装包归档包含未授权文件路径: {rel}"));
         }
-
-        let declared_size = entry.header().size().unwrap_or(0);
-        if declared_size as usize > MAX_TOTAL_EXTRACTED_BYTES {
+        let declared = entry.header().size().unwrap_or(0) as usize;
+        if declared > MAX_TOTAL_EXTRACTED_BYTES {
             return Err(format!("归档文件 {rel} 超出安全体积上限"));
         }
 
-        let mut buf = Vec::with_capacity((declared_size as usize).min(16 * 1024 * 1024));
-        let mut limited = (&mut entry).take((MAX_TOTAL_EXTRACTED_BYTES - total_bytes + 1) as u64);
-        limited
+        let mut buf = Vec::with_capacity(declared.min(16 * 1024 * 1024));
+        (&mut entry)
+            .take((MAX_TOTAL_EXTRACTED_BYTES - total_bytes + 1) as u64)
             .read_to_end(&mut buf)
             .map_err(|e| format!("解压归档文件 {rel} 失败: {e}"))?;
         total_bytes = total_bytes
@@ -1563,53 +1350,45 @@ fn extract_app_tar_gz(archive_bytes: &[u8], require_runtime_libs: bool) -> Resul
             .filter(|&sum| sum <= MAX_TOTAL_EXTRACTED_BYTES)
             .ok_or_else(|| "解压总体积超出安全上限".to_string())?;
 
-        if rel == desktop_bin {
-            saw_desktop = true;
-        } else if rel == daemon_bin {
-            saw_daemon = true;
-        } else if rel == engine_lib {
-            saw_engine_lib = true;
-        } else if rel == chrome_lib {
-            saw_chrome_lib = true;
-        } else if rel == "resources/ui/index.html" {
-            saw_ui_index = true;
-        }
-
+        saw_desktop |= rel == desktop_bin;
+        saw_daemon |= rel == daemon_bin;
+        saw_engine |= rel == engine_lib;
+        saw_chrome |= rel == chrome_lib;
+        saw_ui |= rel == "resources/ui/index.html";
+        let executable = rel == desktop_bin || rel == daemon_bin || rel == engine_lib || rel == chrome_lib;
         staged.push(StagedFile {
             rel: rel.to_string(),
             bytes: buf,
-            executable: is_archive_executable(rel, desktop_bin, daemon_bin, &engine_lib, &chrome_lib),
+            executable,
         });
     }
-
-    if !saw_desktop || !saw_daemon || !saw_ui_index || (require_runtime_libs && (!saw_engine_lib || !saw_chrome_lib)) {
-        return Err("安装包归档缺少必需的主程序、运行库或 UI 资源".to_string());
+    if !saw_desktop || !saw_daemon || !saw_ui || (require_runtime_libs && (!saw_engine || !saw_chrome)) {
+        return Err("安装包归档缺少必需的主程序、运行库或 UI 资源".into());
     }
     Ok(staged)
 }
 
 fn prepare_embedded_install_files(emb: EmbeddedPayloadArchive) -> Result<Vec<StagedFile>, String> {
     if emb.bytes.is_empty() || emb.sha256.trim().is_empty() {
-        return Err("安装程序内置数据无效".to_string());
+        return Err("安装程序内置数据无效".into());
     }
-    let actual = sha256_hex(emb.bytes);
-    if !actual.eq_ignore_ascii_case(emb.sha256.trim()) {
-        return Err("安装程序内置归档 SHA-256 校验失败（安装包可能损坏或被篡改）".to_string());
+    if !sha256_hex(emb.bytes).eq_ignore_ascii_case(emb.sha256.trim()) {
+        return Err("安装程序内置归档 SHA-256 校验失败（安装包可能损坏或被篡改）".into());
     }
     extract_app_tar_gz(emb.bytes, true)
 }
 
 fn prepare_install_files(package_root: &Path, require_manifest: bool) -> Result<Vec<StagedFile>, String> {
     let manifest = load_payload_manifest(package_root, require_manifest)?;
-    let engine_lib = shared_lib_file_name("hide_engine");
-    let chrome_lib = shared_lib_file_name("hide_chrome");
-    let archive_rel = "data/app.tar.gz";
-
-    let mut staged = Vec::new();
-    let mut archive_bytes_opt: Option<Vec<u8>> = None;
+    let (engine_lib, chrome_lib, archive_rel) = (
+        shared_lib_file_name("hide_engine"),
+        shared_lib_file_name("hide_chrome"),
+        "data/app.tar.gz",
+    );
+    let (mut staged, mut archive_bytes_opt) = (Vec::new(), None);
 
     if let Some(m) = manifest.as_ref() {
-        for req in [&engine_lib, &chrome_lib, &archive_rel.to_string()] {
+        for req in [engine_lib.as_str(), chrome_lib.as_str(), archive_rel] {
             if !m.files.contains_key(req) {
                 return Err(format!("校验清单缺少必需条目 {req}"));
             }
@@ -1624,8 +1403,7 @@ fn prepare_install_files(package_root: &Path, require_manifest: bool) -> Result<
                 return Err(format!("安装包缺少必需文件: {}", src.display()));
             }
             let bytes = std::fs::read(&src).map_err(|e| format!("读取安装文件 {rel} 失败: {e}"))?;
-            let actual = sha256_hex(&bytes);
-            if !actual.eq_ignore_ascii_case(expected_sha.trim()) {
+            if !sha256_hex(&bytes).eq_ignore_ascii_case(expected_sha.trim()) {
                 return Err(format!("文件 {rel} SHA-256 校验失败（文件可能损坏或被篡改）"));
             }
             if rel == archive_rel {
@@ -1667,13 +1445,12 @@ fn prepare_install_files(package_root: &Path, require_manifest: bool) -> Result<
             }
         }
         let archive_path = resolve_safe_descendant(package_root, &["data", "app.tar.gz"])?;
-        let bytes = std::fs::read(&archive_path).map_err(|e| format!("读取 {} 失败: {e}", archive_path.display()))?;
-        archive_bytes_opt = Some(bytes);
+        archive_bytes_opt =
+            Some(std::fs::read(&archive_path).map_err(|e| format!("读取 {} 失败: {e}", archive_path.display()))?);
     }
 
     let archive_bytes = archive_bytes_opt.ok_or_else(|| "缺少安装数据归档".to_string())?;
-    let extracted = extract_app_tar_gz(&archive_bytes, false)?;
-    staged.extend(extracted);
+    staged.extend(extract_app_tar_gz(&archive_bytes, false)?);
     Ok(staged)
 }
 
@@ -1681,7 +1458,7 @@ fn load_existing_config(config_path: Option<&Path>) -> Option<HideConfig> {
     config_path
         .filter(|p| p.is_file())
         .and_then(|p| std::fs::read_to_string(p).ok())
-        .and_then(|s| serde_json::from_str::<HideConfig>(s.trim_start_matches('\u{feff}')).ok())
+        .and_then(|s| serde_json::from_str(s.trim_start_matches('\u{feff}')).ok())
 }
 
 pub fn configured_proxy_port(config_path: Option<&Path>) -> u16 {
@@ -1718,89 +1495,63 @@ pub fn perform_install_with(
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(default_install_dir);
-
     let mut steps = Vec::new();
-    let desktop_dest = install_dir.join(desktop_bin_name());
-    let daemon_dest = install_dir.join(daemon_bin_name());
-    let uninstall_dest = install_dir.join(uninstall_bin_name());
-
-    let fail = |steps: Vec<SetupStepStatus>, err: String| InstallOutcome {
-        ok: false,
-        install_dir: install_dir.to_string_lossy().into_owned(),
-        desktop_binary: desktop_dest.to_string_lossy().into_owned(),
-        daemon_binary: daemon_dest.to_string_lossy().into_owned(),
-        uninstaller_binary: uninstall_dest.to_string_lossy().into_owned(),
-        shortcuts_created: Vec::new(),
-        path_updated: false,
-        autostart_enabled: false,
-        harnesses: Vec::new(),
-        steps,
-        error: Some(err),
+    let (desktop_dest, daemon_dest, uninstall_dest) = (
+        install_dir.join(desktop_bin_name()),
+        install_dir.join(daemon_bin_name()),
+        install_dir.join(uninstall_bin_name()),
+    );
+    let fail = |mut steps: Vec<SetupStepStatus>, id: &str, label: &str, detail: String, err: String| {
+        steps.push(step(id, label, "error", detail));
+        InstallOutcome {
+            ok: false,
+            install_dir: install_dir.to_string_lossy().into_owned(),
+            desktop_binary: desktop_dest.to_string_lossy().into_owned(),
+            daemon_binary: daemon_dest.to_string_lossy().into_owned(),
+            uninstaller_binary: uninstall_dest.to_string_lossy().into_owned(),
+            shortcuts_created: Vec::new(),
+            path_updated: false,
+            autostart_enabled: false,
+            harnesses: Vec::new(),
+            steps,
+            error: Some(err),
+        }
     };
 
     if let Err(e) = validate_install_dir(&install_dir) {
-        steps.push(SetupStepStatus {
-            id: "dir".into(),
-            label: "校验安装目录".into(),
-            state: "error",
-            detail: Some(e.clone()),
-        });
-        return fail(steps, e);
+        return fail(steps, "dir", "校验安装目录", e.clone(), e);
     }
-
-    let mp = manifest_path(&install_dir);
-    let existing_manifest = if is_reparse_or_symlink(&mp) {
-        None
-    } else {
-        std::fs::read_to_string(&mp)
-            .ok()
-            .and_then(|raw| serde_json::from_str::<InstallManifest>(&raw).ok())
-    };
-
-    // 1. Stop any running instance and prepare install directory
+    let existing_manifest = read_manifest_if_valid(&install_dir, false);
     sys.stop_running_processes();
     if let Err(e) = std::fs::create_dir_all(&install_dir) {
         let hint = format_io_permission_hint(&e);
-        steps.push(SetupStepStatus {
-            id: "dir".into(),
-            label: "创建安装目录".into(),
-            state: "error",
-            detail: Some(e.to_string()),
-        });
-        return fail(steps, format!("无法创建安装目录 {}{hint}: {e}", install_dir.display()));
+        return fail(
+            steps,
+            "dir",
+            "创建安装目录",
+            e.to_string(),
+            format!("无法创建安装目录 {}{hint}: {e}", install_dir.display()),
+        );
     }
     if is_reparse_or_symlink(&install_dir) {
         let msg = "安装目录不能是符号链接或目录联接点".to_string();
-        steps.push(SetupStepStatus {
-            id: "dir".into(),
-            label: "创建安装目录".into(),
-            state: "error",
-            detail: Some(msg.clone()),
-        });
-        return fail(steps, msg);
+        return fail(steps, "dir", "创建安装目录", msg.clone(), msg);
     }
-    steps.push(SetupStepStatus {
-        id: "dir".into(),
-        label: "准备安装目录".into(),
-        state: "done",
-        detail: Some(install_dir.to_string_lossy().into_owned()),
-    });
+    steps.push(step("dir", "准备安装目录", "done", install_dir.to_string_lossy()));
 
-    // 2. Verify SHA-256 checksums, unpack archive, write runtime libs & resources, copy uninstaller
     let mut installed_files_set = BTreeSet::new();
     let bin_res = (|| -> Result<(), String> {
-        let staged_files = if let Some(emb) = payloads.embedded_archive {
+        let staged = if let Some(emb) = payloads.embedded_archive {
             prepare_embedded_install_files(emb)?
         } else {
-            let package_root = payloads
+            let root = payloads
                 .package_root
                 .as_deref()
-                .filter(|dir| !is_reparse_or_symlink(dir) && dir.is_dir())
+                .filter(|d| !is_reparse_or_symlink(d) && d.is_dir())
                 .ok_or_else(|| "未检测到可用的安装数据，请重新下载完整的 Hide-Go 安装程序".to_string())?;
-            prepare_install_files(package_root, payloads.require_manifest)?
+            prepare_install_files(root, payloads.require_manifest)?
         };
-
-        for file in &staged_files {
+        for file in &staged {
             let parts = validate_relative_asset_path(&file.rel)?;
             if parts.len() > 1 {
                 ensure_safe_parent_dirs(&install_dir, &parts[..parts.len() - 1])?;
@@ -1809,7 +1560,6 @@ pub fn perform_install_with(
             atomic_write_bytes(&dest, &file.bytes, file.executable)?;
             installed_files_set.insert(file.rel.clone());
         }
-
         let self_exe = std::env::current_exe().map_err(|e| format!("定位当前安装器路径失败: {e}"))?;
         if !same_path(&self_exe, &uninstall_dest) {
             atomic_copy_file(&self_exe, &uninstall_dest, true)
@@ -1819,22 +1569,10 @@ pub fn perform_install_with(
         Ok(())
     })();
     if let Err(e) = bin_res {
-        steps.push(SetupStepStatus {
-            id: "bin".into(),
-            label: "写入程序文件".into(),
-            state: "error",
-            detail: Some(e.clone()),
-        });
-        return fail(steps, e);
+        return fail(steps, "bin", "写入程序文件", e.clone(), e);
     }
-    steps.push(SetupStepStatus {
-        id: "bin".into(),
-        label: "写入程序文件".into(),
-        state: "done",
-        detail: Some("主程序、运行库与资源文件".into()),
-    });
+    steps.push(step("bin", "写入程序文件", "done", "主程序、运行库与资源文件"));
 
-    // 3. Ensure initial config.json exists without clobbering user's existing settings
     if let Some(cfg_path) = config_path {
         let mut cfg = HideConfig::load_or_create(cfg_path);
         let needs_save = !cfg_path.exists()
@@ -1845,72 +1583,40 @@ pub fn perform_install_with(
             });
         if needs_save {
             if let Err(e) = cfg.save(cfg_path) {
-                steps.push(SetupStepStatus {
-                    id: "cfg".into(),
-                    label: "初始化配置文件".into(),
-                    state: "error",
-                    detail: Some(e.to_string()),
-                });
-                return fail(steps, format!("无法创建配置文件 {}: {e}", cfg_path.display()));
+                return fail(
+                    steps,
+                    "cfg",
+                    "初始化配置文件",
+                    e.to_string(),
+                    format!("无法创建配置文件 {}: {e}", cfg_path.display()),
+                );
             }
         }
     }
 
-    // 4. Shortcuts + Uninstaller + PATH + Autostart
     let shortcut_opts = opts.shortcut_options();
     let shortcuts_created = if shortcut_opts.any() {
         match sys.create_shortcuts(&install_dir, &desktop_dest, &uninstall_dest, shortcut_opts) {
             Ok(list) => list,
-            Err(e) => {
-                steps.push(SetupStepStatus {
-                    id: "shortcuts".into(),
-                    label: "创建快捷方式".into(),
-                    state: "error",
-                    detail: Some(e.clone()),
-                });
-                return fail(steps, e);
-            }
+            Err(e) => return fail(steps, "shortcuts", "创建快捷方式", e.clone(), e),
         }
     } else {
         Vec::new()
     };
-
     let icon_ico = installed_icon_path(&install_dir, "icon.ico");
     if let Err(e) = sys.register_uninstaller(&install_dir, &uninstall_dest, &icon_ico, payloads.version) {
-        steps.push(SetupStepStatus {
-            id: "uninst".into(),
-            label: "注册系统卸载入口".into(),
-            state: "error",
-            detail: Some(e.clone()),
-        });
-        return fail(steps, e);
+        return fail(steps, "uninst", "注册系统卸载入口", e.clone(), e);
     }
-
     let path_updated = if opts.add_to_path {
         match sys.add_to_path(&install_dir) {
-            Ok(updated) => updated,
-            Err(e) => {
-                steps.push(SetupStepStatus {
-                    id: "path".into(),
-                    label: "写入用户 PATH".into(),
-                    state: "error",
-                    detail: Some(e.clone()),
-                });
-                return fail(steps, e);
-            }
+            Ok(u) => u,
+            Err(e) => return fail(steps, "path", "写入用户 PATH", e.clone(), e),
         }
     } else {
         false
     };
-
     if let Err(e) = sys.set_autostart(&daemon_dest, opts.autostart_daemon) {
-        steps.push(SetupStepStatus {
-            id: "autostart".into(),
-            label: "配置开机自启".into(),
-            state: "error",
-            detail: Some(e.clone()),
-        });
-        return fail(steps, e);
+        return fail(steps, "autostart", "配置开机自启", e.clone(), e);
     }
 
     let mut manifest_shortcuts = existing_manifest
@@ -1918,10 +1624,9 @@ pub fn perform_install_with(
         .map(|m| m.shortcuts.clone())
         .unwrap_or_default();
     for created in &shortcuts_created {
-        let created_path = Path::new(created);
         if !manifest_shortcuts
             .iter()
-            .any(|existing| same_path(Path::new(existing), created_path))
+            .any(|e| same_path(Path::new(e), Path::new(created)))
         {
             manifest_shortcuts.push(created.clone());
         }
@@ -1941,13 +1646,7 @@ pub fn perform_install_with(
                 .map_err(|e| format!("写入安装清单失败: {e}"))
         });
     if let Err(e) = manifest_res {
-        steps.push(SetupStepStatus {
-            id: "sys".into(),
-            label: "写入安装清单".into(),
-            state: "error",
-            detail: Some(e.clone()),
-        });
-        return fail(steps, e);
+        return fail(steps, "sys", "写入安装清单", e.clone(), e);
     }
 
     let sys_detail = if shortcuts_created.is_empty() && !path_updated {
@@ -1959,23 +1658,16 @@ pub fn perform_install_with(
             if path_updated { " · 已加入 PATH" } else { "" }
         )
     };
-    steps.push(SetupStepStatus {
-        id: "sys".into(),
-        label: "配置快捷方式与系统入口".into(),
-        state: "done",
-        detail: Some(sys_detail),
-    });
+    steps.push(step("sys", "配置快捷方式与系统入口", "done", sys_detail));
 
-    // 5. Real AI Harness scan using configured proxy port
-    let scan_port = configured_proxy_port(config_path);
-    let harnesses = detect_all_harness_profiles(scan_port, &HashMap::new());
+    let harnesses = detect_all_harness_profiles(configured_proxy_port(config_path), &HashMap::new());
     let installed_count = harnesses.iter().filter(|h| h.installed).count();
-    steps.push(SetupStepStatus {
-        id: "scan".into(),
-        label: "检测本机 AI 工具".into(),
-        state: "done",
-        detail: Some(format!("发现 {installed_count} 个")),
-    });
+    steps.push(step(
+        "scan",
+        "检测本机 AI 工具",
+        "done",
+        format!("发现 {installed_count} 个"),
+    ));
 
     InstallOutcome {
         ok: true,
@@ -1999,10 +1691,10 @@ pub fn perform_uninstall(opts: &UninstallOptions, chrome: Arc<dyn ChromeHost>) -
 fn prune_empty_resource_subdirs(install_dir: &Path, candidate_rels: &[String]) {
     let mut dirs = BTreeSet::new();
     for rel in candidate_rels {
-        let mut path = PathBuf::from(rel);
-        while path.pop() {
-            if !path.as_os_str().is_empty() {
-                dirs.insert(path.clone());
+        let mut p = PathBuf::from(rel);
+        while p.pop() {
+            if !p.as_os_str().is_empty() {
+                dirs.insert(p.clone());
             }
         }
     }
@@ -2024,20 +1716,11 @@ pub fn perform_uninstall_with(
     sys: &dyn SystemOps,
     config_path: Option<&Path>,
 ) -> UninstallOutcome {
-    let mut steps = Vec::new();
-    let mut removed_paths = Vec::new();
-    let mut errors = Vec::new();
+    let (mut steps, mut removed_paths, mut errors) = (Vec::new(), Vec::new(), Vec::new());
 
-    // 1. Stop running processes
     sys.stop_running_processes();
-    steps.push(SetupStepStatus {
-        id: "stop".into(),
-        label: "停止 Hide-Go 进程".into(),
-        state: "done",
-        detail: Some("完成".into()),
-    });
+    steps.push(step("stop", "停止 Hide-Go 进程", "done", "完成"));
 
-    // 2. Restore backed-up harness configs
     let disconnected_harnesses = sys.disconnect_harnesses();
     let failed_harnesses: Vec<&str> = disconnected_harnesses
         .iter()
@@ -2045,42 +1728,26 @@ pub fn perform_uninstall_with(
         .map(|r| r.message.as_str())
         .collect();
     if failed_harnesses.is_empty() {
-        steps.push(SetupStepStatus {
-            id: "harnesses".into(),
-            label: "还原 AI 工具配置".into(),
-            state: "done",
-            detail: Some(format!("已还原 {} 项配置", disconnected_harnesses.len())),
-        });
+        steps.push(step(
+            "harnesses",
+            "还原 AI 工具配置",
+            "done",
+            format!("已还原 {} 项配置", disconnected_harnesses.len()),
+        ));
     } else {
         let msg = failed_harnesses.join("; ");
         errors.push(format!("还原 AI 工具配置失败: {msg}"));
-        steps.push(SetupStepStatus {
-            id: "harnesses".into(),
-            label: "还原 AI 工具配置".into(),
-            state: "error",
-            detail: Some(msg),
-        });
+        steps.push(step("harnesses", "还原 AI 工具配置", "error", msg));
     }
 
-    // 2.5 Best-effort OS Root CA trust removal before config directory cleanup
     if let Some(ca_dir) = config_path.and_then(|p| p.parent()).map(|d| d.join("ca")) {
-        match sys.remove_ca_trust(&ca_dir) {
-            Ok(detail) => steps.push(SetupStepStatus {
-                id: "ca".into(),
-                label: "移除本地根证书信任".into(),
-                state: "done",
-                detail: Some(detail),
-            }),
-            Err(err) => steps.push(SetupStepStatus {
-                id: "ca".into(),
-                label: "移除本地根证书信任".into(),
-                state: "done",
-                detail: Some(format!("提示: {err}")),
-            }),
-        }
+        let detail = match sys.remove_ca_trust(&ca_dir) {
+            Ok(d) => d,
+            Err(err) => format!("提示: {err}"),
+        };
+        steps.push(step("ca", "移除本地根证书信任", "done", detail));
     }
 
-    // 3. Locate manifest / install directory
     let existing = detect_existing_install();
     let install_dir = opts
         .install_dir
@@ -2093,15 +1760,11 @@ pub fn perform_uninstall_with(
 
     let dir_validation_err = validate_install_dir(&install_dir).err();
     let mp = manifest_path(&install_dir);
-    let valid_manifest = if dir_validation_err.is_none() && !is_reparse_or_symlink(&mp) {
-        std::fs::read_to_string(&mp)
-            .ok()
-            .and_then(|raw| serde_json::from_str::<InstallManifest>(&raw).ok())
-            .filter(|m| !m.install_dir.trim().is_empty() && same_path(Path::new(&m.install_dir), &install_dir))
+    let valid_manifest = if dir_validation_err.is_none() {
+        read_manifest_if_valid(&install_dir, true)
     } else {
         None
     };
-
     let manifest_for_ops = valid_manifest.clone().or(existing).unwrap_or(InstallManifest {
         version: env!("CARGO_PKG_VERSION").to_string(),
         install_dir: install_dir.to_string_lossy().into_owned(),
@@ -2111,7 +1774,6 @@ pub fn perform_uninstall_with(
         installed_files: Vec::new(),
     });
 
-    // 4. Clean OS integrations
     removed_paths.extend(sys.remove_shortcuts(&manifest_for_ops));
     let mut sys_errors = Vec::new();
     if let Err(e) = sys.remove_from_path(&install_dir) {
@@ -2124,24 +1786,13 @@ pub fn perform_uninstall_with(
         sys_errors.push(format!("移除系统卸载项失败: {e}"));
     }
     if sys_errors.is_empty() {
-        steps.push(SetupStepStatus {
-            id: "sys".into(),
-            label: "移除快捷方式与启动项".into(),
-            state: "done",
-            detail: Some("完成".into()),
-        });
+        steps.push(step("sys", "移除快捷方式与启动项", "done", "完成"));
     } else {
         let msg = sys_errors.join("; ");
         errors.push(msg.clone());
-        steps.push(SetupStepStatus {
-            id: "sys".into(),
-            label: "移除快捷方式与启动项".into(),
-            state: "error",
-            detail: Some(msg),
-        });
+        steps.push(step("sys", "移除快捷方式与启动项", "error", msg));
     }
 
-    // 5. Remove installed files (manifest-gated; never recursive-delete unknown files)
     let mut file_errors = Vec::new();
     let running_from_install_dir = std::env::current_exe()
         .ok()
@@ -2154,37 +1805,34 @@ pub fn perform_uninstall_with(
     } else if valid_manifest.is_none() {
         file_errors.push("未找到有效 install-manifest.json，拒绝删除未知目录文件".into());
     } else {
-        let desktop_bin = desktop_bin_name();
-        let daemon_bin = daemon_bin_name();
-        let engine_lib = shared_lib_file_name("hide_engine");
-        let chrome_lib = shared_lib_file_name("hide_chrome");
-        let uninst_bin = uninstall_bin_name().to_string();
-
-        let is_allowed_uninstall_rel = |rel: &str| -> bool {
+        let (desktop_bin, daemon_bin, uninst_bin) =
+            (desktop_bin_name(), daemon_bin_name(), uninstall_bin_name().to_string());
+        let (engine_lib, chrome_lib) = (shared_lib_file_name("hide_engine"), shared_lib_file_name("hide_chrome"));
+        let is_allowed = |rel: &str| {
             is_allowed_archive_entry_rel(rel, desktop_bin, daemon_bin, &engine_lib, &chrome_lib)
                 || is_allowed_package_copy_rel(rel, &engine_lib, &chrome_lib)
                 || rel == uninst_bin
-                || rel == "icon.ico"
-                || rel == "icon.png"
+                || matches!(rel, "icon.ico" | "icon.png")
         };
-
         let mut known_files: BTreeSet<String> = manifest_for_ops
             .installed_files
             .iter()
-            .filter(|rel| is_allowed_uninstall_rel(rel))
+            .filter(|r| is_allowed(r))
             .cloned()
             .collect();
-        for fallback in [
-            desktop_bin_name(),
-            daemon_bin_name(),
-            "icon.ico",
-            "icon.png",
-            &engine_lib,
-            &chrome_lib,
-            uninstall_bin_name(),
-        ] {
-            known_files.insert(fallback.to_string());
-        }
+        known_files.extend(
+            [
+                desktop_bin,
+                daemon_bin,
+                "icon.ico",
+                "icon.png",
+                &engine_lib,
+                &chrome_lib,
+                &uninst_bin,
+            ]
+            .into_iter()
+            .map(str::to_string),
+        );
 
         let mut pruned_rels = Vec::new();
         for rel in &known_files {
@@ -2196,20 +1844,15 @@ pub fn perform_uninstall_with(
                 continue;
             };
             match resolve_safe_descendant(&install_dir, &parts) {
-                Ok(target) => {
-                    if target.exists() {
-                        match std::fs::remove_file(&target) {
-                            Ok(()) => {
-                                removed_paths.push(target.to_string_lossy().into_owned());
-                                pruned_rels.push(rel.clone());
-                            }
-                            Err(_) if running_from_install_dir && (rel == &engine_lib || rel == &chrome_lib) => {}
-                            Err(e) => file_errors.push(format!("删除 {} 失败: {e}", target.display())),
-                        }
-                    } else {
+                Ok(target) if target.exists() => match std::fs::remove_file(&target) {
+                    Ok(()) => {
+                        removed_paths.push(target.to_string_lossy().into_owned());
                         pruned_rels.push(rel.clone());
                     }
-                }
+                    Err(_) if running_from_install_dir && (rel == &engine_lib || rel == &chrome_lib) => {}
+                    Err(e) => file_errors.push(format!("删除 {} 失败: {e}", target.display())),
+                },
+                Ok(_) => pruned_rels.push(rel.clone()),
                 Err(msg) => file_errors.push(msg),
             }
         }
@@ -2241,115 +1884,50 @@ pub fn perform_uninstall_with(
         } else {
             install_dir.to_string_lossy().into_owned()
         };
-        steps.push(SetupStepStatus {
-            id: "files".into(),
-            label: "清理程序文件".into(),
-            state: "done",
-            detail: Some(detail),
-        });
+        steps.push(step("files", "清理程序文件", "done", detail));
     } else {
         let msg = file_errors.join("; ");
         errors.push(msg.clone());
-        steps.push(SetupStepStatus {
-            id: "files".into(),
-            label: "清理程序文件".into(),
-            state: "error",
-            detail: Some(msg),
-        });
+        steps.push(step("files", "清理程序文件", "error", msg));
     }
 
-    // 6. Optional user config removal (plus desktop WebView2 cache when removing real config)
     if opts.remove_config {
         if let Some(cfg_path) = config_path {
-            let cfg_dir = cfg_path.parent();
-            let custom_config_env = std::env::var_os("HIDE_GO_CONFIG").is_some_and(|v| !v.is_empty());
-            let can_remove_dir = !custom_config_env
-                && cfg_dir.is_some_and(|dir| {
-                    validate_install_dir(dir).is_ok()
-                        && dir
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .is_some_and(|n| n.eq_ignore_ascii_case("hide-go"))
-                });
-            if can_remove_dir {
-                let cfg_dir = cfg_dir.unwrap();
-                if is_reparse_or_symlink(cfg_dir) {
-                    let msg = format!("拒绝删除符号链接配置目录: {}", cfg_dir.display());
-                    errors.push(msg.clone());
-                    steps.push(SetupStepStatus {
-                        id: "config".into(),
-                        label: "删除个人配置与规则".into(),
-                        state: "error",
-                        detail: Some(msg),
-                    });
-                } else if cfg_dir.exists() {
-                    match std::fs::remove_dir_all(cfg_dir) {
-                        Ok(()) => {
-                            removed_paths.push(cfg_dir.to_string_lossy().into_owned());
-                            steps.push(SetupStepStatus {
-                                id: "config".into(),
-                                label: "删除个人配置与规则".into(),
-                                state: "done",
-                                detail: Some("已清理".into()),
-                            });
-                        }
-                        Err(e) => {
-                            let msg = format!("删除配置目录 {} 失败: {e}", cfg_dir.display());
-                            errors.push(msg.clone());
-                            steps.push(SetupStepStatus {
-                                id: "config".into(),
-                                label: "删除个人配置与规则".into(),
-                                state: "error",
-                                detail: Some(msg),
-                            });
-                        }
-                    }
-                } else {
-                    steps.push(SetupStepStatus {
-                        id: "config".into(),
-                        label: "删除个人配置与规则".into(),
-                        state: "done",
-                        detail: Some("目录不存在".into()),
-                    });
-                }
-            } else if is_reparse_or_symlink(cfg_path) {
-                let msg = format!("拒绝删除符号链接配置文件: {}", cfg_path.display());
+            let custom_env = std::env::var_os("HIDE_GO_CONFIG").is_some_and(|v| !v.is_empty());
+            let dir_target = (!custom_env).then(|| cfg_path.parent()).flatten().filter(|d| {
+                validate_install_dir(d).is_ok()
+                    && d.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.eq_ignore_ascii_case("hide-go"))
+            });
+            let (target, is_dir) = match dir_target {
+                Some(d) => (d, true),
+                None => (cfg_path, false),
+            };
+            let kind = if is_dir { "目录" } else { "文件" };
+            if is_reparse_or_symlink(target) {
+                let msg = format!("拒绝删除符号链接配置{kind}: {}", target.display());
                 errors.push(msg.clone());
-                steps.push(SetupStepStatus {
-                    id: "config".into(),
-                    label: "删除个人配置与规则".into(),
-                    state: "error",
-                    detail: Some(msg),
-                });
-            } else if cfg_path.is_file() {
-                match std::fs::remove_file(cfg_path) {
+                steps.push(step("config", "删除个人配置与规则", "error", msg));
+            } else if (is_dir && target.exists()) || (!is_dir && target.is_file()) {
+                let res = if is_dir {
+                    std::fs::remove_dir_all(target)
+                } else {
+                    std::fs::remove_file(target)
+                };
+                match res {
                     Ok(()) => {
-                        removed_paths.push(cfg_path.to_string_lossy().into_owned());
-                        steps.push(SetupStepStatus {
-                            id: "config".into(),
-                            label: "删除个人配置与规则".into(),
-                            state: "done",
-                            detail: Some("已清理".into()),
-                        });
+                        removed_paths.push(target.to_string_lossy().into_owned());
+                        steps.push(step("config", "删除个人配置与规则", "done", "已清理"));
                     }
                     Err(e) => {
-                        let msg = format!("删除配置文件 {} 失败: {e}", cfg_path.display());
+                        let msg = format!("删除配置{kind} {} 失败: {e}", target.display());
                         errors.push(msg.clone());
-                        steps.push(SetupStepStatus {
-                            id: "config".into(),
-                            label: "删除个人配置与规则".into(),
-                            state: "error",
-                            detail: Some(msg),
-                        });
+                        steps.push(step("config", "删除个人配置与规则", "error", msg));
                     }
                 }
             } else {
-                steps.push(SetupStepStatus {
-                    id: "config".into(),
-                    label: "删除个人配置与规则".into(),
-                    state: "done",
-                    detail: Some("目录不存在".into()),
-                });
+                steps.push(step("config", "删除个人配置与规则", "done", "目录不存在"));
             }
         }
         if config_path.is_some() && HideConfig::default_path().as_deref() == config_path {
@@ -2373,27 +1951,6 @@ pub fn perform_uninstall_with(
     }
 }
 
-fn default_webview_data_dir() -> Option<PathBuf> {
-    #[cfg(not(target_os = "macos"))]
-    let env = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
-    #[cfg(windows)]
-    {
-        env("LOCALAPPDATA")
-            .or_else(home_dir)
-            .map(|p| p.join("Hide-Go").join("WebView2"))
-    }
-    #[cfg(target_os = "macos")]
-    {
-        home_dir().map(|h| h.join("Library/Application Support/hide-go/webview"))
-    }
-    #[cfg(all(not(windows), not(target_os = "macos")))]
-    {
-        env("XDG_DATA_HOME")
-            .or_else(|| home_dir().map(|h| h.join(".local/share")))
-            .map(|p| p.join("hide-go").join("webview"))
-    }
-}
-
 fn clean_webview_data_dir(wv_dir: &Path) -> Result<(), String> {
     if !wv_dir.exists() {
         return Ok(());
@@ -2411,20 +1968,13 @@ fn clean_webview_data_dir(wv_dir: &Path) -> Result<(), String> {
 }
 
 pub fn schedule_self_cleanup(install_dir: &Path) {
-    if validate_install_dir(install_dir).is_err() || is_reparse_or_symlink(install_dir) {
+    if validate_install_dir(install_dir).is_err()
+        || is_reparse_or_symlink(install_dir)
+        || read_manifest_if_valid(install_dir, true).is_none()
+    {
         return;
     }
     let mp = manifest_path(install_dir);
-    if is_reparse_or_symlink(&mp) || !mp.is_file() {
-        return;
-    }
-    let valid = std::fs::read_to_string(&mp)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<InstallManifest>(&raw).ok())
-        .is_some_and(|m| !m.install_dir.trim().is_empty() && same_path(Path::new(&m.install_dir), install_dir));
-    if !valid {
-        return;
-    }
     let uninst = install_dir.join(uninstall_bin_name());
     let engine_lib = install_dir.join(shared_lib_file_name("hide_engine"));
     let chrome_lib = install_dir.join(shared_lib_file_name("hide_chrome"));
@@ -2436,33 +1986,21 @@ pub fn schedule_self_cleanup(install_dir: &Path) {
         };
         let script_path = tmp_dir.join("cleanup.ps1");
         let ps_body = "\
-param(\r\n\
-    [Parameter(Mandatory=$true)][string]$UninstallExe,\r\n\
-    [Parameter(Mandatory=$true)][string]$EngineDll,\r\n\
-    [Parameter(Mandatory=$true)][string]$ChromeDll,\r\n\
-    [Parameter(Mandatory=$true)][string]$ManifestPath,\r\n\
-    [Parameter(Mandatory=$true)][string]$InstallDir\r\n\
-)\r\n\
+param([Parameter(Mandatory=$true)][string]$UninstallExe,[Parameter(Mandatory=$true)][string]$EngineDll,[Parameter(Mandatory=$true)][string]$ChromeDll,[Parameter(Mandatory=$true)][string]$ManifestPath,[Parameter(Mandatory=$true)][string]$InstallDir)\r\n\
 $targets = @($ManifestPath, $EngineDll, $ChromeDll, $UninstallExe)\r\n\
 for ($i = 0; $i -lt 30; $i++) {\r\n\
-    Start-Sleep -Milliseconds 300\r\n\
-    $remaining = $false\r\n\
+    Start-Sleep -Milliseconds 300; $remaining = $false\r\n\
     foreach ($t in $targets) {\r\n\
         if (Test-Path -LiteralPath $t) {\r\n\
             $item = Get-Item -LiteralPath $t -Force -ErrorAction SilentlyContinue\r\n\
-            if ($item -and $null -eq $item.LinkType) {\r\n\
-                Remove-Item -LiteralPath $t -Force -ErrorAction SilentlyContinue\r\n\
-            }\r\n\
+            if ($item -and $null -eq $item.LinkType) { Remove-Item -LiteralPath $t -Force -ErrorAction SilentlyContinue }\r\n\
             if (Test-Path -LiteralPath $t) { $remaining = $true }\r\n\
         }\r\n\
     }\r\n\
     if (Test-Path -LiteralPath $InstallDir) {\r\n\
-        $dirItem = Get-Item -LiteralPath $InstallDir -Force -ErrorAction SilentlyContinue\r\n\
-        if ($dirItem -and $null -eq $dirItem.LinkType) {\r\n\
-            $entries = @(Get-ChildItem -LiteralPath $InstallDir -Force -ErrorAction SilentlyContinue)\r\n\
-            if ($entries.Count -eq 0) {\r\n\
-                try { [System.IO.Directory]::Delete($InstallDir, $false) } catch {}\r\n\
-            }\r\n\
+        $d = Get-Item -LiteralPath $InstallDir -Force -ErrorAction SilentlyContinue\r\n\
+        if ($d -and $null -eq $d.LinkType -and @(Get-ChildItem -LiteralPath $InstallDir -Force -ErrorAction SilentlyContinue).Count -eq 0) {\r\n\
+            try { [System.IO.Directory]::Delete($InstallDir, $false) } catch {}\r\n\
         }\r\n\
     }\r\n\
     if (-not $remaining) { break }\r\n\
@@ -2471,25 +2009,18 @@ $self = $MyInvocation.MyCommand.Path\r\n\
 if ($self -and (Test-Path -LiteralPath $self)) {\r\n\
     $parent = Split-Path -Parent $self\r\n\
     Remove-Item -LiteralPath $self -Force -ErrorAction SilentlyContinue\r\n\
-    if ($parent -and (Test-Path -LiteralPath $parent)) {\r\n\
-        $left = @(Get-ChildItem -LiteralPath $parent -Force -ErrorAction SilentlyContinue)\r\n\
-        if ($left.Count -eq 0) {\r\n\
-            try { [System.IO.Directory]::Delete($parent, $false) } catch {}\r\n\
-        }\r\n\
+    if ($parent -and (Test-Path -LiteralPath $parent) -and @(Get-ChildItem -LiteralPath $parent -Force -ErrorAction SilentlyContinue).Count -eq 0) {\r\n\
+        try { [System.IO.Directory]::Delete($parent, $false) } catch {}\r\n\
     }\r\n\
 }\r\n";
         if std::fs::write(&script_path, ps_body).is_err() {
             let _ = std::fs::remove_dir_all(&tmp_dir);
             return;
         }
-        let ps = windows_system_powershell();
+        let ps = windows_system_executable(r"WindowsPowerShell\v1.0\powershell.exe");
         let _ = hidden_command_path(&ps)
             .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
-            .arg(&script_path)
-            .arg(&uninst)
-            .arg(&engine_lib)
-            .arg(&chrome_lib)
-            .arg(&mp)
+            .args([&script_path, &uninst, &engine_lib, &chrome_lib, &mp])
             .arg(install_dir)
             .spawn();
     }
@@ -2509,8 +2040,7 @@ if ($self -and (Test-Path -LiteralPath $self)) {\r\n\
 #[cfg(test)]
 mod tests {
     use super::*;
-    use flate2::write::GzEncoder;
-    use flate2::Compression;
+    use flate2::{write::GzEncoder, Compression};
     use std::cell::RefCell;
     use tar::{Builder, Header};
 
@@ -2531,6 +2061,18 @@ mod tests {
         }
     }
 
+    fn opts_for(dir: &Path) -> InstallOptions {
+        InstallOptions {
+            install_dir: Some(dir.to_string_lossy().into_owned()),
+            create_shortcuts: false,
+            create_desktop_shortcut: None,
+            create_start_menu_shortcut: None,
+            add_to_path: false,
+            autostart_daemon: false,
+            language: None,
+        }
+    }
+
     #[derive(Default)]
     struct MockOps {
         shortcuts_created: RefCell<Vec<String>>,
@@ -2546,44 +2088,38 @@ mod tests {
         fn create_shortcuts(
             &self,
             install_dir: &Path,
-            _desktop_bin: &Path,
-            _uninstall_bin: &Path,
+            _: &Path,
+            _: &Path,
             shortcuts: ShortcutOptions,
         ) -> Result<Vec<String>, String> {
             self.shortcut_calls.borrow_mut().push(shortcuts);
             let mut list = Vec::new();
-            if shortcuts.desktop {
-                let p = install_dir.join("MockDesktop.lnk");
-                std::fs::write(&p, b"lnk").unwrap();
-                list.push(p.to_string_lossy().into_owned());
-            }
-            if shortcuts.start_menu {
-                let p = install_dir.join("MockStartMenu.lnk");
-                std::fs::write(&p, b"lnk").unwrap();
-                list.push(p.to_string_lossy().into_owned());
+            for (flag, name) in [
+                (shortcuts.desktop, "MockDesktop.lnk"),
+                (shortcuts.start_menu, "MockStartMenu.lnk"),
+            ] {
+                if flag {
+                    let p = install_dir.join(name);
+                    std::fs::write(&p, b"lnk").unwrap();
+                    list.push(p.to_string_lossy().into_owned());
+                }
             }
             self.shortcuts_created.borrow_mut().extend(list.iter().cloned());
             Ok(list)
         }
-        fn register_uninstaller(
-            &self,
-            _install_dir: &Path,
-            _uninstall_bin: &Path,
-            _icon_path: &Path,
-            _version: &str,
-        ) -> Result<(), String> {
+        fn register_uninstaller(&self, _: &Path, _: &Path, _: &Path, _: &str) -> Result<(), String> {
             *self.registered.borrow_mut() = true;
             Ok(())
         }
-        fn add_to_path(&self, _dir: &Path) -> Result<bool, String> {
+        fn add_to_path(&self, _: &Path) -> Result<bool, String> {
             *self.path_added.borrow_mut() = true;
             Ok(true)
         }
-        fn remove_from_path(&self, _dir: &Path) -> Result<(), String> {
+        fn remove_from_path(&self, _: &Path) -> Result<(), String> {
             *self.path_added.borrow_mut() = false;
             Ok(())
         }
-        fn set_autostart(&self, _daemon_bin: &Path, enabled: bool) -> Result<(), String> {
+        fn set_autostart(&self, _: &Path, enabled: bool) -> Result<(), String> {
             *self.autostart.borrow_mut() = enabled;
             Ok(())
         }
@@ -2603,38 +2139,32 @@ mod tests {
             *self.disconnected_called.borrow_mut() = true;
             Vec::new()
         }
-        fn remove_ca_trust(&self, _ca_dir: &Path) -> Result<String, String> {
+        fn remove_ca_trust(&self, _: &Path) -> Result<String, String> {
             Ok("mock ca removed".into())
         }
     }
 
     fn build_raw_ustar_gz(raw_name: &str, bytes: &[u8]) -> Vec<u8> {
-        let mut header = [0u8; 512];
-        let name_bytes = raw_name.as_bytes();
-        header[..name_bytes.len()].copy_from_slice(name_bytes);
-        header[100..108].copy_from_slice(b"0000755\0");
-        header[108..116].copy_from_slice(b"0000000\0");
-        header[116..124].copy_from_slice(b"0000000\0");
-        let size_oct = format!("{:011o}\0", bytes.len());
-        header[124..136].copy_from_slice(size_oct.as_bytes());
-        header[136..148].copy_from_slice(b"00000000000\0");
-        header[148..156].fill(b' ');
-        header[156] = b'0';
-        header[257..263].copy_from_slice(b"ustar\0");
-        header[263..265].copy_from_slice(b"00");
-        let sum: u32 = header.iter().map(|&b| u32::from(b)).sum();
-        let cksum = format!("{sum:06o}\0 ");
-        header[148..156].copy_from_slice(cksum.as_bytes());
-
-        let mut tar_buf = Vec::new();
-        tar_buf.extend_from_slice(&header);
+        let mut h = [0u8; 512];
+        h[..raw_name.len()].copy_from_slice(raw_name.as_bytes());
+        h[100..108].copy_from_slice(b"0000755\0");
+        h[108..116].copy_from_slice(b"0000000\0");
+        h[116..124].copy_from_slice(b"0000000\0");
+        h[124..136].copy_from_slice(format!("{:011o}\0", bytes.len()).as_bytes());
+        h[136..148].copy_from_slice(b"00000000000\0");
+        h[148..156].fill(b' ');
+        h[156] = b'0';
+        h[257..263].copy_from_slice(b"ustar\0");
+        h[263..265].copy_from_slice(b"00");
+        let sum: u32 = h.iter().map(|&b| u32::from(b)).sum();
+        h[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+        let mut tar_buf = Vec::from(h);
         tar_buf.extend_from_slice(bytes);
         let rem = bytes.len() % 512;
         if rem != 0 {
             tar_buf.extend(std::iter::repeat_n(0u8, 512 - rem));
         }
         tar_buf.extend(std::iter::repeat_n(0u8, 1024));
-
         let mut gz = GzEncoder::new(Vec::new(), Compression::default());
         gz.write_all(&tar_buf).unwrap();
         gz.finish().unwrap()
@@ -2661,27 +2191,16 @@ mod tests {
 
     fn create_test_package_root(root: &Path, version: &str, with_manifest: bool) -> PayloadSource {
         let pkg = root.join("pkg");
-        std::fs::create_dir_all(pkg.join("data")).unwrap();
-        std::fs::create_dir_all(pkg.join("resources/setup/assets")).unwrap();
-        std::fs::create_dir_all(pkg.join("resources/locales")).unwrap();
-        std::fs::create_dir_all(pkg.join("resources/icons")).unwrap();
-
-        let engine_lib = shared_lib_file_name("hide_engine");
-        let chrome_lib = shared_lib_file_name("hide_chrome");
-        let desktop_bin = desktop_bin_name();
-        let daemon_bin = daemon_bin_name();
-
         let tar_gz = build_tar_gz(&[
-            (desktop_bin, b"DESKTOP_BIN", 0o755),
-            (daemon_bin, b"DAEMON_BIN", 0o755),
+            (desktop_bin_name(), b"DESKTOP_BIN", 0o755),
+            (daemon_bin_name(), b"DAEMON_BIN", 0o755),
             ("resources/ui/index.html", b"<html><head></head></html>", 0o644),
             ("resources/ui/assets/index.js", b"console.log('ui');", 0o644),
             ("resources/ui/assets/index.css", b"body{}", 0o644),
         ]);
-
-        let package_files: Vec<(String, Vec<u8>)> = vec![
-            (engine_lib, b"ENGINE_DLL".to_vec()),
-            (chrome_lib, b"CHROME_DLL".to_vec()),
+        let files: Vec<(String, Vec<u8>)> = vec![
+            (shared_lib_file_name("hide_engine"), b"ENGINE_DLL".to_vec()),
+            (shared_lib_file_name("hide_chrome"), b"CHROME_DLL".to_vec()),
             (
                 "resources/setup/setup.html".into(),
                 b"<html><head></head></html>".to_vec(),
@@ -2696,17 +2215,13 @@ mod tests {
             ("resources/icons/icon.png".into(), b"PNG".to_vec()),
             ("data/app.tar.gz".into(), tar_gz),
         ];
-
         let mut manifest_map = BTreeMap::new();
-        for (rel, bytes) in package_files {
+        for (rel, bytes) in files {
             let full = pkg.join(&rel);
-            if let Some(parent) = full.parent() {
-                std::fs::create_dir_all(parent).unwrap();
-            }
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
             std::fs::write(&full, &bytes).unwrap();
             manifest_map.insert(rel, sha256_hex(&bytes));
         }
-
         if with_manifest {
             let manifest = PayloadManifest {
                 version: version.to_string(),
@@ -2718,7 +2233,6 @@ mod tests {
             )
             .unwrap();
         }
-
         PayloadSource {
             package_root: Some(pkg),
             embedded_archive: None,
@@ -2730,45 +2244,41 @@ mod tests {
     #[test]
     fn install_preserves_existing_config_and_uninstall_cleans_up() {
         let tmp = TempDir::new();
-        let install_dir = tmp.path().join("app");
-        let cfg_dir = tmp.path().join("cfg");
+        let (install_dir, cfg_dir) = (tmp.path().join("app"), tmp.path().join("cfg"));
         std::fs::create_dir_all(&cfg_dir).unwrap();
         let cfg_path = cfg_dir.join("config.json");
-        let custom_cfg = HideConfig {
-            project_salt: "user-custom-salt-123".to_string(),
+        HideConfig {
+            project_salt: "user-custom-salt-123".into(),
             ..HideConfig::default()
-        };
-        custom_cfg.save(&cfg_path).unwrap();
+        }
+        .save(&cfg_path)
+        .unwrap();
 
         let payloads = create_test_package_root(tmp.path(), "0.2.2", true);
         let ops = MockOps::default();
-
-        let outcome = perform_install_with(
-            &InstallOptions {
-                install_dir: Some(install_dir.to_string_lossy().into_owned()),
-                create_shortcuts: true,
-                create_desktop_shortcut: None,
-                create_start_menu_shortcut: None,
-                add_to_path: true,
-                autostart_daemon: true,
-                language: Some(UiLanguage::En),
-            },
-            &payloads,
-            &ops,
-            Some(&cfg_path),
-        );
+        let mut opts = opts_for(&install_dir);
+        opts.create_shortcuts = true;
+        opts.add_to_path = true;
+        opts.autostart_daemon = true;
+        opts.language = Some(UiLanguage::En);
+        let outcome = perform_install_with(&opts, &payloads, &ops, Some(&cfg_path));
         assert!(outcome.ok, "install failed: {:?}", outcome.error);
-        assert!(install_dir.join(desktop_bin_name()).is_file());
-        assert!(install_dir.join(daemon_bin_name()).is_file());
-        assert!(install_dir.join(shared_lib_file_name("hide_engine")).is_file());
-        assert!(install_dir.join(shared_lib_file_name("hide_chrome")).is_file());
-        assert!(install_dir.join("resources/ui/index.html").is_file());
-        assert!(install_dir.join("resources/icons/icon.ico").is_file());
-        assert!(manifest_path(&install_dir).is_file());
-        assert!(*ops.registered.borrow());
-        assert!(*ops.path_added.borrow());
-        assert!(*ops.autostart.borrow());
-
+        for rel in [
+            desktop_bin_name(),
+            daemon_bin_name(),
+            &shared_lib_file_name("hide_engine"),
+            &shared_lib_file_name("hide_chrome"),
+            "resources/ui/index.html",
+            "resources/icons/icon.ico",
+        ] {
+            assert!(install_dir.join(rel).is_file(), "missing {rel}");
+        }
+        assert!(
+            manifest_path(&install_dir).is_file()
+                && *ops.registered.borrow()
+                && *ops.path_added.borrow()
+                && *ops.autostart.borrow()
+        );
         let loaded = HideConfig::load_or_create(&cfg_path);
         assert_eq!(loaded.project_salt, "user-custom-salt-123");
         assert_eq!(loaded.language, UiLanguage::En);
@@ -2776,61 +2286,34 @@ mod tests {
 
         let uninst = perform_uninstall_with(
             &UninstallOptions {
-                install_dir: Some(install_dir.to_string_lossy().into_owned()),
+                install_dir: opts.install_dir,
                 remove_config: false,
             },
             &ops,
             Some(&cfg_path),
         );
-        assert!(uninst.ok);
-        assert!(*ops.disconnected_called.borrow());
-        assert!(!*ops.registered.borrow());
-        assert!(!*ops.path_added.borrow());
-        assert!(!*ops.autostart.borrow());
-        assert!(!install_dir.exists());
-        assert!(cfg_path.is_file(), "config must be kept when remove_config is false");
+        assert!(
+            uninst.ok
+                && *ops.disconnected_called.borrow()
+                && !*ops.registered.borrow()
+                && !*ops.path_added.borrow()
+                && !*ops.autostart.borrow()
+        );
+        assert!(!install_dir.exists() && cfg_path.is_file());
     }
 
     #[test]
     fn reinstall_without_shortcuts_preserves_prior_manifest_shortcuts() {
         let tmp = TempDir::new();
-        let install_dir = tmp.path().join("app");
-        let cfg_path = tmp.path().join("cfg").join("config.json");
+        let (install_dir, cfg_path) = (tmp.path().join("app"), tmp.path().join("cfg/config.json"));
         let payloads = create_test_package_root(tmp.path(), "0.2.2", true);
         let ops = MockOps::default();
-
-        let first = perform_install_with(
-            &InstallOptions {
-                install_dir: Some(install_dir.to_string_lossy().into_owned()),
-                create_shortcuts: true,
-                create_desktop_shortcut: None,
-                create_start_menu_shortcut: None,
-                add_to_path: true,
-                autostart_daemon: false,
-                language: None,
-            },
-            &payloads,
-            &ops,
-            Some(&cfg_path),
-        );
-        assert!(first.ok);
-        assert_eq!(first.shortcuts_created.len(), 2);
-
-        let second = perform_install_with(
-            &InstallOptions {
-                install_dir: Some(install_dir.to_string_lossy().into_owned()),
-                create_shortcuts: false,
-                create_desktop_shortcut: None,
-                create_start_menu_shortcut: None,
-                add_to_path: false,
-                autostart_daemon: false,
-                language: None,
-            },
-            &payloads,
-            &ops,
-            Some(&cfg_path),
-        );
-        assert!(second.ok);
+        let mut first_opts = opts_for(&install_dir);
+        first_opts.create_shortcuts = true;
+        first_opts.add_to_path = true;
+        let first = perform_install_with(&first_opts, &payloads, &ops, Some(&cfg_path));
+        assert!(first.ok && first.shortcuts_created.len() == 2);
+        assert!(perform_install_with(&opts_for(&install_dir), &payloads, &ops, Some(&cfg_path)).ok);
         let saved: InstallManifest =
             serde_json::from_str(&std::fs::read_to_string(manifest_path(&install_dir)).unwrap()).unwrap();
         assert_eq!(saved.shortcuts, first.shortcuts_created);
@@ -2840,63 +2323,40 @@ mod tests {
     #[test]
     fn shortcut_options_support_independent_desktop_and_start_menu_toggles() {
         let tmp = TempDir::new();
-        let install_dir = tmp.path().join("app");
-        let cfg_path = tmp.path().join("cfg").join("config.json");
+        let (install_dir, cfg_path) = (tmp.path().join("app"), tmp.path().join("cfg/config.json"));
         let payloads = create_test_package_root(tmp.path(), "0.2.2", true);
         let ops = MockOps::default();
 
-        let fallback_opts = InstallOptions {
-            install_dir: None,
-            create_shortcuts: true,
-            create_desktop_shortcut: None,
-            create_start_menu_shortcut: None,
-            add_to_path: false,
-            autostart_daemon: false,
-            language: None,
-        };
+        let mut fallback = opts_for(&install_dir);
+        fallback.install_dir = None;
+        fallback.create_shortcuts = true;
         assert_eq!(
-            fallback_opts.shortcut_options(),
+            fallback.shortcut_options(),
             ShortcutOptions {
                 desktop: true,
-                start_menu: true,
+                start_menu: true
             }
         );
 
-        let desktop_only = perform_install_with(
-            &InstallOptions {
-                install_dir: Some(install_dir.to_string_lossy().into_owned()),
-                create_shortcuts: false,
-                create_desktop_shortcut: Some(true),
-                create_start_menu_shortcut: Some(false),
-                add_to_path: false,
-                autostart_daemon: false,
-                language: None,
-            },
-            &payloads,
-            &ops,
-            Some(&cfg_path),
+        let mut d_opts = opts_for(&install_dir);
+        d_opts.create_desktop_shortcut = Some(true);
+        d_opts.create_start_menu_shortcut = Some(false);
+        let desktop_only = perform_install_with(&d_opts, &payloads, &ops, Some(&cfg_path));
+        assert!(
+            desktop_only.ok
+                && desktop_only.shortcuts_created.len() == 1
+                && desktop_only.shortcuts_created[0].ends_with("MockDesktop.lnk")
         );
-        assert!(desktop_only.ok);
-        assert_eq!(desktop_only.shortcuts_created.len(), 1);
-        assert!(desktop_only.shortcuts_created[0].ends_with("MockDesktop.lnk"));
 
-        let menu_only = perform_install_with(
-            &InstallOptions {
-                install_dir: Some(install_dir.to_string_lossy().into_owned()),
-                create_shortcuts: false,
-                create_desktop_shortcut: Some(false),
-                create_start_menu_shortcut: Some(true),
-                add_to_path: false,
-                autostart_daemon: false,
-                language: None,
-            },
-            &payloads,
-            &ops,
-            Some(&cfg_path),
+        let mut m_opts = opts_for(&install_dir);
+        m_opts.create_desktop_shortcut = Some(false);
+        m_opts.create_start_menu_shortcut = Some(true);
+        let menu_only = perform_install_with(&m_opts, &payloads, &ops, Some(&cfg_path));
+        assert!(
+            menu_only.ok
+                && menu_only.shortcuts_created.len() == 1
+                && menu_only.shortcuts_created[0].ends_with("MockStartMenu.lnk")
         );
-        assert!(menu_only.ok);
-        assert_eq!(menu_only.shortcuts_created.len(), 1);
-        assert!(menu_only.shortcuts_created[0].ends_with("MockStartMenu.lnk"));
 
         let saved: InstallManifest =
             serde_json::from_str(&std::fs::read_to_string(manifest_path(&install_dir)).unwrap()).unwrap();
@@ -2906,11 +2366,11 @@ mod tests {
             vec![
                 ShortcutOptions {
                     desktop: true,
-                    start_menu: false,
+                    start_menu: false
                 },
                 ShortcutOptions {
                     desktop: false,
-                    start_menu: true,
+                    start_menu: true
                 },
             ]
         );
@@ -2919,107 +2379,65 @@ mod tests {
     #[test]
     fn payload_manifest_verifies_sha256_and_rejects_tampered_files_and_bad_tar() {
         let tmp = TempDir::new();
-        let install_dir = tmp.path().join("app");
-        let cfg_path = tmp.path().join("cfg").join("config.json");
+        let (install_dir, cfg_path) = (tmp.path().join("app"), tmp.path().join("cfg/config.json"));
         let payloads = create_test_package_root(tmp.path(), "0.2.2", true);
-        let ops = MockOps::default();
-
         assert!(has_install_payload(&payloads));
-
-        // Corrupt shared library on disk without updating payload-manifest.json
-        let pkg = payloads.package_root.as_ref().unwrap();
-        std::fs::write(pkg.join(shared_lib_file_name("hide_engine")), b"TAMPERED_ENGINE").unwrap();
-
-        let outcome = perform_install_with(
-            &InstallOptions {
-                install_dir: Some(install_dir.to_string_lossy().into_owned()),
-                create_shortcuts: false,
-                create_desktop_shortcut: None,
-                create_start_menu_shortcut: None,
-                add_to_path: false,
-                autostart_daemon: false,
-                language: None,
-            },
-            &payloads,
-            &ops,
-            Some(&cfg_path),
+        std::fs::write(
+            payloads
+                .package_root
+                .as_ref()
+                .unwrap()
+                .join(shared_lib_file_name("hide_engine")),
+            b"TAMPERED_ENGINE",
+        )
+        .unwrap();
+        let outcome = perform_install_with(&opts_for(&install_dir), &payloads, &MockOps::default(), Some(&cfg_path));
+        assert!(!outcome.ok && outcome.error.as_deref().unwrap_or("").contains("SHA-256"));
+        assert!(
+            !install_dir.join(desktop_bin_name()).exists()
+                && !install_dir.join(shared_lib_file_name("hide_engine")).exists()
         );
-        assert!(!outcome.ok);
-        assert!(outcome.error.as_deref().unwrap_or("").contains("SHA-256"));
-        assert!(!install_dir.join(desktop_bin_name()).exists());
-        assert!(!install_dir.join(shared_lib_file_name("hide_engine")).exists());
-
-        // Reject path-traversal and unauthorized archive entries
-        let traversal_tar = build_raw_ustar_gz("../evil.exe", b"BAD");
-        assert!(extract_app_tar_gz(&traversal_tar, false).is_err());
-
-        let unauthorized_tar = build_tar_gz(&[("resources/other/evil.txt", b"BAD", 0o644)]);
-        assert!(extract_app_tar_gz(&unauthorized_tar, false).is_err());
+        assert!(extract_app_tar_gz(&build_raw_ustar_gz("../evil.exe", b"BAD"), false).is_err());
+        assert!(extract_app_tar_gz(&build_tar_gz(&[("resources/other/evil.txt", b"BAD", 0o644)]), false).is_err());
     }
 
     #[test]
     fn missing_payload_or_manifest_is_rejected_when_required() {
         let tmp = TempDir::new();
-        let install_dir = tmp.path().join("app");
-        let cfg_path = tmp.path().join("cfg").join("config.json");
-        let ops = MockOps::default();
-
-        let missing_dir_source = PayloadSource {
+        let (install_dir, cfg_path, ops) = (
+            tmp.path().join("app"),
+            tmp.path().join("cfg/config.json"),
+            MockOps::default(),
+        );
+        let missing = PayloadSource {
             package_root: None,
             embedded_archive: None,
             require_manifest: true,
             version: "0.2.2",
         };
-        assert!(!has_install_payload(&missing_dir_source));
-        let missing_res = perform_install_with(
-            &InstallOptions {
-                install_dir: Some(install_dir.to_string_lossy().into_owned()),
-                create_shortcuts: false,
-                create_desktop_shortcut: None,
-                create_start_menu_shortcut: None,
-                add_to_path: false,
-                autostart_daemon: false,
-                language: None,
-            },
-            &missing_dir_source,
-            &ops,
-            Some(&cfg_path),
-        );
-        assert!(!missing_res.ok);
+        assert!(!has_install_payload(&missing));
+        assert!(!perform_install_with(&opts_for(&install_dir), &missing, &ops, Some(&cfg_path)).ok);
 
-        let no_manifest_root = tmp.path().join("no-manifest");
-        let mut no_manifest_source = create_test_package_root(&no_manifest_root, "0.2.2", false);
-        no_manifest_source.require_manifest = true;
-        assert!(!has_install_payload(&no_manifest_source));
-        let manifest_err = perform_install_with(
-            &InstallOptions {
-                install_dir: Some(install_dir.to_string_lossy().into_owned()),
-                create_shortcuts: false,
-                create_desktop_shortcut: None,
-                create_start_menu_shortcut: None,
-                add_to_path: false,
-                autostart_daemon: false,
-                language: None,
-            },
-            &no_manifest_source,
-            &ops,
-            Some(&cfg_path),
-        );
-        assert!(!manifest_err.ok);
+        let mut no_manifest = create_test_package_root(&tmp.path().join("no-manifest"), "0.2.2", false);
+        no_manifest.require_manifest = true;
+        assert!(!has_install_payload(&no_manifest));
+        assert!(!perform_install_with(&opts_for(&install_dir), &no_manifest, &ops, Some(&cfg_path)).ok);
     }
 
     #[test]
     fn embedded_archive_extracts_full_modular_runtime_and_enforces_checksum_and_libs() {
         let tmp = TempDir::new();
-        let install_dir = tmp.path().join("app");
-        let cfg_path = tmp.path().join("cfg").join("config.json");
-        let ops = MockOps::default();
-
-        let engine_lib = shared_lib_file_name("hide_engine");
-        let chrome_lib = shared_lib_file_name("hide_chrome");
-        let desktop_bin = desktop_bin_name();
-        let daemon_bin = daemon_bin_name();
-
+        let (install_dir, cfg_path, ops) = (
+            tmp.path().join("app"),
+            tmp.path().join("cfg/config.json"),
+            MockOps::default(),
+        );
+        let (engine_lib, chrome_lib, desktop_bin, daemon_bin) = (
+            shared_lib_file_name("hide_engine"),
+            shared_lib_file_name("hide_chrome"),
+            desktop_bin_name(),
+            daemon_bin_name(),
+        );
         let tar_gz = build_tar_gz(&[
             (desktop_bin, b"DESKTOP_BIN", 0o755),
             (daemon_bin, b"DAEMON_BIN", 0o755),
@@ -3031,104 +2449,70 @@ mod tests {
             ("resources/locales/en.json", b"{}", 0o644),
             ("resources/icons/icon.ico", b"ICO", 0o644),
         ]);
-        let digest = Box::leak(sha256_hex(&tar_gz).into_boxed_str());
-        let leaked_bytes: &'static [u8] = Box::leak(tar_gz.into_boxed_slice());
-
-        let embedded_src = PayloadSource {
+        let digest: &'static str = Box::leak(sha256_hex(&tar_gz).into_boxed_str());
+        let leaked: &'static [u8] = Box::leak(tar_gz.into_boxed_slice());
+        let src = PayloadSource {
             package_root: None,
             embedded_archive: Some(EmbeddedPayloadArchive {
-                bytes: leaked_bytes,
+                bytes: leaked,
                 sha256: digest,
             }),
             require_manifest: true,
             version: "0.2.5",
         };
-        assert!(has_install_payload(&embedded_src));
-
-        let ok_res = perform_install_with(
-            &InstallOptions {
-                install_dir: Some(install_dir.to_string_lossy().into_owned()),
-                create_shortcuts: false,
-                create_desktop_shortcut: None,
-                create_start_menu_shortcut: None,
-                add_to_path: false,
-                autostart_daemon: false,
-                language: Some(UiLanguage::En),
-            },
-            &embedded_src,
-            &ops,
-            Some(&cfg_path),
-        );
+        assert!(has_install_payload(&src));
+        let mut opts = opts_for(&install_dir);
+        opts.language = Some(UiLanguage::En);
+        let ok_res = perform_install_with(&opts, &src, &ops, Some(&cfg_path));
         assert!(ok_res.ok, "embedded install failed: {:?}", ok_res.error);
-        assert!(install_dir.join(desktop_bin).is_file());
-        assert!(install_dir.join(daemon_bin).is_file());
-        assert!(install_dir.join(&engine_lib).is_file());
-        assert!(install_dir.join(&chrome_lib).is_file());
-        assert!(install_dir.join("resources/ui/index.html").is_file());
-        assert!(install_dir.join("resources/locales/zh-CN.json").is_file());
-        assert!(install_dir.join("resources/icons/icon.ico").is_file());
+        for rel in [
+            desktop_bin,
+            daemon_bin,
+            &engine_lib,
+            &chrome_lib,
+            "resources/ui/index.html",
+            "resources/locales/zh-CN.json",
+            "resources/icons/icon.ico",
+        ] {
+            assert!(install_dir.join(rel).is_file(), "missing {rel}");
+        }
 
-        // Bad SHA-256 rejected
-        let bad_sha_src = PayloadSource {
-            package_root: None,
+        let bad_sha = PayloadSource {
             embedded_archive: Some(EmbeddedPayloadArchive {
-                bytes: leaked_bytes,
+                bytes: leaked,
                 sha256: "0000000000000000000000000000000000000000000000000000000000000000",
             }),
-            require_manifest: true,
-            version: "0.2.5",
+            ..src.clone()
         };
-        let bad_sha_dir = tmp.path().join("app-bad-sha");
         let bad_sha_res = perform_install_with(
-            &InstallOptions {
-                install_dir: Some(bad_sha_dir.to_string_lossy().into_owned()),
-                create_shortcuts: false,
-                create_desktop_shortcut: None,
-                create_start_menu_shortcut: None,
-                add_to_path: false,
-                autostart_daemon: false,
-                language: None,
-            },
-            &bad_sha_src,
+            &opts_for(&tmp.path().join("app-bad-sha")),
+            &bad_sha,
             &ops,
             Some(&cfg_path),
         );
-        assert!(!bad_sha_res.ok);
-        assert!(bad_sha_res.error.as_deref().unwrap_or("").contains("SHA-256"));
+        assert!(!bad_sha_res.ok && bad_sha_res.error.as_deref().unwrap_or("").contains("SHA-256"));
 
-        // Missing runtime library in archive rejected when embedded
-        let missing_lib_tar = build_tar_gz(&[
+        let missing_tar = build_tar_gz(&[
             (desktop_bin, b"DESKTOP_BIN", 0o755),
             (daemon_bin, b"DAEMON_BIN", 0o755),
             ("resources/ui/index.html", b"<html><head></head></html>", 0o644),
         ]);
-        let missing_lib_sha = Box::leak(sha256_hex(&missing_lib_tar).into_boxed_str());
-        let missing_lib_bytes: &'static [u8] = Box::leak(missing_lib_tar.into_boxed_slice());
-        let missing_lib_src = PayloadSource {
-            package_root: None,
+        let missing_src = PayloadSource {
             embedded_archive: Some(EmbeddedPayloadArchive {
-                bytes: missing_lib_bytes,
-                sha256: missing_lib_sha,
+                sha256: Box::leak(sha256_hex(&missing_tar).into_boxed_str()),
+                bytes: Box::leak(missing_tar.into_boxed_slice()),
             }),
-            require_manifest: true,
-            version: "0.2.5",
+            ..src
         };
-        let missing_lib_dir = tmp.path().join("app-missing-lib");
-        let missing_lib_res = perform_install_with(
-            &InstallOptions {
-                install_dir: Some(missing_lib_dir.to_string_lossy().into_owned()),
-                create_shortcuts: false,
-                create_desktop_shortcut: None,
-                create_start_menu_shortcut: None,
-                add_to_path: false,
-                autostart_daemon: false,
-                language: None,
-            },
-            &missing_lib_src,
-            &ops,
-            Some(&cfg_path),
+        assert!(
+            !perform_install_with(
+                &opts_for(&tmp.path().join("app-missing-lib")),
+                &missing_src,
+                &ops,
+                Some(&cfg_path)
+            )
+            .ok
         );
-        assert!(!missing_lib_res.ok);
     }
 
     #[test]
@@ -3166,11 +2550,10 @@ mod tests {
             fn disconnect_harnesses(&self) -> Vec<HarnessActionResult> {
                 Vec::new()
             }
-            fn remove_ca_trust(&self, _ca_dir: &Path) -> Result<String, String> {
+            fn remove_ca_trust(&self, _: &Path) -> Result<String, String> {
                 Ok("mock ca removed".into())
             }
         }
-
         let tmp = TempDir::new();
         let install_dir = tmp.path().join("app");
         std::fs::create_dir_all(&install_dir).unwrap();
@@ -3184,8 +2567,7 @@ mod tests {
         );
         assert!(!res.ok);
         let err = res.error.unwrap();
-        assert!(err.contains("path denied"));
-        assert!(err.contains("autostart denied"));
+        assert!(err.contains("path denied") && err.contains("autostart denied"));
         assert_eq!(res.steps.iter().find(|s| s.id == "sys").unwrap().state, "error");
     }
 
@@ -3193,9 +2575,8 @@ mod tests {
     #[test]
     fn same_path_is_case_insensitive_on_windows() {
         let tmp = TempDir::new();
-        let upper = tmp.path().to_string_lossy().to_uppercase();
-        let lower = tmp.path().to_string_lossy().to_lowercase();
-        assert!(same_path(Path::new(&upper), Path::new(&lower)));
+        let s = tmp.path().to_string_lossy();
+        assert!(same_path(Path::new(&s.to_uppercase()), Path::new(&s.to_lowercase())));
     }
 
     #[test]
@@ -3205,7 +2586,6 @@ mod tests {
         assert!(validate_install_dir(Path::new("relative/path")).is_err());
         assert!(validate_install_dir(Path::new("   ")).is_err());
         assert!(validate_install_dir(&std::env::temp_dir()).is_err());
-
         #[cfg(windows)]
         {
             assert!(validate_install_dir(Path::new(r"C:\")).is_err());
@@ -3226,56 +2606,31 @@ mod tests {
     #[test]
     fn uninstall_requires_manifest_and_preserves_unrelated_files() {
         let tmp = TempDir::new();
-        let install_dir = tmp.path().join("app");
-        let cfg_path = tmp.path().join("cfg").join("config.json");
+        let (install_dir, cfg_path) = (tmp.path().join("app"), tmp.path().join("cfg/config.json"));
         std::fs::create_dir_all(&install_dir).unwrap();
         let unrelated = install_dir.join("user-notes.txt");
         std::fs::write(&unrelated, b"do not delete me").unwrap();
-
         let ops = MockOps::default();
-        let without_manifest = perform_uninstall_with(
-            &UninstallOptions {
-                install_dir: Some(install_dir.to_string_lossy().into_owned()),
-                remove_config: false,
-            },
-            &ops,
-            Some(&cfg_path),
-        );
-        assert!(!without_manifest.ok);
-        assert!(unrelated.is_file());
+        let uninst_opts = UninstallOptions {
+            install_dir: Some(install_dir.to_string_lossy().into_owned()),
+            remove_config: false,
+        };
+        assert!(!perform_uninstall_with(&uninst_opts, &ops, Some(&cfg_path)).ok && unrelated.is_file());
 
         let payloads = create_test_package_root(tmp.path(), "0.2.2", true);
-        let installed = perform_install_with(
-            &InstallOptions {
-                install_dir: Some(install_dir.to_string_lossy().into_owned()),
-                create_shortcuts: false,
-                create_desktop_shortcut: None,
-                create_start_menu_shortcut: None,
-                add_to_path: false,
-                autostart_daemon: false,
-                language: None,
-            },
-            &payloads,
-            &ops,
-            Some(&cfg_path),
+        assert!(
+            perform_install_with(&opts_for(&install_dir), &payloads, &ops, Some(&cfg_path)).ok && unrelated.is_file()
         );
-        assert!(installed.ok);
-        assert!(unrelated.is_file());
-
-        let with_manifest = perform_uninstall_with(
-            &UninstallOptions {
-                install_dir: Some(install_dir.to_string_lossy().into_owned()),
-                remove_config: false,
-            },
-            &ops,
-            Some(&cfg_path),
-        );
-        assert!(with_manifest.ok);
-        assert!(!install_dir.join(desktop_bin_name()).exists());
-        assert!(!install_dir.join(daemon_bin_name()).exists());
-        assert!(!install_dir.join(shared_lib_file_name("hide_engine")).exists());
-        assert!(!install_dir.join("resources").exists());
-        assert!(!manifest_path(&install_dir).exists());
+        assert!(perform_uninstall_with(&uninst_opts, &ops, Some(&cfg_path)).ok);
+        for gone in [
+            desktop_bin_name(),
+            daemon_bin_name(),
+            &shared_lib_file_name("hide_engine"),
+            "resources",
+            "install-manifest.json",
+        ] {
+            assert!(!install_dir.join(gone).exists(), "{gone} should be removed");
+        }
         assert!(
             unrelated.is_file(),
             "unrelated files in install_dir must never be removed"
@@ -3296,11 +2651,10 @@ mod tests {
         );
 
         let tmp = TempDir::new();
-        let wv = tmp.path().join("Hide-Go").join("WebView2");
+        let wv = tmp.path().join("Hide-Go/WebView2");
         std::fs::create_dir_all(&wv).unwrap();
         std::fs::write(wv.join("Cookies"), b"abc").unwrap();
         clean_webview_data_dir(&wv).unwrap();
-        assert!(!wv.exists());
-        assert!(!tmp.path().join("Hide-Go").exists());
+        assert!(!wv.exists() && !tmp.path().join("Hide-Go").exists());
     }
 }

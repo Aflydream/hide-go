@@ -18,33 +18,31 @@ pub struct UiBundle {
     pub assets: HashMap<String, (&'static str, Vec<u8>)>,
 }
 
-fn attribute<'a>(mut attributes: &'a str, key: &str) -> Option<&'a str> {
-    while !attributes.trim_start().is_empty() {
-        attributes = attributes.trim_start();
-        let end = attributes
+fn attribute<'a>(mut attrs: &'a str, key: &str) -> Option<&'a str> {
+    while !attrs.trim_start().is_empty() {
+        attrs = attrs.trim_start();
+        let end = attrs
             .find(|c: char| c.is_ascii_whitespace() || c == '=' || c == '/')
-            .unwrap_or(attributes.len());
+            .unwrap_or(attrs.len());
         if end == 0 {
             break;
         }
-        let name = &attributes[..end];
-        attributes = attributes[end..].trim_start();
-        if !attributes.starts_with('=') {
-            continue;
-        }
-        attributes = attributes[1..].trim_start();
-        let value = if attributes.starts_with(['\'', '"']) {
-            let quote = attributes.as_bytes()[0] as char;
-            attributes = &attributes[1..];
-            let end = attributes.find(quote)?;
-            let value = &attributes[..end];
-            attributes = &attributes[end + 1..];
-            value
+        let name = &attrs[..end];
+        attrs = attrs[end..].trim_start();
+        let Some(rest) = attrs.strip_prefix('=') else { continue };
+        attrs = rest.trim_start();
+        let value = if attrs.starts_with(['\'', '"']) {
+            let quote = attrs.as_bytes()[0] as char;
+            attrs = &attrs[1..];
+            let end = attrs.find(quote)?;
+            let val = &attrs[..end];
+            attrs = &attrs[end + 1..];
+            val
         } else {
-            let end = attributes.find(char::is_whitespace).unwrap_or(attributes.len());
-            let value = &attributes[..end];
-            attributes = &attributes[end..];
-            value
+            let end = attrs.find(char::is_whitespace).unwrap_or(attrs.len());
+            let val = &attrs[..end];
+            attrs = &attrs[end..];
+            val
         };
         if name.eq_ignore_ascii_case(key) {
             return Some(value);
@@ -65,39 +63,40 @@ fn parse_linked_assets(mut html: &str) -> Result<BTreeMap<String, &'static str>,
         let mut quote = None;
         let end = html
             .char_indices()
-            .find_map(|(index, ch)| {
-                match (quote, ch) {
-                    (Some(open), close) if open == close => quote = None,
-                    (None, '\'' | '"') => quote = Some(ch),
-                    (None, '>') => return Some(index),
-                    _ => {}
+            .find_map(|(i, ch)| match (quote, ch) {
+                (Some(open), c) if open == c => {
+                    quote = None;
+                    None
                 }
-                None
+                (None, '\'' | '"') => {
+                    quote = Some(ch);
+                    None
+                }
+                (None, '>') => Some(i),
+                _ => None,
             })
             .ok_or("HTML contains unterminated tag")?;
-        let tag = &html[..end];
-        html = &html[end + 1..];
+        let (tag, rest) = (&html[..end], &html[end + 1..]);
+        html = rest;
         let name_end = tag
             .find(|c: char| c.is_ascii_whitespace() || c == '/')
             .unwrap_or(tag.len());
-        let (name, attributes) = tag.split_at(name_end);
+        let (name, attrs) = tag.split_at(name_end);
         let name_lower = name.to_ascii_lowercase();
         let asset = match name_lower.as_str() {
-            "script" => attribute(attributes, "src").map(|url| (url, JS_CONTENT_TYPE)),
+            "script" => attribute(attrs, "src").map(|url| (url, JS_CONTENT_TYPE)),
             "link" => {
-                let rel = attribute(attributes, "rel").unwrap_or("");
-                let content_type = if rel.split_ascii_whitespace().any(|r| r == "stylesheet") {
+                let rel = attribute(attrs, "rel").unwrap_or("");
+                let mime = if rel.split_ascii_whitespace().any(|r| r == "stylesheet") {
                     Some(CSS_CONTENT_TYPE)
                 } else if rel.split_ascii_whitespace().any(|r| r == "modulepreload") {
                     Some(JS_CONTENT_TYPE)
                 } else {
                     None
                 };
-                if let Some(mime) = content_type {
-                    let url = attribute(attributes, "href").ok_or("HTML asset link missing href")?;
-                    Some((url, mime))
-                } else {
-                    None
+                match mime {
+                    Some(m) => Some((attribute(attrs, "href").ok_or("HTML asset link missing href")?, m)),
+                    None => None,
                 }
             }
             _ => None,
@@ -110,7 +109,7 @@ fn parse_linked_assets(mut html: &str) -> Result<BTreeMap<String, &'static str>,
                 .unwrap_or(path);
             if !path.starts_with("assets/")
                 || path.contains(['\\', ':', '%', '&'])
-                || path.split('/').any(|part| matches!(part, "" | "." | ".."))
+                || path.split('/').any(|p| matches!(p, "" | "." | ".."))
             {
                 return Err(format!("HTML asset must use a local /assets/ path: {url}"));
             }
@@ -122,11 +121,9 @@ fn parse_linked_assets(mut html: &str) -> Result<BTreeMap<String, &'static str>,
             assets.insert(format!("/{path}"), content_type);
         }
         if matches!(name_lower.as_str(), "script" | "style") {
-            let closing_tag = format!("</{name_lower}>");
-            let end = html
-                .find(&closing_tag)
-                .ok_or_else(|| format!("HTML is missing {closing_tag}"))?;
-            html = &html[end + closing_tag.len()..];
+            let close = format!("</{name_lower}>");
+            let end = html.find(&close).ok_or_else(|| format!("HTML is missing {close}"))?;
+            html = &html[end + close.len()..];
         }
     }
     if !(assets.values().any(|&m| m == JS_CONTENT_TYPE) && assets.values().any(|&m| m == CSS_CONTENT_TYPE)) {
@@ -136,8 +133,7 @@ fn parse_linked_assets(mut html: &str) -> Result<BTreeMap<String, &'static str>,
 }
 
 fn mime_for_extra_asset_scan(name: &str) -> Option<&'static str> {
-    let ext = Path::new(name).extension().and_then(|e| e.to_str())?;
-    match ext.to_ascii_lowercase().as_str() {
+    match Path::new(name).extension()?.to_str()?.to_ascii_lowercase().as_str() {
         "woff2" => Some("font/woff2"),
         "woff" => Some("font/woff"),
         "png" => Some("image/png"),
@@ -174,8 +170,7 @@ impl UiBundle {
         if !html.contains("</head>") {
             return Err(format!("{} is missing </head>", html_path.display()));
         }
-
-        let linked = parse_linked_assets(&html)?;
+        let mut expected = parse_linked_assets(&html)?;
         let canonical_root = fs::canonicalize(root_dir)
             .map_err(|e| format!("Failed to resolve UI resource root {}: {e}", root_dir.display()))?;
         let assets_dir = root_dir.join("assets");
@@ -187,30 +182,24 @@ impl UiBundle {
         if !canonical_assets.starts_with(&canonical_root) {
             return Err("UI assets directory escapes root directory".to_string());
         }
-
-        let mut expected = linked;
         for entry in fs::read_dir(&assets_dir).map_err(|e| format!("Failed to list {}: {e}", assets_dir.display()))? {
-            let entry = entry.map_err(|e| format!("Failed to inspect asset entry: {e}"))?;
-            let path = entry.path();
+            let path = entry.map_err(|e| format!("Failed to inspect asset entry: {e}"))?.path();
             if is_reparse_or_symlink(&path) || !path.is_file() {
                 continue;
             }
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            if !is_safe_asset_name(name) {
-                continue;
+            if let Some(name) = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .filter(|n| is_safe_asset_name(n))
+            {
+                if let Some(mime) = mime_for_extra_asset_scan(name) {
+                    expected.entry(format!("/assets/{name}")).or_insert(mime);
+                }
             }
-            let Some(mime) = mime_for_extra_asset_scan(name) else {
-                continue;
-            };
-            expected.entry(format!("/assets/{name}")).or_insert(mime);
         }
-
-        let mut assets = HashMap::new();
+        let mut assets = HashMap::with_capacity(expected.len());
         for (url, content_type) in expected {
-            let rel = url.trim_start_matches('/');
-            let file_path = root_dir.join(rel);
+            let file_path = root_dir.join(url.trim_start_matches('/'));
             if is_reparse_or_symlink(&file_path) || !file_path.is_file() {
                 return Err(format!("Missing required UI asset {url} at {}", file_path.display()));
             }
@@ -221,7 +210,6 @@ impl UiBundle {
             let bytes = fs::read(&resolved).map_err(|e| format!("Failed to read UI asset {url}: {e}"))?;
             assets.insert(url, (content_type, bytes));
         }
-
         Ok(Self { html, assets })
     }
 
@@ -233,10 +221,10 @@ impl UiBundle {
             return Err("Embedded UI HTML is missing </head>".to_string());
         }
         let linked = parse_linked_assets(html)?;
-        let mut assets = HashMap::with_capacity(embedded_assets.len());
-        for &(url, content_type, bytes) in embedded_assets {
-            assets.insert(url.to_string(), (content_type, bytes.to_vec()));
-        }
+        let assets: HashMap<_, _> = embedded_assets
+            .iter()
+            .map(|&(url, ct, b)| (url.to_string(), (ct, b.to_vec())))
+            .collect();
         for (url, expected_mime) in linked {
             match assets.get(&url) {
                 Some(&(actual_mime, ref data)) if !data.is_empty() => {
@@ -262,10 +250,7 @@ impl UiBundle {
             .replace('\u{2028}', "\\u2028")
             .replace('\u{2029}', "\\u2029");
         let token_script = format!("<script nonce=\"{nonce}\">window.{token_var}={token_json};</script></head>");
-        self.html
-            .replacen("<html lang=\"zh-CN\">", &format!("<html lang=\"{sys_locale}\">"), 1)
-            .replace("__HIDE_GO_LOCALE__", sys_locale)
-            .replace("nonce=\"__HIDE_GO_NONCE__\"", &format!("nonce=\"{nonce}\""))
+        self.render_html_without_token(sys_locale, nonce)
             .replacen("</head>", &token_script, 1)
     }
 
@@ -277,8 +262,8 @@ impl UiBundle {
     }
 
     pub fn serve_asset(&self, req_path: &str) -> Response {
-        if let Some((content_type, bytes)) = self.assets.get(req_path) {
-            (
+        match self.assets.get(req_path) {
+            Some((content_type, bytes)) => (
                 StatusCode::OK,
                 [
                     (header::CONTENT_TYPE, *content_type),
@@ -287,9 +272,8 @@ impl UiBundle {
                 ],
                 bytes.clone(),
             )
-                .into_response()
-        } else {
-            StatusCode::NOT_FOUND.into_response()
+                .into_response(),
+            None => StatusCode::NOT_FOUND.into_response(),
         }
     }
 }
@@ -302,24 +286,22 @@ pub fn build_nonce_csp(nonce: &str) -> String {
 
 pub fn resolve_resources_dir(exe_dir: Option<&Path>) -> Option<PathBuf> {
     let mut candidates = Vec::new();
-    if let Some(dir) = exe_dir {
-        candidates.push(dir.join("resources"));
+    let mut push_unique = |p: PathBuf| {
+        if !candidates.contains(&p) {
+            candidates.push(p);
+        }
+    };
+    let mut push_dir = |dir: &Path| {
+        push_unique(dir.join("resources"));
         #[cfg(target_os = "macos")]
-        candidates.push(dir.join("../Resources"));
+        push_unique(dir.join("../Resources"));
+    };
+    if let Some(dir) = exe_dir {
+        push_dir(dir);
     }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            let direct = dir.join("resources");
-            if !candidates.contains(&direct) {
-                candidates.push(direct);
-            }
-            #[cfg(target_os = "macos")]
-            {
-                let mac_res = dir.join("../Resources");
-                if !candidates.contains(&mac_res) {
-                    candidates.push(mac_res);
-                }
-            }
+            push_dir(dir);
         }
     }
     candidates.into_iter().find(|p| p.is_dir() && !is_reparse_or_symlink(p))

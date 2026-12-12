@@ -9,7 +9,6 @@ use tao::{
 };
 use wry::{http::Request, WebContext, WebViewBuilder};
 
-/// Configuration for a frameless native desktop WebView window.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NativeWindowOptions {
@@ -33,15 +32,10 @@ enum WindowCmd {
     Resize(ResizeDirection),
 }
 
-const INIT_SCRIPT: &str = r#"
-(() => {
+const INIT_SCRIPT: &str = r#"(() => {
   if (window.__HIDE_GO_NATIVE__) return;
   window.__HIDE_GO_NATIVE__ = true;
-  const post = (msg) => {
-    try {
-      window.ipc?.postMessage(msg);
-    } catch (_) {}
-  };
+  const post = (msg) => { try { window.ipc?.postMessage(msg); } catch (_) {} };
   window.__hideGoWin = {
     isNative: true,
     drag: () => post('win:drag'),
@@ -50,8 +44,7 @@ const INIT_SCRIPT: &str = r#"
     close: () => post('win:close'),
     resize: (dir) => post('win:resize:' + dir),
   };
-})();
-"#;
+})();"#;
 
 fn parse_resize_dir(dir: &str) -> Option<ResizeDirection> {
     match dir {
@@ -67,32 +60,23 @@ fn parse_resize_dir(dir: &str) -> Option<ResizeDirection> {
     }
 }
 
-/// Returns `true` when the environment has a display server capable of hosting a desktop window.
 pub fn can_open_gui() -> bool {
+    let not_headless = std::env::var_os("HIDE_GO_HEADLESS").is_none();
     #[cfg(target_os = "linux")]
     {
-        std::env::var_os("HIDE_GO_HEADLESS").is_none()
-            && (std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some())
+        not_headless && (std::env::var_os("DISPLAY").is_some() || std::env::var_os("WAYLAND_DISPLAY").is_some())
     }
     #[cfg(not(target_os = "linux"))]
     {
-        std::env::var_os("HIDE_GO_HEADLESS").is_none()
+        not_headless
     }
 }
 
-/// Launch a frameless native OS window hosting the local WebView pointing at `opts.url`.
-/// Blocks on the main-thread UI event loop until the user closes the window.
-/// If native WebView initialization fails (for example on stripped server VMs), logs a warning
-/// and opens the URL in the system default browser as a non-blocking fallback.
 pub fn run_frameless_window(opts: NativeWindowOptions) -> Result<(), String> {
-    match try_run_frameless_window(&opts) {
-        Ok(()) => Ok(()),
-        Err(err) => {
-            tracing::warn!("native WebView unavailable ({err}); falling back to system browser");
-            open_browser_fallback(&opts.url);
-            Err(err)
-        }
-    }
+    try_run_frameless_window(&opts).inspect_err(|err| {
+        tracing::warn!("native WebView unavailable ({err}); falling back to system browser");
+        open_browser_fallback(&opts.url);
+    })
 }
 
 const EMBEDDED_APP_ICON_PNG: &[u8] = include_bytes!("../../../desktop/icons/128x128.png");
@@ -121,6 +105,14 @@ fn load_default_window_icon() -> Option<tao::window::Icon> {
     tao::window::Icon::from_rgba(rgba, info.width, info.height).ok()
 }
 
+fn notify_maximized(webview: Option<&wry::WebView>, max: bool) {
+    if let Some(wv) = webview {
+        let _ = wv.evaluate_script(&format!(
+            "window.__hideGoMaximized = {max}; window.dispatchEvent(new CustomEvent('hidego-maximized', {{ detail: {max} }}));"
+        ));
+    }
+}
+
 fn try_run_frameless_window(opts: &NativeWindowOptions) -> Result<(), String> {
     let mut event_loop = EventLoopBuilder::<WindowCmd>::with_user_event().build();
     let app_icon = load_default_window_icon();
@@ -146,9 +138,7 @@ fn try_run_frameless_window(opts: &NativeWindowOptions) -> Result<(), String> {
     }
 
     if let Some(monitor) = window.primary_monitor().or_else(|| window.current_monitor()) {
-        let mon_pos = monitor.position();
-        let mon_size = monitor.size();
-        let win_size = window.outer_size();
+        let (mon_pos, mon_size, win_size) = (monitor.position(), monitor.size(), window.outer_size());
         let x = mon_pos.x + ((mon_size.width as i32 - win_size.width as i32) / 2).max(0);
         let y = mon_pos.y + ((mon_size.height as i32 - win_size.height as i32) / 2).max(0);
         window.set_outer_position(PhysicalPosition::new(x, y));
@@ -158,7 +148,6 @@ fn try_run_frameless_window(opts: &NativeWindowOptions) -> Result<(), String> {
         Theme::Dark => (20, 26, 35, 255),
         _ => (253, 252, 249, 255),
     };
-
     let proxy = event_loop.create_proxy();
     let ipc_handler = move |req: Request<String>| {
         let body = req.body().as_str();
@@ -181,7 +170,6 @@ fn try_run_frameless_window(opts: &NativeWindowOptions) -> Result<(), String> {
         let _ = std::fs::create_dir_all(dir);
         WebContext::new(Some(dir.clone()))
     });
-
     let allowed_origin = url_origin(&opts.url).unwrap_or_default();
     let builder = match web_context.as_mut() {
         Some(ctx) => WebViewBuilder::new_with_web_context(ctx),
@@ -206,7 +194,6 @@ fn try_run_frameless_window(opts: &NativeWindowOptions) -> Result<(), String> {
     let webview = builder
         .build(&window)
         .map_err(|e| format!("failed to create WebView: {e}"))?;
-
     #[cfg(target_os = "linux")]
     let webview = {
         use tao::platform::unix::WindowExtUnix;
@@ -222,35 +209,28 @@ fn try_run_frameless_window(opts: &NativeWindowOptions) -> Result<(), String> {
     window.set_visible(true);
     window.set_focus();
 
-    let mut webview = Some(webview);
-    let cleanup_on_close = opts.cleanup_on_close;
-    let resizable = opts.resizable;
-    let mut last_maximized = window.is_maximized();
-    let mut cleanup_done = false;
+    let (mut webview, cleanup_on_close, resizable) = (Some(webview), opts.cleanup_on_close, opts.resizable);
+    let (mut last_maximized, mut cleanup_done) = (window.is_maximized(), false);
 
     event_loop.run_return(|event, _, control_flow| {
         *control_flow = ControlFlow::Wait;
-
+        let mut do_cleanup = |wv: &mut Option<wry::WebView>| {
+            let _ = wv.take();
+            if cleanup_on_close && !cleanup_done {
+                cleanup_done = true;
+                terminate_other_hide_go_processes();
+            }
+        };
         match event {
             Event::WindowEvent {
                 event: WindowEvent::CloseRequested,
                 ..
             }
             | Event::UserEvent(WindowCmd::Close) => {
-                let _ = webview.take();
-                if cleanup_on_close && !cleanup_done {
-                    cleanup_done = true;
-                    terminate_other_hide_go_processes();
-                }
+                do_cleanup(&mut webview);
                 *control_flow = ControlFlow::Exit;
             }
-            Event::LoopDestroyed => {
-                let _ = webview.take();
-                if cleanup_on_close && !cleanup_done {
-                    cleanup_done = true;
-                    terminate_other_hide_go_processes();
-                }
-            }
+            Event::LoopDestroyed => do_cleanup(&mut webview),
             Event::WindowEvent {
                 event: WindowEvent::Resized(_),
                 ..
@@ -258,38 +238,24 @@ fn try_run_frameless_window(opts: &NativeWindowOptions) -> Result<(), String> {
                 let max = window.is_maximized();
                 if max != last_maximized {
                     last_maximized = max;
-                    if let Some(wv) = webview.as_ref() {
-                        let _ = wv.evaluate_script(&format!(
-                            "window.__hideGoMaximized = {max}; window.dispatchEvent(new CustomEvent('hidego-maximized', {{ detail: {max} }}));"
-                        ));
-                    }
+                    notify_maximized(webview.as_ref(), max);
                 }
             }
             Event::UserEvent(cmd) => match cmd {
                 WindowCmd::Drag => {
                     let _ = window.drag_window();
                 }
-                WindowCmd::Minimize => {
-                    window.set_minimized(true);
+                WindowCmd::Minimize => window.set_minimized(true),
+                WindowCmd::ToggleMaximize if resizable => {
+                    let next = !window.is_maximized();
+                    window.set_maximized(next);
+                    last_maximized = next;
+                    notify_maximized(webview.as_ref(), next);
                 }
-                WindowCmd::ToggleMaximize => {
-                    if resizable {
-                        let next = !window.is_maximized();
-                        window.set_maximized(next);
-                        last_maximized = next;
-                        if let Some(wv) = webview.as_ref() {
-                            let _ = wv.evaluate_script(&format!(
-                                "window.__hideGoMaximized = {next}; window.dispatchEvent(new CustomEvent('hidego-maximized', {{ detail: {next} }}));"
-                            ));
-                        }
-                    }
+                WindowCmd::Resize(dir) if resizable && !window.is_maximized() => {
+                    let _ = window.drag_resize_window(dir);
                 }
-                WindowCmd::Resize(dir) => {
-                    if resizable && !window.is_maximized() {
-                        let _ = window.drag_resize_window(dir);
-                    }
-                }
-                WindowCmd::Close => {}
+                _ => {}
             },
             _ => (),
         }
@@ -299,15 +265,13 @@ fn try_run_frameless_window(opts: &NativeWindowOptions) -> Result<(), String> {
     Ok(())
 }
 
-/// Extract `scheme://authority` (lowercase scheme & host) from an HTTP(S) URL.
 fn url_origin(url: &str) -> Option<String> {
     let (scheme, rest) = url.split_once("://")?;
     let scheme_lower = scheme.to_ascii_lowercase();
     if !matches!(scheme_lower.as_str(), "http" | "https") {
         return None;
     }
-    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let authority = &rest[..authority_end];
+    let authority = &rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())];
     if authority.is_empty() || authority.contains('@') || authority.chars().any(|c| c.is_whitespace() || c.is_control())
     {
         return None;
@@ -315,109 +279,70 @@ fn url_origin(url: &str) -> Option<String> {
     Some(format!("{scheme_lower}://{}", authority.to_ascii_lowercase()))
 }
 
-/// Returns `true` when `target` is an HTTP(S) URL sharing the exact `scheme://host:port` origin.
 pub fn is_same_origin_url(allowed_origin: &str, target: &str) -> bool {
     url_origin(target).is_some_and(|origin| origin == allowed_origin)
 }
 
-/// Validate that a URL passed to `open_browser_fallback` is a benign HTTP/HTTPS URL
-/// with no whitespace, control characters, quotes, or shell metacharacters.
 pub fn is_safe_external_http_url(url: &str) -> bool {
-    let Some(origin) = url_origin(url) else {
-        return false;
-    };
-    let _ = origin;
-    !url.chars()
-        .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\'' | '<' | '>' | '\\' | '`' | '|'))
+    url_origin(url).is_some()
+        && !url
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\'' | '<' | '>' | '\\' | '`' | '|'))
 }
 
-/// Validate that a URL strictly points under `https://github.com/Aflydream/hide-go/` without path traversal.
 pub fn is_allowed_project_github_url(url: &str) -> bool {
-    if !is_safe_external_http_url(url) {
-        return false;
-    }
-    let Some(origin) = url_origin(url) else {
-        return false;
-    };
-    if origin != "https://github.com" {
+    if !is_safe_external_http_url(url) || url_origin(url).as_deref() != Some("https://github.com") {
         return false;
     }
     let Some((_, rest)) = url.split_once("://") else {
         return false;
     };
-    let path_start = rest.find('/').unwrap_or(rest.len());
-    let path_and_more = &rest[path_start..];
-    let path = path_and_more.split(['?', '#']).next().unwrap_or("");
-    let lower_path = path.to_ascii_lowercase();
-    if !lower_path.starts_with("/aflydream/hide-go/") {
-        return false;
-    }
-    if lower_path.contains("%2e") || lower_path.contains("%2f") || lower_path.contains("%5c") {
-        return false;
-    }
-    !lower_path.split('/').any(|seg| seg == ".." || seg == ".")
+    let path = rest[rest.find('/').unwrap_or(rest.len())..]
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("");
+    let lower = path.to_ascii_lowercase();
+    lower.starts_with("/aflydream/hide-go/")
+        && !["%2e", "%2f", "%5c"].iter().any(|p| lower.contains(p))
+        && !lower.split('/').any(|seg| matches!(seg, ".." | "."))
 }
 
-/// Generate a 128-bit cryptographic random hex nonce for CSP `<script nonce="...">`.
 pub fn generate_csp_nonce() -> String {
     let mut buf = [0u8; 16];
-    #[cfg(windows)]
-    {
-        #[link(name = "bcrypt")]
-        extern "system" {
-            fn BCryptGenRandom(
-                h_algorithm: *mut core::ffi::c_void,
-                pb_buffer: *mut u8,
-                cb_buffer: u32,
-                dw_flags: u32,
-            ) -> i32;
+    let ok = {
+        #[cfg(windows)]
+        {
+            #[link(name = "bcrypt")]
+            extern "system" {
+                fn BCryptGenRandom(h: *mut core::ffi::c_void, p: *mut u8, n: u32, f: u32) -> i32;
+            }
+            unsafe { BCryptGenRandom(std::ptr::null_mut(), buf.as_mut_ptr(), 16, 2) == 0 }
         }
-        const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
-        // SAFETY: `buf` is a valid 16-byte writable buffer and flag requests the system RNG.
-        let status = unsafe {
-            BCryptGenRandom(
-                std::ptr::null_mut(),
-                buf.as_mut_ptr(),
-                buf.len() as u32,
-                BCRYPT_USE_SYSTEM_PREFERRED_RNG,
-            )
-        };
-        if status != 0 {
-            fallback_entropy(&mut buf);
+        #[cfg(unix)]
+        {
+            use std::io::Read;
+            std::fs::File::open("/dev/urandom")
+                .and_then(|mut f| f.read_exact(&mut buf))
+                .is_ok()
         }
-    }
-    #[cfg(unix)]
-    {
-        use std::io::Read;
-        let ok = std::fs::File::open("/dev/urandom")
-            .and_then(|mut f| f.read_exact(&mut buf))
-            .is_ok();
-        if !ok {
-            fallback_entropy(&mut buf);
+        #[cfg(not(any(windows, unix)))]
+        {
+            false
         }
+    };
+    if !ok {
+        use std::collections::hash_map::RandomState;
+        use std::hash::{BuildHasher, Hasher};
+        buf[..8].copy_from_slice(&RandomState::new().build_hasher().finish().to_le_bytes());
+        buf[8..].copy_from_slice(&RandomState::new().build_hasher().finish().to_le_bytes());
     }
-    #[cfg(not(any(windows, unix)))]
-    {
-        fallback_entropy(&mut buf);
-    }
-    let mut out = String::with_capacity(32);
-    for b in buf {
+    buf.iter().fold(String::with_capacity(32), |mut s, b| {
         use std::fmt::Write;
-        let _ = write!(&mut out, "{b:02x}");
-    }
-    out
+        let _ = write!(&mut s, "{b:02x}");
+        s
+    })
 }
 
-fn fallback_entropy(buf: &mut [u8; 16]) {
-    use std::collections::hash_map::RandomState;
-    use std::hash::{BuildHasher, Hasher};
-    let s1 = RandomState::new().build_hasher().finish().to_le_bytes();
-    let s2 = RandomState::new().build_hasher().finish().to_le_bytes();
-    buf[..8].copy_from_slice(&s1);
-    buf[8..].copy_from_slice(&s2);
-}
-
-/// Create a private temporary directory with an unpredictable name (`0700` on Unix).
 pub fn create_private_temp_dir(prefix: &str) -> std::io::Result<PathBuf> {
     let dir = std::env::temp_dir().join(format!("{prefix}-{}", generate_csp_nonce()));
     #[cfg(unix)]
@@ -432,8 +357,6 @@ pub fn create_private_temp_dir(prefix: &str) -> std::io::Result<PathBuf> {
     Ok(dir)
 }
 
-/// Resolve an authoritative Windows System32 executable path via `GetSystemDirectoryW`
-/// to prevent binary/PATH planting from the installer's working or download directory.
 #[cfg(windows)]
 pub fn windows_system_executable(relative: &str) -> PathBuf {
     #[link(name = "kernel32")]
@@ -441,7 +364,6 @@ pub fn windows_system_executable(relative: &str) -> PathBuf {
         fn GetSystemDirectoryW(lp_buffer: *mut u16, u_size: u32) -> u32;
     }
     let mut buf = [0u16; 512];
-    // SAFETY: `buf` is a writable UTF-16 buffer of length `buf.len()`.
     let len = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
     let sys_dir = if len > 0 && len < buf.len() {
         PathBuf::from(String::from_utf16_lossy(&buf[..len]))
@@ -453,32 +375,21 @@ pub fn windows_system_executable(relative: &str) -> PathBuf {
     sys_dir.join(relative)
 }
 
-/// Create a `Command` for a resolved executable path, suppressing console windows on Windows.
 pub fn hidden_command_path(program: &Path) -> Command {
+    let mut cmd = Command::new(program);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let mut cmd = Command::new(program);
-        cmd.creation_flags(CREATE_NO_WINDOW);
-        cmd
+        cmd.creation_flags(0x0800_0000);
     }
-    #[cfg(not(windows))]
-    {
-        Command::new(program)
-    }
+    cmd
 }
 
 fn existing_initial_dir(initial_dir: Option<&Path>) -> Option<PathBuf> {
-    let start = initial_dir?;
-    let trimmed = start.to_string_lossy();
-    if trimmed.trim().is_empty() {
-        return None;
-    }
+    let start = initial_dir.filter(|p| !p.to_string_lossy().trim().is_empty())?;
     start.ancestors().find(|p| p.is_dir()).map(Path::to_path_buf)
 }
 
-/// Open the OS native folder selection dialog synchronously and return the chosen directory.
 pub fn pick_folder(title: &str, initial_dir: Option<&Path>) -> Option<PathBuf> {
     let init = existing_initial_dir(initial_dir);
     #[cfg(windows)]
@@ -493,51 +404,38 @@ pub fn pick_folder(title: &str, initial_dir: Option<&Path>) -> Option<PathBuf> {
             FileOpenDialog, IFileOpenDialog, IShellItem, SHCreateItemFromParsingName, FOS_FORCEFILESYSTEM,
             FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, SIGDN_FILESYSPATH,
         };
-
         let title_owned = title.to_string();
         std::thread::spawn(move || -> Option<PathBuf> {
             struct ComGuard(bool);
             impl Drop for ComGuard {
                 fn drop(&mut self) {
                     if self.0 {
-                        // SAFETY: balanced with a successful `CoInitializeEx` on this dedicated STA thread.
                         unsafe { CoUninitialize() };
                     }
                 }
             }
-
-            // SAFETY: initialize single-threaded apartment COM on a dedicated worker thread.
-            let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
-            let _guard = ComGuard(hr.is_ok());
-
-            // SAFETY: instantiates the native Windows Explorer folder picker dialog.
+            let _guard =
+                ComGuard(unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) }.is_ok());
             let dialog: IFileOpenDialog =
                 unsafe { CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER) }.ok()?;
-            // SAFETY: valid `IFileOpenDialog` COM pointer used strictly within this STA thread.
             unsafe {
-                let mut opts = dialog.GetOptions().ok()?;
-                opts |= FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST;
+                let opts = dialog.GetOptions().ok()? | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST;
                 dialog.SetOptions(opts).ok()?;
-
-                let title_w = HSTRING::from(title_owned.as_str());
-                let _ = dialog.SetTitle(&title_w);
-
+                let _ = dialog.SetTitle(&HSTRING::from(title_owned.as_str()));
                 if let Some(ref dir) = init {
-                    let hdir = HSTRING::from(dir.as_os_str());
-                    if let Ok(folder_item) = SHCreateItemFromParsingName::<_, _, IShellItem>(&hdir, None) {
-                        let _ = dialog.SetFolder(&folder_item);
+                    if let Ok(item) =
+                        SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(dir.as_os_str()), None)
+                    {
+                        let _ = dialog.SetFolder(&item);
                     }
                 }
-
                 if let Err(err) = dialog.Show(None) {
                     if err.code() != ERROR_CANCELLED.to_hresult() {
                         tracing::warn!("native folder dialog failed: {err}");
                     }
                     return None;
                 }
-
-                let item = dialog.GetResult().ok()?;
-                let pwstr = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+                let pwstr = dialog.GetResult().ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
                 let path = pwstr.to_string().ok().filter(|s| !s.is_empty()).map(PathBuf::from);
                 CoTaskMemFree(Some(pwstr.0 as *const _));
                 path
@@ -559,11 +457,11 @@ pub fn pick_folder(title: &str, initial_dir: Option<&Path>) -> Option<PathBuf> {
         }
         script.push(')');
         let out = Command::new("/usr/bin/osascript").args(["-e", &script]).output().ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        let chosen = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        (!chosen.is_empty()).then(|| PathBuf::from(chosen))
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
     }
     #[cfg(all(not(windows), not(target_os = "macos")))]
     {
@@ -573,31 +471,29 @@ pub fn pick_folder(title: &str, initial_dir: Option<&Path>) -> Option<PathBuf> {
             zenity.arg(format!("--filename={}/", dir.to_string_lossy().trim_end_matches('/')));
         }
         if let Ok(out) = zenity.output() {
-            if out.status.success() {
-                let chosen = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                if !chosen.is_empty() {
-                    return Some(PathBuf::from(chosen));
-                }
-            }
-            return None;
+            return out
+                .status
+                .success()
+                .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from);
         }
         let start = init
             .as_ref()
             .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_else(|| ".".to_string());
+            .unwrap_or_else(|| ".".into());
         let out = Command::new("kdialog")
             .args(["--getexistingdirectory", "--", &start])
             .output()
             .ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        let chosen = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        (!chosen.is_empty()).then(|| PathBuf::from(chosen))
+        out.status
+            .success()
+            .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
     }
 }
 
-/// Fallback launcher for headless/browser-only setups when a native WebView is unavailable.
 pub fn open_browser_fallback(url: &str) {
     if !is_safe_external_http_url(url) {
         tracing::warn!("blocked unsafe external URL in open_browser_fallback");
@@ -605,8 +501,7 @@ pub fn open_browser_fallback(url: &str) {
     }
     #[cfg(windows)]
     {
-        let rundll = windows_system_executable("rundll32.exe");
-        let _ = hidden_command_path(&rundll)
+        let _ = hidden_command_path(&windows_system_executable("rundll32.exe"))
             .args(["url.dll,FileProtocolHandler", url])
             .spawn();
     }
@@ -620,8 +515,6 @@ pub fn open_browser_fallback(url: &str) {
     }
 }
 
-/// Returns `true` when `name` is a Hide-Go runtime binary (desktop console or background daemon),
-/// explicitly excluding installers/uninstallers so Setup never terminates itself.
 pub fn is_hide_go_runtime_process_name(name: &str) -> bool {
     let trimmed = name.trim_end_matches(['/', '\\']);
     let base = trimmed
@@ -630,21 +523,18 @@ pub fn is_hide_go_runtime_process_name(name: &str) -> bool {
         .unwrap_or(trimmed)
         .to_ascii_lowercase();
     let stem = base.strip_suffix(".exe").unwrap_or(&base);
-    stem == "hide-go-desktop"
-        || stem.starts_with("hide-go-desktop-")
-        || stem == "hide_go_desktop"
-        || stem == "hide-go-daemon"
+    matches!(
+        stem,
+        "hide-go-desktop" | "hide_go_desktop" | "hide-go-daemon" | "hide_go_daemon"
+    ) || stem.starts_with("hide-go-desktop-")
         || stem.starts_with("hide-go-daemon-")
-        || stem == "hide_go_daemon"
 }
 
-/// Terminate all other running Hide-Go desktop/daemon processes (excluding the current PID)
-/// and wait briefly for OS handles and sockets to close. Returns how many processes were signaled.
 pub fn terminate_other_hide_go_processes() -> usize {
     let self_pid = std::process::id();
     #[cfg(windows)]
     {
-        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM};
         use windows_sys::Win32::System::Diagnostics::ToolHelp::{
             CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
         };
@@ -652,46 +542,30 @@ pub fn terminate_other_hide_go_processes() -> usize {
             OpenProcess, QueryFullProcessImageNameW, TerminateProcess, WaitForSingleObject,
             PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE,
         };
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            EnumWindows, GetWindowThreadProcessId, PostMessageW, WM_CLOSE,
+        };
 
-        fn verify_handle_is_hide_go_runtime(handle: HANDLE) -> bool {
-            let mut buf = [0u16; 1024];
-            let mut len = buf.len() as u32;
-            // SAFETY: `handle` is an open process handle with `PROCESS_QUERY_LIMITED_INFORMATION`
-            // and `buf` is writable for `len` UTF-16 code units.
-            let ok = unsafe { QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len) };
-            if ok == 0 || len == 0 {
+        fn verify_handle(handle: HANDLE) -> bool {
+            let (mut buf, mut len) = ([0u16; 1024], 1024u32);
+            if unsafe { QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len) } == 0 || len == 0 {
                 return false;
             }
             let full = String::from_utf16_lossy(&buf[..len as usize]);
-            let file_name = Path::new(&full)
+            let name = Path::new(&full)
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or(full);
-            is_hide_go_runtime_process_name(&file_name)
+            is_hide_go_runtime_process_name(&name)
         }
 
-        // SAFETY: `TH32CS_SNAPPROCESS` with pid 0 takes a read-only snapshot of active Win32 processes.
         let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
         if snapshot == INVALID_HANDLE_VALUE {
             return 0;
         }
-
-        // Keep verified process handles open across WM_CLOSE -> wait -> TerminateProcess so PID reuse cannot hit another process.
         let mut targets: Vec<(u32, HANDLE)> = Vec::new();
-        let mut entry = PROCESSENTRY32W {
-            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
-            cntUsage: 0,
-            th32ProcessID: 0,
-            th32DefaultHeapID: 0,
-            th32ModuleID: 0,
-            cntThreads: 0,
-            th32ParentProcessID: 0,
-            pcPriClassBase: 0,
-            dwFlags: 0,
-            szExeFile: [0; 260],
-        };
-
-        // SAFETY: `entry.dwSize` is initialized before calling `Process32FirstW`/`Process32NextW`.
+        let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
         unsafe {
             if Process32FirstW(snapshot, &mut entry) != 0 {
                 loop {
@@ -702,18 +576,17 @@ pub fn terminate_other_hide_go_processes() -> usize {
                             .iter()
                             .position(|&c| c == 0)
                             .unwrap_or(entry.szExeFile.len());
-                        let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
-                        if is_hide_go_runtime_process_name(&name) {
-                            let handle = OpenProcess(
+                        if is_hide_go_runtime_process_name(&String::from_utf16_lossy(&entry.szExeFile[..len])) {
+                            let h = OpenProcess(
                                 PROCESS_TERMINATE | PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
                                 0,
                                 pid,
                             );
-                            if !handle.is_null() {
-                                if verify_handle_is_hide_go_runtime(handle) {
-                                    targets.push((pid, handle));
+                            if !h.is_null() {
+                                if verify_handle(h) {
+                                    targets.push((pid, h));
                                 } else {
-                                    CloseHandle(handle);
+                                    CloseHandle(h);
                                 }
                             }
                         }
@@ -726,14 +599,8 @@ pub fn terminate_other_hide_go_processes() -> usize {
             CloseHandle(snapshot);
         }
 
-        let pids: Vec<u32> = targets.iter().map(|(pid, _)| *pid).collect();
-        // Graceful close attempt first: post WM_CLOSE to any top-level window belonging to target PIDs.
+        let pids: Vec<u32> = targets.iter().map(|(p, _)| *p).collect();
         if !pids.is_empty() {
-            use windows_sys::Win32::Foundation::{HWND, LPARAM};
-            use windows_sys::Win32::UI::WindowsAndMessaging::{
-                EnumWindows, GetWindowThreadProcessId, PostMessageW, WM_CLOSE,
-            };
-
             struct CloseTargets<'a> {
                 pids: &'a [u32],
                 signaled: bool,
@@ -752,36 +619,31 @@ pub fn terminate_other_hide_go_processes() -> usize {
                 pids: &pids,
                 signaled: false,
             };
-            // SAFETY: `close_state` outlives the synchronous `EnumWindows` callback.
             unsafe {
                 EnumWindows(Some(enum_proc), (&mut close_state as *mut CloseTargets<'_>) as LPARAM);
             }
             if close_state.signaled {
                 let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1200);
-                for &(_, handle) in &targets {
+                for &(_, h) in &targets {
                     let rem = deadline
                         .saturating_duration_since(std::time::Instant::now())
                         .as_millis() as u32;
-                    // SAFETY: `handle` is a verified open process handle with `PROCESS_SYNCHRONIZE`.
                     unsafe {
-                        WaitForSingleObject(handle, rem);
+                        WaitForSingleObject(h, rem);
                     }
                 }
             }
         }
-
         let mut killed = 0;
-        for (_, handle) in targets {
-            // SAFETY: `handle` was verified as a Hide-Go runtime process and held open since discovery.
+        for (_, h) in targets {
             unsafe {
-                let already_exited = WaitForSingleObject(handle, 0) == 0;
-                if already_exited {
+                if WaitForSingleObject(h, 0) == 0 {
                     killed += 1;
-                } else if TerminateProcess(handle, 0) != 0 {
-                    WaitForSingleObject(handle, 2000);
+                } else if TerminateProcess(h, 0) != 0 {
+                    WaitForSingleObject(h, 2000);
                     killed += 1;
                 }
-                CloseHandle(handle);
+                CloseHandle(h);
             }
         }
         killed
@@ -801,40 +663,30 @@ pub fn terminate_other_hide_go_processes() -> usize {
         let Ok(out) = Command::new(ps_bin).args(["-eo", "pid=,comm="]).output() else {
             return 0;
         };
-        let stdout = String::from_utf8_lossy(&out.stdout);
-        let mut pids = Vec::new();
-        for line in stdout.lines() {
-            let Some((pid, comm)) = parse_ps_entry(line) else {
-                continue;
-            };
-            if pid != self_pid && is_hide_go_runtime_process_name(comm) {
-                pids.push(pid.to_string());
-            }
-        }
+        let pids: Vec<String> = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(parse_ps_entry)
+            .filter(|&(pid, comm)| pid != self_pid && is_hide_go_runtime_process_name(comm))
+            .map(|(pid, _)| pid.to_string())
+            .collect();
         for pid in &pids {
             let _ = Command::new(kill_bin).args(["-TERM", pid]).status();
         }
         if !pids.is_empty() {
+            let alive = |p: &str| {
+                Command::new(kill_bin)
+                    .args(["-0", p])
+                    .status()
+                    .is_ok_and(|s| s.success())
+            };
             for _ in 0..10 {
                 std::thread::sleep(std::time::Duration::from_millis(100));
-                let any_alive = pids.iter().any(|pid| {
-                    Command::new(kill_bin)
-                        .args(["-0", pid])
-                        .status()
-                        .is_ok_and(|s| s.success())
-                });
-                if !any_alive {
+                if !pids.iter().any(|p| alive(p)) {
                     break;
                 }
             }
-            for pid in &pids {
-                if Command::new(kill_bin)
-                    .args(["-0", pid])
-                    .status()
-                    .is_ok_and(|s| s.success())
-                {
-                    let _ = Command::new(kill_bin).args(["-KILL", pid]).status();
-                }
+            for pid in pids.iter().filter(|p| alive(p)) {
+                let _ = Command::new(kill_bin).args(["-KILL", pid]).status();
             }
         }
         pids.len()
@@ -848,32 +700,30 @@ pub fn terminate_other_hide_go_processes() -> usize {
 
 #[cfg(any(unix, test))]
 fn parse_ps_entry(line: &str) -> Option<(u32, &str)> {
-    let trimmed = line.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let (pid_str, rest) = trimmed.split_once(char::is_whitespace)?;
-    let pid = pid_str.parse::<u32>().ok()?;
+    let (pid_str, rest) = line.trim().split_once(char::is_whitespace)?;
     let comm = rest.trim();
-    (!comm.is_empty()).then_some((pid, comm))
+    (!comm.is_empty())
+        .then(|| pid_str.parse::<u32>().ok().map(|p| (p, comm)))
+        .flatten()
 }
 
-/// Show a native OS error dialog so GUI apps without a console never fail silently.
 pub fn show_error_dialog(title: &str, message: &str) {
     #[cfg(windows)]
     {
-        use std::ffi::OsStr;
         use std::os::windows::ffi::OsStrExt;
         use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK, MB_TOPMOST};
-
-        let mut wide_title: Vec<u16> = OsStr::new(title).encode_wide().chain(Some(0)).collect();
-        let mut wide_msg: Vec<u16> = OsStr::new(message).encode_wide().chain(Some(0)).collect();
-        // SAFETY: Both pointers reference null-terminated UTF-16 buffers valid for the duration of the synchronous call.
+        let to_w = |s: &str| {
+            std::ffi::OsStr::new(s)
+                .encode_wide()
+                .chain(Some(0))
+                .collect::<Vec<u16>>()
+        };
+        let (mut wt, mut wm) = (to_w(title), to_w(message));
         unsafe {
             MessageBoxW(
                 std::ptr::null_mut(),
-                wide_msg.as_mut_ptr(),
-                wide_title.as_mut_ptr(),
+                wm.as_mut_ptr(),
+                wt.as_mut_ptr(),
                 MB_OK | MB_ICONERROR | MB_TOPMOST,
             );
         }
@@ -884,13 +734,9 @@ pub fn show_error_dialog(title: &str, message: &str) {
     }
 }
 
-/// Normalize a system locale identifier (BCP-47 / POSIX) to a supported UI locale (`"zh-CN"` or `"en"`).
 pub fn normalize_locale_tag(raw: &str) -> &'static str {
-    let trimmed = raw.trim();
-    if trimmed.len() >= 2
-        && trimmed.as_bytes()[..2].eq_ignore_ascii_case(b"zh")
-        && trimmed.as_bytes().get(2).is_none_or(|b| !b.is_ascii_alphanumeric())
-    {
+    let b = raw.trim().as_bytes();
+    if b.len() >= 2 && b[..2].eq_ignore_ascii_case(b"zh") && b.get(2).is_none_or(|c| !c.is_ascii_alphanumeric()) {
         "zh-CN"
     } else {
         "en"
@@ -899,9 +745,7 @@ pub fn normalize_locale_tag(raw: &str) -> &'static str {
 
 fn env_locale_candidate() -> Option<String> {
     for key in ["HIDE_GO_LANG", "LC_ALL", "LC_MESSAGES", "LANGUAGE", "LANG"] {
-        let Ok(raw) = std::env::var(key) else {
-            continue;
-        };
+        let Ok(raw) = std::env::var(key) else { continue };
         let parts: Vec<&str> = if key == "LANGUAGE" {
             raw.split(':').collect()
         } else {
@@ -909,20 +753,15 @@ fn env_locale_candidate() -> Option<String> {
         };
         for part in parts {
             let cleaned = part.trim();
-            if cleaned.is_empty() {
-                continue;
-            }
             let base = cleaned.split(['.', '@']).next().unwrap_or(cleaned).trim();
-            if base.eq_ignore_ascii_case("C") || base.eq_ignore_ascii_case("POSIX") {
-                continue;
+            if !cleaned.is_empty() && !base.eq_ignore_ascii_case("C") && !base.eq_ignore_ascii_case("POSIX") {
+                return Some(cleaned.to_string());
             }
-            return Some(cleaned.to_string());
         }
     }
     None
 }
 
-/// Detect the OS UI language (`"zh-CN"` for Chinese locales, `"en"` otherwise).
 pub fn detect_system_locale() -> &'static str {
     if let Some(candidate) = env_locale_candidate() {
         return normalize_locale_tag(&candidate);
@@ -933,9 +772,7 @@ pub fn detect_system_locale() -> &'static str {
         extern "system" {
             fn GetUserDefaultUILanguage() -> u16;
         }
-        // SAFETY: `GetUserDefaultUILanguage` takes no parameters and returns a LANGID scalar.
-        let lang_id = unsafe { GetUserDefaultUILanguage() };
-        if (lang_id & 0x03ff) == 0x04 {
+        if (unsafe { GetUserDefaultUILanguage() } & 0x03ff) == 0x04 {
             "zh-CN"
         } else {
             "en"
@@ -943,17 +780,16 @@ pub fn detect_system_locale() -> &'static str {
     }
     #[cfg(target_os = "macos")]
     {
-        if let Some(output) = Command::new("/usr/bin/defaults")
+        if let Some(out) = Command::new("/usr/bin/defaults")
             .args(["read", "-g", "AppleLanguages"])
             .output()
             .ok()
             .filter(|o| o.status.success())
         {
-            let text = String::from_utf8_lossy(&output.stdout);
-            for line in text.lines() {
-                let trimmed = line.trim().trim_matches(['(', ')', ',', '"', '\'']);
-                if !trimmed.is_empty() {
-                    return normalize_locale_tag(trimmed);
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                let t = line.trim().trim_matches(['(', ')', ',', '"', '\'']);
+                if !t.is_empty() {
+                    return normalize_locale_tag(t);
                 }
             }
         }
@@ -975,7 +811,6 @@ mod ffi {
         let slice = if len == 0 {
             &[]
         } else {
-            // SAFETY: Caller guarantees `ptr` points to `len` readable bytes for this synchronous FFI call.
             std::slice::from_raw_parts(ptr, len)
         };
         std::str::from_utf8(slice).ok()
@@ -989,22 +824,25 @@ mod ffi {
         while end > 0 && !text.is_char_boundary(end) {
             end -= 1;
         }
-        // SAFETY: Caller guarantees `dst` is writable for `cap` bytes and `end <= cap`.
         std::ptr::copy_nonoverlapping(text.as_ptr(), dst, end);
         end
     }
 
+    unsafe fn write_c_err(dst: *mut u8, cap: usize, msg: &str) -> i32 {
+        if !dst.is_null() && cap > 0 {
+            let n = write_utf8(dst, cap.saturating_sub(1), msg);
+            *dst.add(n) = 0;
+        }
+        1
+    }
+
     #[no_mangle]
     pub extern "C" fn hide_chrome_can_open_gui() -> u8 {
-        match std::panic::catch_unwind(can_open_gui) {
-            Ok(true) => 1,
-            _ => 0,
-        }
+        u8::from(std::panic::catch_unwind(can_open_gui).unwrap_or(false))
     }
 
     /// # Safety
-    /// `opts_ptr` must be valid for `opts_len` bytes of JSON-serialized `NativeWindowOptions`.
-    /// When `err_cap > 0`, `err_ptr` must be writable for `err_cap` bytes.
+    /// `opts_ptr` must be valid for `opts_len` UTF-8 JSON bytes; `err_ptr` writable for `err_cap` bytes.
     #[no_mangle]
     pub unsafe extern "C" fn hide_chrome_run_frameless_window(
         opts_ptr: *const u8,
@@ -1012,35 +850,20 @@ mod ffi {
         err_ptr: *mut u8,
         err_cap: usize,
     ) -> i32 {
-        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let Some(json) = (unsafe { str_from_raw(opts_ptr, opts_len) }) else {
-                return Err("invalid window options buffer".to_string());
-            };
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let json = unsafe { str_from_raw(opts_ptr, opts_len) }.ok_or("invalid window options buffer")?;
             let opts: NativeWindowOptions =
                 serde_json::from_str(json).map_err(|e| format!("invalid window options JSON: {e}"))?;
             run_frameless_window(opts)
-        }));
-        match res {
+        })) {
             Ok(Ok(())) => 0,
-            Ok(Err(msg)) => {
-                if !err_ptr.is_null() && err_cap > 0 {
-                    let written = write_utf8(err_ptr, err_cap.saturating_sub(1), &msg);
-                    *err_ptr.add(written) = 0;
-                }
-                1
-            }
-            Err(_) => {
-                if !err_ptr.is_null() && err_cap > 0 {
-                    let written = write_utf8(err_ptr, err_cap.saturating_sub(1), "hide_chrome panicked");
-                    *err_ptr.add(written) = 0;
-                }
-                1
-            }
+            Ok(Err(msg)) => write_c_err(err_ptr, err_cap, &msg),
+            Err(_) => write_c_err(err_ptr, err_cap, "hide_chrome panicked"),
         }
     }
 
     /// # Safety
-    /// `title_ptr` and `body_ptr` must be valid for `title_len` and `body_len` UTF-8 bytes respectively.
+    /// `title_ptr`/`title_len` and `body_ptr`/`body_len` must be valid UTF-8 byte slices.
     #[no_mangle]
     pub unsafe extern "C" fn hide_chrome_show_error_dialog(
         title_ptr: *const u8,
@@ -1049,15 +872,15 @@ mod ffi {
         body_len: usize,
     ) {
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let title = unsafe { str_from_raw(title_ptr, title_len) }.unwrap_or("Hide-Go");
-            let body = unsafe { str_from_raw(body_ptr, body_len) }.unwrap_or("Unknown error");
-            show_error_dialog(title, body);
+            show_error_dialog(
+                unsafe { str_from_raw(title_ptr, title_len) }.unwrap_or("Hide-Go"),
+                unsafe { str_from_raw(body_ptr, body_len) }.unwrap_or("Unknown error"),
+            );
         }));
     }
 
     /// # Safety
-    /// `title_ptr`/`title_len` and `init_ptr`/`init_len` must be readable UTF-8 buffers; when
-    /// `out_cap > 0`, `out_ptr` must be writable for `out_cap` bytes.
+    /// Input slices must be valid UTF-8; `out_ptr` must be writable for `out_cap` bytes.
     #[no_mangle]
     pub unsafe extern "C" fn hide_chrome_pick_folder(
         title_ptr: *const u8,
@@ -1089,13 +912,14 @@ mod ffi {
     }
 
     /// # Safety
-    /// When `out_cap > 0`, `out_ptr` must be writable for `out_cap` bytes.
+    /// `out_ptr` must be writable for `out_cap` bytes.
     #[no_mangle]
     pub unsafe extern "C" fn hide_chrome_detect_system_locale(out_ptr: *mut u8, out_cap: usize) -> usize {
-        match std::panic::catch_unwind(detect_system_locale) {
-            Ok(loc) => write_utf8(out_ptr, out_cap, loc),
-            Err(_) => write_utf8(out_ptr, out_cap, "en"),
-        }
+        write_utf8(
+            out_ptr,
+            out_cap,
+            std::panic::catch_unwind(detect_system_locale).unwrap_or("en"),
+        )
     }
 
     #[no_mangle]
@@ -1106,22 +930,23 @@ mod ffi {
 
 #[cfg(test)]
 mod tests {
-    use super::{existing_initial_dir, is_hide_go_runtime_process_name, normalize_locale_tag, parse_ps_entry};
-    use std::path::Path;
+    use super::*;
 
     #[test]
     fn runtime_process_matcher_includes_desktop_and_daemon_only() {
-        assert!(is_hide_go_runtime_process_name("hide-go-desktop.exe"));
-        assert!(is_hide_go_runtime_process_name("Hide-Go-Desktop-Windows-x64.exe"));
-        assert!(is_hide_go_runtime_process_name("hide-go-daemon.exe"));
-        assert!(is_hide_go_runtime_process_name("hide-go-daemon"));
-        assert!(is_hide_go_runtime_process_name(r"E:\app\hide-go-desktop.exe"));
-        assert!(is_hide_go_runtime_process_name("/opt/hide-go/hide-go-desktop"));
-
-        assert!(!is_hide_go_runtime_process_name("hide-go-setup.exe"));
-        assert!(!is_hide_go_runtime_process_name("hide-go-uninstall.exe"));
-        assert!(!is_hide_go_runtime_process_name("msedge.exe"));
-        assert!(!is_hide_go_runtime_process_name("chrome.exe"));
+        for ok in [
+            "hide-go-desktop.exe",
+            "Hide-Go-Desktop-Windows-x64.exe",
+            "hide-go-daemon.exe",
+            "hide-go-daemon",
+            r"E:\app\hide-go-desktop.exe",
+            "/opt/hide-go/hide-go-desktop",
+        ] {
+            assert!(is_hide_go_runtime_process_name(ok), "{ok}");
+        }
+        for bad in ["hide-go-setup.exe", "hide-go-uninstall.exe", "msedge.exe", "chrome.exe"] {
+            assert!(!is_hide_go_runtime_process_name(bad), "{bad}");
+        }
     }
 
     #[test]
@@ -1138,39 +963,41 @@ mod tests {
     #[test]
     fn existing_initial_dir_walks_up_to_nearest_existing_ancestor() {
         let tmp = std::env::temp_dir();
-        let non_existent = tmp.join("hide-go-nonexistent-subdir-xyz").join("nested");
-        assert_eq!(existing_initial_dir(Some(&non_existent)), Some(tmp));
+        assert_eq!(
+            existing_initial_dir(Some(&tmp.join("hide-go-nonexistent-subdir-xyz/nested"))),
+            Some(tmp)
+        );
         assert_eq!(existing_initial_dir(Some(Path::new("   "))), None);
         assert_eq!(existing_initial_dir(None), None);
     }
 
     #[test]
     fn webview_navigation_and_external_url_checks_enforce_strict_origin_and_scheme() {
-        use super::{
-            create_private_temp_dir, generate_csp_nonce, is_safe_external_http_url, is_same_origin_url, url_origin,
-        };
-
         let allowed = url_origin("http://127.0.0.1:18787/").unwrap();
         assert!(is_same_origin_url(&allowed, "http://127.0.0.1:18787/"));
         assert!(is_same_origin_url(&allowed, "http://127.0.0.1:18787/#/traffic?id=1"));
-        assert!(!is_same_origin_url(&allowed, "http://127.0.0.1:18787.evil.example/"));
-        assert!(!is_same_origin_url(&allowed, "http://127.0.0.1:18788/"));
-        assert!(!is_same_origin_url(&allowed, "file:///C:/Windows/win.ini"));
-        assert!(!is_same_origin_url(&allowed, "javascript:alert(1)"));
-
-        assert!(is_safe_external_http_url("http://127.0.0.1:18787/"));
-        assert!(is_safe_external_http_url("https://example.com/docs?x=1"));
-        assert!(!is_safe_external_http_url("file:///C:/Windows/system32/calc.exe"));
-        assert!(!is_safe_external_http_url("javascript:alert(1)"));
-        assert!(!is_safe_external_http_url("http://127.0.0.1:18787/ a"));
-        assert!(!is_safe_external_http_url("http://user@127.0.0.1:18787/"));
-
-        let n1 = generate_csp_nonce();
-        let n2 = generate_csp_nonce();
-        assert_eq!(n1.len(), 32);
-        assert_ne!(n1, n2);
-        assert!(n1.chars().all(|c| c.is_ascii_hexdigit()));
-
+        for bad in [
+            "http://127.0.0.1:18787.evil.example/",
+            "http://127.0.0.1:18788/",
+            "file:///C:/Windows/win.ini",
+            "javascript:alert(1)",
+        ] {
+            assert!(!is_same_origin_url(&allowed, bad), "{bad}");
+        }
+        assert!(
+            is_safe_external_http_url("http://127.0.0.1:18787/")
+                && is_safe_external_http_url("https://example.com/docs?x=1")
+        );
+        for bad in [
+            "file:///C:/Windows/system32/calc.exe",
+            "javascript:alert(1)",
+            "http://127.0.0.1:18787/ a",
+            "http://user@127.0.0.1:18787/",
+        ] {
+            assert!(!is_safe_external_http_url(bad), "{bad}");
+        }
+        let (n1, n2) = (generate_csp_nonce(), generate_csp_nonce());
+        assert!(n1.len() == 32 && n1 != n2 && n1.chars().all(|c| c.is_ascii_hexdigit()));
         let dir = create_private_temp_dir("hide-chrome-test").unwrap();
         assert!(dir.is_dir());
         let _ = std::fs::remove_dir_all(&dir);
@@ -1178,18 +1005,16 @@ mod tests {
 
     #[test]
     fn normalize_locale_tag_maps_chinese_variants_and_falls_back_to_en() {
-        assert_eq!(normalize_locale_tag("zh-CN"), "zh-CN");
-        assert_eq!(normalize_locale_tag("zh_TW.UTF-8"), "zh-CN");
-        assert_eq!(normalize_locale_tag("zh-Hans"), "zh-CN");
-        assert_eq!(normalize_locale_tag("ZH"), "zh-CN");
-        assert_eq!(normalize_locale_tag("en-US"), "en");
-        assert_eq!(normalize_locale_tag("ja-JP"), "en");
-        assert_eq!(normalize_locale_tag("C"), "en");
-        assert_eq!(normalize_locale_tag(""), "en");
+        for zh in ["zh-CN", "zh_TW.UTF-8", "zh-Hans", "ZH"] {
+            assert_eq!(normalize_locale_tag(zh), "zh-CN");
+        }
+        for en in ["en-US", "ja-JP", "C", ""] {
+            assert_eq!(normalize_locale_tag(en), "en");
+        }
     }
 
     #[test]
     fn embedded_app_icon_decodes_to_valid_window_icon() {
-        assert!(super::load_default_window_icon().is_some());
+        assert!(load_default_window_icon().is_some());
     }
 }
