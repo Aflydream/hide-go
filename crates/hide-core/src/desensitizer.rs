@@ -7,10 +7,15 @@ use crate::scanner::{
     is_sensitive_secret_key, resolve_overlaps, scan_spans_with_scanner, source_span, CompiledScanner, Span,
 };
 use crate::vault::{
-    is_bare_ident_token, is_word_char, mask_preview, reserialize_like, Matcher, PrivacyVault, MAX_JSON_DEPTH,
+    has_pct_escape, is_bare_ident_token, is_secret_category, is_word_char, make_pct_secret, mask_preview,
+    next_char_boundary, overlaps_sorted_range, pct_boundary_ok, reserialize_like, BoundaryFlags, Matcher, PrivacyVault,
+    MAX_JSON_DEPTH,
 };
+use once_cell::sync::Lazy;
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::borrow::Cow;
 use std::sync::Arc;
 
 pub struct DesensitizeResult {
@@ -31,47 +36,294 @@ const FIRST_NAMES: &[&str] = &[
 ];
 const MAIL_DOMAINS: &[&str] = &["mail", "work", "dev", "team", "box", "org"];
 
+struct SessionSecret {
+    raw: String,
+    token: String,
+    flags: BoundaryFlags,
+    pct_lower: Option<(String, bool)>,
+}
+
 struct DesensitizeCtx<'a> {
     raw_payload: &'a str,
+    raw_pair_bits: Option<Box<[u64; 1024]>>,
     config: &'a HideConfig,
     scanner: &'a CompiledScanner,
     vault: &'a PrivacyVault,
     scope: Option<&'a str>,
-    matcher: Option<Arc<Matcher>>,
+    initial_matcher: Option<Arc<Matcher>>,
+    /// Secrets newly inserted during this request, remasked incrementally via `memmem` without rebuilding automatons.
+    session_new_secrets: Vec<SessionSecret>,
     findings: &'a mut Vec<LeakFinding>,
+    finding_index: FxHashMap<String, usize>,
     mutated: bool,
 }
 
 impl<'a> DesensitizeCtx<'a> {
-    fn current_matcher(&mut self) -> Arc<Matcher> {
-        if let Some(m) = &self.matcher {
-            return m.clone();
+    fn new(
+        raw_payload: &'a str,
+        config: &'a HideConfig,
+        scanner: &'a CompiledScanner,
+        vault: &'a PrivacyVault,
+        scope: Option<&'a str>,
+        findings: &'a mut Vec<LeakFinding>,
+    ) -> Self {
+        Self {
+            raw_payload,
+            raw_pair_bits: None,
+            config,
+            scanner,
+            vault,
+            scope,
+            initial_matcher: None,
+            session_new_secrets: Vec::new(),
+            findings,
+            finding_index: FxHashMap::default(),
+            mutated: false,
         }
-        let fresh = self.vault.matcher_for_scope(self.scope);
-        self.matcher = Some(fresh.clone());
-        fresh
     }
 
-    fn invalidate_matcher(&mut self) {
-        self.matcher = None;
+    #[inline]
+    fn ensure_raw_pair_bits(&mut self) -> Option<&[u64; 1024]> {
+        if self.raw_payload.len() < 1024 {
+            return None;
+        }
+        Some(self.raw_pair_bits.get_or_insert_with(|| {
+            let mut bits = Box::new([0u64; 1024]);
+            for w in self.raw_payload.as_bytes().windows(2) {
+                let k = u16::from_le_bytes([w[0], w[1]]) as usize;
+                bits[k >> 6] |= 1u64 << (k & 63);
+            }
+            bits
+        }))
     }
+
+    #[inline]
+    fn initial_matcher(&mut self) -> Arc<Matcher> {
+        self.initial_matcher
+            .get_or_insert_with(|| self.vault.matcher_for_scope(self.scope))
+            .clone()
+    }
+
+    fn note_session_secret(&mut self, raw: &str, token: &str) {
+        if raw.len() >= 6
+            && !matches!(raw, "true" | "false" | "null")
+            && !self.session_new_secrets.iter().any(|s| s.raw == raw)
+        {
+            self.session_new_secrets.push(SessionSecret {
+                raw: raw.to_string(),
+                token: token.to_string(),
+                flags: BoundaryFlags::of(raw),
+                pct_lower: make_pct_secret(raw).map(|(p, e)| (p.to_ascii_lowercase(), e)),
+            });
+        }
+    }
+
+    fn record_finding(
+        &mut self,
+        kind: FindingKind,
+        label: &str,
+        raw_val: &str,
+        replacement_token: &str,
+        severity: &str,
+        occurrences: usize,
+    ) {
+        if let Some(&pos) = self.finding_index.get(replacement_token) {
+            self.findings[pos].count += occurrences;
+        } else {
+            self.finding_index
+                .insert(replacement_token.to_string(), self.findings.len());
+            self.findings.push(LeakFinding {
+                kind,
+                label: label.to_string(),
+                original_preview: mask_preview(raw_val),
+                replacement_token: replacement_token.to_string(),
+                severity: severity.to_string(),
+                count: occurrences,
+            });
+        }
+    }
+}
+
+/// Reusable multi-field desensitization session (e.g. across Protobuf string fields) that shares one
+/// `CompiledScanner`, one initial `Matcher`, and incremental session secrets with zero mid-request rebuilds.
+pub(crate) struct DesensitizeSession<'a> {
+    config: &'a HideConfig,
+    scanner: Arc<CompiledScanner>,
+    vault: &'a PrivacyVault,
+    scope: Option<&'a str>,
+    initial_matcher: Option<Arc<Matcher>>,
+    session_new_secrets: Vec<SessionSecret>,
+}
+
+impl<'a> DesensitizeSession<'a> {
+    pub(crate) fn new(config: &'a HideConfig, vault: &'a PrivacyVault, scope: Option<&'a str>) -> Self {
+        Self {
+            config,
+            scanner: CompiledScanner::for_config(config),
+            vault,
+            scope,
+            initial_matcher: None,
+            session_new_secrets: Vec::new(),
+        }
+    }
+
+    pub(crate) fn process_text(&mut self, text: &str) -> (String, Vec<LeakFinding>) {
+        let trimmed = text.trim();
+        let mut findings = Vec::new();
+        let mut dctx = DesensitizeCtx {
+            raw_payload: text,
+            raw_pair_bits: None,
+            config: self.config,
+            scanner: &self.scanner,
+            vault: self.vault,
+            scope: self.scope,
+            initial_matcher: self.initial_matcher.take(),
+            session_new_secrets: std::mem::take(&mut self.session_new_secrets),
+            findings: &mut findings,
+            finding_index: FxHashMap::default(),
+            mutated: false,
+        };
+        let out = if trimmed.starts_with(['{', '[', '"']) {
+            if let Ok(mut json_val) = serde_json::from_str::<Value>(trimmed) {
+                SemanticDesensitizer::desensitize_json_value_depth(&mut json_val, &mut dctx, 0, false);
+                if dctx.mutated || !dctx.findings.is_empty() {
+                    reserialize_like(trimmed, &json_val)
+                } else {
+                    text.to_string()
+                }
+            } else {
+                SemanticDesensitizer::desensitize_text_ctx(text, &mut dctx).into_owned()
+            }
+        } else {
+            SemanticDesensitizer::desensitize_text_ctx(text, &mut dctx).into_owned()
+        };
+        self.initial_matcher = dctx.initial_matcher;
+        self.session_new_secrets = dctx.session_new_secrets;
+        (out, findings)
+    }
+}
+
+struct LazyRanges<'a> {
+    provided: Option<&'a [(usize, usize)]>,
+    computed: Option<Vec<(usize, usize)>>,
+    matcher: &'a Matcher,
+}
+
+impl<'a> LazyRanges<'a> {
+    fn get(&mut self, text: &str) -> &[(usize, usize)] {
+        self.provided
+            .unwrap_or_else(|| self.computed.get_or_insert_with(|| self.matcher.token_ranges(text)))
+    }
+
+    fn invalidate(&mut self) {
+        self.provided = None;
+        self.computed = None;
+    }
+}
+
+fn replace_session_matches(
+    cur: &str,
+    hay: &[u8],
+    needle: &[u8],
+    tok: &str,
+    ranges_ctx: &mut LazyRanges<'_>,
+    ok_fn: impl Fn(&str, usize, usize) -> bool,
+) -> Option<(String, usize)> {
+    if needle.len() > hay.len() || memchr::memmem::find(hay, needle).is_none() {
+        return None;
+    }
+    let ranges = ranges_ctx.get(cur);
+    let (mut out, mut pos, mut copied, mut hits) = (String::new(), 0usize, 0usize, 0usize);
+    while let Some(rel) = memchr::memmem::find(&hay[pos..], needle) {
+        let (cand, end) = (pos + rel, pos + rel + needle.len());
+        if !overlaps_sorted_range(ranges, cand, end) && ok_fn(cur, cand, end) {
+            if out.is_empty() {
+                out.reserve(cur.len());
+            }
+            out.push_str(&cur[copied..cand]);
+            out.push_str(tok);
+            hits += 1;
+            pos = end;
+            copied = end;
+        } else {
+            pos = next_char_boundary(cur, cand);
+        }
+    }
+    if hits == 0 {
+        return None;
+    }
+    out.push_str(&cur[copied..]);
+    Some((out, hits))
+}
+
+fn remask_session_secrets<'t>(
+    text: &'t str,
+    secrets: &[SessionSecret],
+    provided_existing: Option<&[(usize, usize)]>,
+    matcher: &Matcher,
+) -> (Cow<'t, str>, Vec<(String, String, usize)>) {
+    if secrets.is_empty() || text.len() < 6 {
+        return (Cow::Borrowed(text), Vec::new());
+    }
+    let mut cur: Cow<'t, str> = Cow::Borrowed(text);
+    let mut stats = Vec::new();
+    let mut has_pct = has_pct_escape(cur.as_bytes());
+    let mut cur_lower: Option<String> = None;
+    let mut ranges_ctx = LazyRanges {
+        provided: provided_existing,
+        computed: None,
+        matcher,
+    };
+    for s in secrets {
+        if let Some((next, hits)) = replace_session_matches(
+            cur.as_ref(),
+            cur.as_bytes(),
+            s.raw.as_bytes(),
+            &s.token,
+            &mut ranges_ctx,
+            |txt, c, _| s.flags.check(txt, c, s.raw.len(), None),
+        ) {
+            cur = Cow::Owned(next);
+            has_pct = has_pct_escape(cur.as_bytes());
+            cur_lower = None;
+            ranges_ctx.invalidate();
+            stats.push((s.raw.clone(), s.token.clone(), hits));
+        }
+        if has_pct {
+            if let Some((pct_l, ends_esc)) = &s.pct_lower {
+                if pct_l.len() <= cur.len() {
+                    let hay_l = cur_lower.get_or_insert_with(|| cur.to_ascii_lowercase());
+                    if let Some((next, hits)) = replace_session_matches(
+                        cur.as_ref(),
+                        hay_l.as_bytes(),
+                        pct_l.as_bytes(),
+                        &s.token,
+                        &mut ranges_ctx,
+                        |txt, c, e| pct_boundary_ok(txt.as_bytes(), c, e, *ends_esc),
+                    ) {
+                        cur = Cow::Owned(next);
+                        has_pct = has_pct_escape(cur.as_bytes());
+                        cur_lower = None;
+                        ranges_ctx.invalidate();
+                        if let Some(e) = stats.iter_mut().find(|e| e.1 == s.token) {
+                            e.2 += hits;
+                        } else {
+                            stats.push((s.raw.clone(), s.token.clone(), hits));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (cur, stats)
 }
 
 #[inline]
-fn overlaps_sorted(ranges: &[(usize, usize)], start: usize, end: usize) -> bool {
-    if ranges.is_empty() {
-        return false;
-    }
-    let idx = ranges.partition_point(|&(a, _)| a < end);
-    idx > 0 && ranges[idx - 1].1 > start
+fn is_plain_lower_ascii_key(key: &str) -> bool {
+    !key.is_empty() && key.len() <= 24 && key.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
 }
 
 /// Format-preserving bidirectional semantic desensitizer.
-///
-/// JSON payloads are walked structurally (protocol identifiers, signed reasoning and binary
-/// attachments are left untouched). Every string is rewritten in a single pass over the
-/// detected spans, so replacement tokens are never re-scanned and every emitted token is
-/// placed where the restorer's boundary rules will find it again.
 pub struct SemanticDesensitizer;
 
 impl SemanticDesensitizer {
@@ -79,31 +331,18 @@ impl SemanticDesensitizer {
         Self::process_with_scope(payload, config, vault, None)
     }
 
-    /// Scope-aware desensitization so each vendor/upstream scope uses isolated
-    /// placeholder namespaces and cannot cross-resolve tokens or reflect stored secrets.
     pub fn process_with_scope(
         payload: &str,
         config: &HideConfig,
         vault: &PrivacyVault,
         scope: Option<&str>,
     ) -> DesensitizeResult {
-        let mut findings = Vec::new();
-        let scanner = CompiledScanner::for_config(config);
-        let mut dctx = DesensitizeCtx {
-            raw_payload: payload,
-            config,
-            scanner: &scanner,
-            vault,
-            scope,
-            matcher: None,
-            findings: &mut findings,
-            mutated: false,
-        };
         let trimmed = payload.trim();
         if trimmed.starts_with(['{', '[', '"']) {
             if let Ok(mut json_val) = serde_json::from_str::<Value>(trimmed) {
-                Self::desensitize_json_value_depth(&mut json_val, &mut dctx, 0, false);
-                let transformed_payload = if dctx.mutated || !findings.is_empty() {
+                let (findings, mutated) =
+                    Self::process_json_value_in_place(&mut json_val, payload, config, vault, scope);
+                let transformed_payload = if mutated || !findings.is_empty() {
                     reserialize_like(trimmed, &json_val)
                 } else {
                     payload.to_string()
@@ -114,10 +353,44 @@ impl SemanticDesensitizer {
                 };
             }
         }
-        let transformed = Self::desensitize_text_ctx(payload, &mut dctx);
+        let mut findings = Vec::new();
+        let scanner = CompiledScanner::for_config(config);
+        let mut dctx = DesensitizeCtx::new(payload, config, &scanner, vault, scope, &mut findings);
+        let transformed = Self::desensitize_text_ctx(payload, &mut dctx).into_owned();
         DesensitizeResult {
             transformed_payload: transformed,
             findings,
+        }
+    }
+
+    /// Transform an already-parsed JSON `Value` in place (shared with `AllHideEngine` to avoid double JSON parsing).
+    pub(crate) fn process_json_value_in_place(
+        json_val: &mut Value,
+        raw_payload: &str,
+        config: &HideConfig,
+        vault: &PrivacyVault,
+        scope: Option<&str>,
+    ) -> (Vec<LeakFinding>, bool) {
+        let mut findings = Vec::new();
+        let scanner = CompiledScanner::for_config(config);
+        let mut dctx = DesensitizeCtx::new(raw_payload, config, &scanner, vault, scope, &mut findings);
+        Self::desensitize_json_value_depth(json_val, &mut dctx, 0, false);
+        let mutated = dctx.mutated;
+        (findings, mutated)
+    }
+
+    fn reseal_field(map: &mut serde_json::Map<String, Value>, field: &str, dctx: &mut DesensitizeCtx<'_>) {
+        if let Some(Value::String(t)) = map.get_mut(field) {
+            let matcher = if dctx.session_new_secrets.is_empty() {
+                dctx.initial_matcher()
+            } else {
+                dctx.vault.matcher_for_scope(dctx.scope)
+            };
+            let resealed = matcher.reseal(t);
+            if resealed != *t {
+                dctx.mutated = true;
+                *t = resealed;
+            }
         }
     }
 
@@ -129,8 +402,7 @@ impl SemanticDesensitizer {
     ) {
         if depth >= MAX_JSON_DEPTH {
             if let Value::String(s) = val {
-                let next = Self::desensitize_text_ctx(s, dctx);
-                if next != *s {
+                if let Cow::Owned(next) = Self::desensitize_text_ctx(s, dctx) {
                     dctx.mutated = true;
                     *s = next;
                 }
@@ -140,55 +412,47 @@ impl SemanticDesensitizer {
         match val {
             Value::Object(map) => {
                 if is_opaque_block(map) {
-                    // Signed thinking echoed back by the harness was restored on the way in;
-                    // reseal it so it matches its signature again.
                     if map.get("type").and_then(Value::as_str) == Some("thinking") {
-                        if let Some(Value::String(t)) = map.get_mut("thinking") {
-                            let matcher = dctx.current_matcher();
-                            let resealed = matcher.reseal(t);
-                            if resealed != *t {
-                                dctx.mutated = true;
-                                *t = resealed;
-                            }
-                        }
+                        Self::reseal_field(map, "thinking", dctx);
                     } else if map.get("thought").and_then(Value::as_bool) == Some(true)
                         && (map.contains_key("thoughtSignature") || map.contains_key("thought_signature"))
                     {
-                        if let Some(Value::String(t)) = map.get_mut("text") {
-                            let matcher = dctx.current_matcher();
-                            let resealed = matcher.reseal(t);
-                            if resealed != *t {
-                                dctx.mutated = true;
-                                *t = resealed;
-                            }
-                        }
+                        Self::reseal_field(map, "text", dctx);
                     }
                     return;
                 }
                 let tool_call = is_tool_call_object(map);
                 let protect_secrets = dctx.config.protect_secrets_and_keys;
-                for (orig_key, mut value) in std::mem::take(map) {
-                    let is_legacy_function_call_invocation = orig_key == "function_call"
+                let mut renamed: Vec<(String, String)> = Vec::new();
+
+                for (orig_key, value) in map.iter_mut() {
+                    let is_legacy_fn = orig_key == "function_call"
                         && value
                             .as_object()
                             .is_some_and(|o| o.contains_key("arguments") || o.contains_key("args"));
-                    if (!in_user_content
-                        && is_api_schema_container_key(&orig_key)
-                        && !is_legacy_function_call_invocation)
-                        || (is_structural_key(&orig_key) && value.is_string())
+                    if (!in_user_content && is_api_schema_container_key(orig_key) && !is_legacy_fn)
+                        || (is_structural_key(orig_key) && value.is_string())
                         || (tool_call && orig_key == "name" && value.is_string())
                     {
-                        map.insert(orig_key, value);
                         continue;
                     }
-                    let sensitive_field = protect_secrets && is_sensitive_secret_key(&orig_key);
-                    let child_in_content = in_user_content || is_content_entry_key(&orig_key);
-                    let new_key = Self::desensitize_text_ctx(&orig_key, dctx);
-                    if new_key != orig_key {
-                        dctx.mutated = true;
+                    let need_key_scan = if is_plain_lower_ascii_key(orig_key) {
+                        dctx.scanner.custom_set.as_ref().is_some_and(|s| s.is_match(orig_key))
+                            || (protect_secrets
+                                && orig_key.len() >= 6
+                                && (!dctx.session_new_secrets.is_empty()
+                                    || dctx.initial_matcher().has_remaskable_secrets()))
+                    } else {
+                        true
+                    };
+                    if need_key_scan {
+                        if let Cow::Owned(new_key) = Self::desensitize_text_ctx(orig_key, dctx) {
+                            dctx.mutated = true;
+                            renamed.push((orig_key.clone(), new_key));
+                        }
                     }
-                    let mut key = new_key;
-                    let secret = match &value {
+                    let sensitive_field = protect_secrets && is_sensitive_secret_key(orig_key);
+                    let secret = match &*value {
                         Value::String(raw)
                             if sensitive_field
                                 && !raw.trim().is_empty()
@@ -199,7 +463,7 @@ impl SemanticDesensitizer {
                         {
                             Some(raw.clone())
                         }
-                        Value::Number(_) if sensitive_field && !is_numeric_metadata_key(&orig_key) => {
+                        Value::Number(_) if sensitive_field && !is_numeric_metadata_key(orig_key) => {
                             Some(value.to_string())
                         }
                         _ => None,
@@ -211,23 +475,28 @@ impl SemanticDesensitizer {
                             &raw,
                             "high",
                             1,
-                            Some(&value),
+                            Some(value),
                             dctx,
                         );
                         dctx.mutated = true;
-                        value = Value::String(token);
+                        *value = Value::String(token);
                     } else {
-                        Self::desensitize_json_value_depth(&mut value, dctx, depth + 1, child_in_content);
+                        let child_in_content = in_user_content || is_content_entry_key(orig_key);
+                        Self::desensitize_json_value_depth(value, dctx, depth + 1, child_in_content);
                     }
-                    if map.contains_key(&key) {
-                        let base = key.clone();
-                        let mut suffix = 2usize;
-                        while map.contains_key(&key) {
-                            key = format!("{base}_{suffix}");
-                            suffix += 1;
+                }
+                for (orig_key, mut key) in renamed {
+                    if let Some(val) = map.remove(&orig_key) {
+                        if map.contains_key(&key) {
+                            let base = key.clone();
+                            let mut suffix = 2usize;
+                            while map.contains_key(&key) {
+                                key = format!("{base}_{suffix}");
+                                suffix += 1;
+                            }
                         }
+                        map.insert(key, val);
                     }
-                    map.insert(key, value);
                 }
             }
             Value::Array(arr) => arr
@@ -248,8 +517,7 @@ impl SemanticDesensitizer {
                         return;
                     }
                 }
-                let next = Self::desensitize_text_ctx(s, dctx);
-                if next != *s {
+                if let Cow::Owned(next) = Self::desensitize_text_ctx(s, dctx) {
                     dctx.mutated = true;
                     *s = next;
                 }
@@ -258,11 +526,10 @@ impl SemanticDesensitizer {
         }
     }
 
-    fn desensitize_text_ctx(text: &str, dctx: &mut DesensitizeCtx<'_>) -> String {
+    fn desensitize_text_ctx<'t>(text: &'t str, dctx: &mut DesensitizeCtx<'_>) -> Cow<'t, str> {
         if text.len() < 3 && dctx.scanner.custom_rules.is_empty() {
-            return text.to_string();
+            return Cow::Borrowed(text);
         }
-        // Detect on the `\uXXXX`-decoded view, but rewrite the untouched source text.
         let decoded = decode_inline_unicode(text);
         let mut spans: Vec<Span> = match &decoded {
             Some(d) => scan_spans_with_scanner(&d.text, dctx.config, dctx.scanner)
@@ -274,23 +541,24 @@ impl SemanticDesensitizer {
                 .collect(),
             None => scan_spans_with_scanner(text, dctx.config, dctx.scanner),
         };
-        let matcher = dctx.current_matcher();
-        let has_remask = dctx.config.protect_secrets_and_keys && matcher.has_remaskable_secrets();
-        if spans.is_empty() && !has_remask {
-            return text.to_string();
+        let init_matcher = dctx.initial_matcher();
+        let has_init_remask = dctx.config.protect_secrets_and_keys && init_matcher.has_remaskable_secrets();
+        let has_session_remask = dctx.config.protect_secrets_and_keys && !dctx.session_new_secrets.is_empty();
+        if spans.is_empty() && !has_init_remask && !has_session_remask {
+            return Cow::Borrowed(text);
         }
-        let existing = matcher.token_ranges(text);
-        drop(matcher);
-        let (after_regex, did_replace_spans) = if spans.is_empty() {
-            (text.to_string(), false)
-        } else {
-            spans.retain(|s| !overlaps_sorted(&existing, s.start, s.end));
-            for span in &mut spans {
-                Self::extend_to_token_boundary(text, span, dctx.config, dctx.scanner);
-            }
-            spans.retain(|s| !overlaps_sorted(&existing, s.start, s.end));
 
-            let mut out = String::with_capacity(text.len());
+        let (existing_opt, after_regex, did_replace_spans) = if spans.is_empty() {
+            (None, Cow::Borrowed(text), false)
+        } else {
+            let existing = init_matcher.token_ranges(text);
+            spans.retain(|s| !overlaps_sorted_range(&existing, s.start, s.end));
+            for span in &mut spans {
+                Self::extend_to_token_boundary(text, span, dctx.scanner);
+            }
+            spans.retain(|s| !overlaps_sorted_range(&existing, s.start, s.end));
+
+            let mut out = String::new();
             let mut last = 0;
             let mut replaced_any = false;
             for span in resolve_overlaps(spans) {
@@ -299,34 +567,64 @@ impl SemanticDesensitizer {
                     continue;
                 }
                 let token = Self::register_finding_token(span.kind, &span.label, raw, &span.severity, 1, None, dctx);
+                if out.is_empty() {
+                    out.reserve(text.len());
+                }
                 out.push_str(&text[last..span.start]);
                 out.push_str(&token);
                 last = span.end;
                 replaced_any = true;
             }
-            out.push_str(&text[last..]);
-            (out, replaced_any)
+            if replaced_any {
+                out.push_str(&text[last..]);
+                (Some(existing), Cow::Owned(out), true)
+            } else {
+                (Some(existing), Cow::Borrowed(text), false)
+            }
         };
 
-        let matcher = dctx.current_matcher();
-        if !dctx.config.protect_secrets_and_keys || !matcher.has_remaskable_secrets() {
+        if !dctx.config.protect_secrets_and_keys {
             if did_replace_spans {
                 dctx.mutated = true;
             }
             return after_regex;
         }
-        let remask_existing = if did_replace_spans {
-            matcher.token_ranges(&after_regex)
+        let has_session_remask = !dctx.session_new_secrets.is_empty();
+        if !has_init_remask && !has_session_remask {
+            if did_replace_spans {
+                dctx.mutated = true;
+            }
+            return after_regex;
+        }
+        let remask_existing: Option<&[(usize, usize)]> = if did_replace_spans {
+            None
         } else {
-            existing
+            existing_opt.as_deref()
         };
-        let (remasked, remask_hits) = matcher.remask_secrets(&after_regex, &remask_existing);
+        let (mut remasked, mut remask_hits): (Cow<'t, str>, Vec<(String, String, usize)>) = if has_init_remask {
+            let (out, hits) = init_matcher.remask_secrets_lazy(after_regex.as_ref(), remask_existing);
+            let next = match out {
+                Cow::Borrowed(_) => after_regex,
+                Cow::Owned(s) => Cow::Owned(s),
+            };
+            (next, hits)
+        } else {
+            (after_regex, Vec::new())
+        };
+        if has_session_remask {
+            let s_existing = if remask_hits.is_empty() { remask_existing } else { None };
+            let (s_out, s_hits) =
+                remask_session_secrets(remasked.as_ref(), &dctx.session_new_secrets, s_existing, &init_matcher);
+            if let Cow::Owned(s) = s_out {
+                remasked = Cow::Owned(s);
+            }
+            remask_hits.extend(s_hits);
+        }
         if did_replace_spans || !remask_hits.is_empty() {
             dctx.mutated = true;
         }
         for (raw_secret, token, count) in remask_hits {
-            Self::record_finding(
-                dctx.findings,
+            dctx.record_finding(
                 FindingKind::EnvSecret,
                 "Previously Seen Scope Secret",
                 &raw_secret,
@@ -338,35 +636,11 @@ impl SemanticDesensitizer {
         remasked
     }
 
-    fn record_finding(
-        findings: &mut Vec<LeakFinding>,
-        kind: FindingKind,
-        label: &str,
-        raw_val: &str,
-        replacement_token: &str,
-        severity: &str,
-        occurrences: usize,
-    ) {
-        if let Some(existing) = findings.iter_mut().find(|f| f.replacement_token == replacement_token) {
-            existing.count += occurrences;
-        } else {
-            findings.push(LeakFinding {
-                kind,
-                label: label.to_string(),
-                original_preview: mask_preview(raw_val),
-                replacement_token: replacement_token.to_string(),
-                severity: severity.to_string(),
-                count: occurrences,
-            });
-        }
-    }
-
-    /// A match glued to identifier characters (`ProjectTitanConfig`) would produce a token the
-    /// restorer refuses to match. Mask the whole enclosing identifier instead.
-    fn extend_to_token_boundary(text: &str, span: &mut Span, config: &HideConfig, scanner: &CompiledScanner) {
+    /// O(1) check whether a span's replacement token will be a bare ASCII identifier, extending
+    /// the span to enclosing word boundaries when needed without running SHA-256.
+    fn extend_to_token_boundary(text: &str, span: &mut Span, scanner: &CompiledScanner) {
         let raw = &text[span.start..span.end];
-        let sample = Self::format_token(span.kind, raw, &[0u8; 32], config, Some(scanner));
-        if !is_bare_ident_token(&sample) {
+        if !kind_produces_bare_ident(span.kind, raw, scanner) {
             return;
         }
         while let Some(ch) = text[..span.start].chars().next_back().filter(|&c| is_word_char(c)) {
@@ -386,21 +660,27 @@ impl SemanticDesensitizer {
         json_value: Option<&Value>,
         dctx: &mut DesensitizeCtx<'_>,
     ) -> String {
-        let category_key = format!("{:?}", kind);
+        let category_key = format!("{kind:?}");
         let domain = format!("sem:{kind:?}");
-        let vault = dctx.vault;
-        let config = dctx.config;
-        let scanner = dctx.scanner;
-        let scope = dctx.scope;
-        let raw_payload = dctx.raw_payload;
+        let _ = dctx.ensure_raw_pair_bits();
+        let pair_bits = dctx.raw_pair_bits.as_deref();
+        let (vault, config, scanner, scope, raw_payload) =
+            (dctx.vault, dctx.config, dctx.scanner, dctx.scope, dctx.raw_payload);
+        let raw_bytes = raw_payload.as_bytes();
 
         let generator = |attempt: usize| -> String {
-            // Skip any candidate that already appears verbatim in the inbound payload.
             for sub in 0..8usize {
-                let effective_attempt = attempt.saturating_mul(8).saturating_add(sub);
-                let digest = vault.keyed_bytes(&domain, scope, &config.project_salt, raw_val, effective_attempt);
+                let effective = attempt.saturating_mul(8).saturating_add(sub);
+                let digest = vault.keyed_bytes(&domain, scope, &config.project_salt, raw_val, effective);
                 let token = Self::format_token(kind, raw_val, &digest, config, Some(scanner));
-                if !raw_payload.contains(token.as_str()) {
+                let tb = token.as_bytes();
+                let definitely_absent = pair_bits.is_some_and(|bits| {
+                    tb.windows(2).any(|w| {
+                        let k = u16::from_le_bytes([w[0], w[1]]) as usize;
+                        (bits[k >> 6] & (1u64 << (k & 63))) == 0
+                    })
+                });
+                if definitely_absent || memchr::memmem::find(raw_bytes, tb).is_none() {
                     return token;
                 }
             }
@@ -412,32 +692,21 @@ impl SemanticDesensitizer {
             Some(value) => vault.get_or_insert_json_value_scoped_unique(scope, value, &category_key, generator),
             None => vault.get_or_insert_scoped_unique(scope, raw_val, &category_key, generator),
         };
-        let mut alias_inserted = false;
-        if kind == FindingKind::ProjectPath {
-            alias_inserted =
+        if inserted_new {
+            if kind == FindingKind::ProjectPath {
                 register_windows_path_restore_aliases(vault, scope, raw_val, &replacement_token, &category_key);
-        } else if matches!(kind, FindingKind::InternalDomain | FindingKind::EmailOrPii) {
-            alias_inserted =
+            } else if matches!(kind, FindingKind::InternalDomain | FindingKind::EmailOrPii) {
                 register_non_secret_case_aliases(vault, scope, kind, raw_val, &replacement_token, &category_key);
-        }
-        if inserted_new || alias_inserted {
-            dctx.invalidate_matcher();
+            }
+            if is_secret_category(&category_key) && raw_val.len() >= 6 {
+                dctx.note_session_secret(raw_val, &replacement_token);
+            }
         }
 
-        Self::record_finding(
-            dctx.findings,
-            kind,
-            label,
-            raw_val,
-            &replacement_token,
-            severity,
-            occurrences,
-        );
+        dctx.record_finding(kind, label, raw_val, &replacement_token, severity, occurrences);
         replacement_token
     }
 
-    /// Generate a deterministic format-preserving preview placeholder using unkeyed SHA-256
-    /// over `project_salt` and `raw_val` (runtime gateway tokens use `PrivacyVault::keyed_bytes`).
     pub fn generate_semantic_token(kind: FindingKind, raw_val: &str, idx: usize, config: &HideConfig) -> String {
         let mut hasher = Sha256::new();
         hasher.update(b"hide-go-preview:");
@@ -461,15 +730,13 @@ impl SemanticDesensitizer {
             FindingKind::PrivateKey => format!("key_ref_{}", encode_from_digest(digest, 20, BASE62, b"pk")),
             FindingKind::DatabaseUrl => format_database_url_token(raw_val, digest),
             FindingKind::InternalIp => {
-                let mut raw_u64 = [0u8; 8];
-                raw_u64.copy_from_slice(&digest[..8]);
-                benchmark_ip_keyed(u64::from_le_bytes(raw_u64))
+                let raw_u64 = u64::from_le_bytes(digest[..8].try_into().unwrap());
+                benchmark_ip_keyed(raw_u64)
             }
             FindingKind::InternalDomain => {
                 let role = HOST_ROLES[(digest[0] as usize) % HOST_ROLES.len()];
                 let tld = if digest[1] & 1 == 0 { "example" } else { "test" };
-                let host_tag = encode_from_digest(digest, 6, LOWER_ALNUM, b"id");
-                format!("{role}-{host_tag}.{tld}")
+                format!("{role}-{}.{tld}", encode_from_digest(digest, 6, LOWER_ALNUM, b"id"))
             }
             FindingKind::ProjectPath => {
                 let mut dir_tag = encode_from_digest(digest, 8, LOWER_ALNUM, b"pp");
@@ -501,37 +768,71 @@ impl SemanticDesensitizer {
             FindingKind::GitMetadata => format!("ref_{}", encode_from_digest(digest, 10, LOWER_ALNUM, b"gm")),
             FindingKind::EnvSecret => format!("sec_{}", encode_from_digest(digest, 18, BASE62, b"es")),
             FindingKind::CustomKeyword => {
-                if let Some(sc) = scanner {
-                    for rule in sc.custom_rules.iter().filter(|r| !r.replacement_hint.trim().is_empty()) {
-                        if rule.regex.is_match(raw_val) {
-                            let hint = rule.replacement_hint.trim();
-                            let tag = encode_from_digest(digest, 8, LOWER_ALNUM, b"ck");
-                            if let Some((first_label, rest)) = hint.split_once('.') {
-                                return format!("{first_label}-{tag}.{rest}");
-                            }
-                            return format!("{hint}_{tag}");
-                        }
-                    }
+                let matched_hint = if let Some(sc) = scanner {
+                    sc.custom_rules
+                        .iter()
+                        .find(|r| !r.replacement_hint.trim().is_empty() && r.regex.is_match(raw_val))
+                        .map(|r| r.replacement_hint.trim())
                 } else {
-                    for rule in config
+                    config
                         .custom_rules
                         .iter()
-                        .filter(|r| r.enabled && !r.replacement_hint.trim().is_empty())
-                    {
-                        if crate::scanner::compile_custom_regex(&rule.pattern).is_ok_and(|re| re.is_match(raw_val)) {
-                            let hint = rule.replacement_hint.trim();
-                            let tag = encode_from_digest(digest, 8, LOWER_ALNUM, b"ck");
-                            if let Some((first_label, rest)) = hint.split_once('.') {
-                                return format!("{first_label}-{tag}.{rest}");
-                            }
-                            return format!("{hint}_{tag}");
-                        }
-                    }
+                        .find(|r| {
+                            r.enabled
+                                && !r.replacement_hint.trim().is_empty()
+                                && crate::scanner::compile_custom_regex(&r.pattern).is_ok_and(|re| re.is_match(raw_val))
+                        })
+                        .map(|r| r.replacement_hint.trim())
+                };
+                if let Some(hint) = matched_hint {
+                    let tag = encode_from_digest(digest, 8, LOWER_ALNUM, b"ck");
+                    return match hint.split_once('.') {
+                        Some((first_label, rest)) => format!("{first_label}-{tag}.{rest}"),
+                        None => format!("{hint}_{tag}"),
+                    };
                 }
                 format!("ref_{}", encode_from_digest(digest, 10, LOWER_ALNUM, b"cr"))
             }
             FindingKind::ProprietaryCodeSymbol => {
                 format!("sym_{}", encode_from_digest(digest, 10, LOWER_ALNUM, b"cs"))
+            }
+        }
+    }
+}
+
+fn kind_produces_bare_ident(kind: FindingKind, raw_val: &str, scanner: &CompiledScanner) -> bool {
+    match kind {
+        FindingKind::PrivateKey
+        | FindingKind::GitMetadata
+        | FindingKind::EnvSecret
+        | FindingKind::ProprietaryCodeSymbol => true,
+        FindingKind::DatabaseUrl | FindingKind::InternalIp | FindingKind::InternalDomain | FindingKind::ProjectPath => {
+            false
+        }
+        FindingKind::ApiKey => {
+            !raw_val.starts_with("SG.") && !raw_val.starts_with("eyJ") && !raw_val.starts_with("https://")
+        }
+        FindingKind::EmailOrPii => {
+            !raw_val.contains('@')
+                && raw_val.is_ascii()
+                && !raw_val.contains(' ')
+                && !crate::guard_model::is_valid_cn_resident_id(raw_val)
+                && !crate::guard_model::is_valid_luhn_payment_card(raw_val)
+                && !(raw_val.bytes().filter(u8::is_ascii_digit).count() >= 10
+                    && raw_val
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || matches!(b, b'+' | b'-' | b' ' | b'(' | b')')))
+        }
+        FindingKind::CustomKeyword => {
+            if let Some(rule) = scanner
+                .custom_rules
+                .iter()
+                .find(|r| !r.replacement_hint.trim().is_empty() && r.regex.is_match(raw_val))
+            {
+                let hint = rule.replacement_hint.trim();
+                !hint.contains('.') && is_bare_ident_token(&format!("{hint}_a"))
+            } else {
+                true
             }
         }
     }
@@ -544,56 +845,50 @@ fn register_windows_path_restore_aliases(
     token: &str,
     category: &str,
 ) -> bool {
-    let bytes = token.as_bytes();
-    if bytes.len() < 4 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' {
+    let (tb, rb) = (token.as_bytes(), raw_val.as_bytes());
+    if tb.len() < 4
+        || !tb[0].is_ascii_alphabetic()
+        || tb[1] != b':'
+        || rb.len() < 3
+        || !rb[0].is_ascii_alphabetic()
+        || rb[1] != b':'
+    {
         return false;
     }
-    if raw_val.len() < 3 || !raw_val.as_bytes()[0].is_ascii_alphabetic() || raw_val.as_bytes()[1] != b':' {
-        return false;
-    }
-    let drive = bytes[0] as char;
+    let drive = tb[0] as char;
     let alt_drive = if drive.is_ascii_uppercase() {
         drive.to_ascii_lowercase()
     } else {
         drive.to_ascii_uppercase()
     };
-    let tok_rest = &token[2..];
-    let raw_rest = &raw_val[2..];
-    let tok_slash = tok_rest.replace("\\\\", "/").replace('\\', "/");
-    let raw_slash = raw_rest.replace("\\\\", "/").replace('\\', "/");
-    let tok_back = tok_slash.replace('/', "\\");
-    let raw_back = raw_slash.replace('/', "\\");
-    let tok_dback = tok_slash.replace('/', "\\\\");
-    let raw_dback = raw_slash.replace('/', "\\\\");
-
+    let tok_slash = token[2..].replace("\\\\", "/").replace('\\', "/");
+    let raw_slash = raw_val[2..].replace("\\\\", "/").replace('\\', "/");
+    let variants = [
+        (tok_slash.clone(), raw_slash.clone()),
+        (tok_slash.replace('/', "\\"), raw_slash.replace('/', "\\")),
+        (tok_slash.replace('/', "\\\\"), raw_slash.replace('/', "\\\\")),
+    ];
     let mut inserted = false;
     for d in [drive, alt_drive] {
-        for (t_body, r_body) in [
-            (&tok_slash, &raw_slash),
-            (&tok_back, &raw_back),
-            (&tok_dback, &raw_dback),
-        ] {
+        for (t_body, r_body) in &variants {
             let alias_tok = format!("{d}:{t_body}");
-            if alias_tok == token {
-                continue;
-            }
-            let alias_real = format!("{d}:{r_body}");
-            if vault.register_restore_alias_scoped(scope, &alias_tok, &alias_real, category) {
+            if alias_tok != token
+                && vault.register_restore_alias_scoped(scope, &alias_tok, &format!("{d}:{r_body}"), category)
+            {
                 inserted = true;
             }
         }
     }
     let lower_drive = drive.to_ascii_lowercase();
     let posix_tok = format!("/{lower_drive}{tok_slash}");
-    let posix_real = format!("/{lower_drive}{raw_slash}");
-    if posix_tok != token && vault.register_restore_alias_scoped(scope, &posix_tok, &posix_real, category) {
+    if posix_tok != token
+        && vault.register_restore_alias_scoped(scope, &posix_tok, &format!("/{lower_drive}{raw_slash}"), category)
+    {
         inserted = true;
     }
     inserted
 }
 
-/// Register capitalization variants for non-secret domain and email placeholders so sentence-case
-/// or uppercase formatting in prose still restores cleanly.
 fn register_non_secret_case_aliases(
     vault: &PrivacyVault,
     scope: Option<&str>,
@@ -605,184 +900,105 @@ fn register_non_secret_case_aliases(
     let mut inserted = false;
     let capitalize_first = |s: &str| -> Option<String> {
         let mut chars = s.chars();
-        let first = chars.next()?;
-        if !first.is_ascii_lowercase() {
-            return None;
-        }
-        let mut out = String::with_capacity(s.len());
-        out.push(first.to_ascii_uppercase());
-        out.push_str(chars.as_str());
-        Some(out)
+        let first = chars.next().filter(|c| c.is_ascii_lowercase())?;
+        Some(format!("{}{}", first.to_ascii_uppercase(), chars.as_str()))
     };
-    match kind {
-        FindingKind::InternalDomain => {
-            if let Some(cap) = capitalize_first(token) {
-                if vault.register_restore_alias_scoped(scope, &cap, raw_val, category) {
-                    inserted = true;
-                }
-            }
-            let upper = token.to_ascii_uppercase();
-            if upper != token && vault.register_restore_alias_scoped(scope, &upper, raw_val, category) {
-                inserted = true;
-            }
+    if kind == FindingKind::InternalDomain || (kind == FindingKind::EmailOrPii && token.contains('@')) {
+        if let Some(cap) = capitalize_first(token) {
+            inserted |= vault.register_restore_alias_scoped(scope, &cap, raw_val, category);
         }
-        FindingKind::EmailOrPii if token.contains('@') => {
-            if let Some(cap) = capitalize_first(token) {
-                if vault.register_restore_alias_scoped(scope, &cap, raw_val, category) {
-                    inserted = true;
-                }
-            }
+    }
+    if kind == FindingKind::InternalDomain {
+        let upper = token.to_ascii_uppercase();
+        if upper != token {
+            inserted |= vault.register_restore_alias_scoped(scope, &upper, raw_val, category);
         }
-        _ => {}
     }
     inserted
 }
 
-const SAFE_URL_QUERY_KEYS: &[&str] = &[
-    "sslmode",
-    "ssl",
-    "tls",
-    "charset",
-    "encoding",
-    "parsetime",
-    "loc",
-    "timeout",
-    "connect_timeout",
-    "socket_timeout",
-    "read_timeout",
-    "write_timeout",
-    "statement_timeout",
-    "pool_size",
-    "max_connections",
-    "min_connections",
-    "max_pool_size",
-    "min_pool_size",
-    "max_idle_conns",
-    "max_open_conns",
-    "retrywrites",
-    "retryreads",
-    "w",
-    "j",
-    "readpreference",
-    "directconnection",
-    "compressors",
-    "heartbeat",
-    "protocol",
-    "db",
-    "format",
-    "page",
-    "limit",
-    "offset",
-    "sort",
-    "order",
-    "version",
-    "v",
-    "retry",
-    "retries",
-    "mode",
-    "type",
-    "channel_binding",
-    "prefer_simple_protocol",
-    "binary_parameters",
-    "keepalives",
-    "keepalives_idle",
-];
+static SAFE_URL_QUERY_KEYS: Lazy<FxHashSet<&'static str>> = Lazy::new(|| {
+    "sslmode ssl tls charset encoding parsetime loc timeout connect_timeout socket_timeout read_timeout \
+     write_timeout statement_timeout pool_size max_connections min_connections max_pool_size min_pool_size \
+     max_idle_conns max_open_conns retrywrites retryreads w j readpreference directconnection compressors \
+     heartbeat protocol db format page limit offset sort order version v retry retries mode type \
+     channel_binding prefer_simple_protocol binary_parameters keepalives keepalives_idle"
+        .split_whitespace()
+        .collect()
+});
 
-const SAFE_HTTP_PATH_SEGMENTS: &[&str] = &[
-    "api", "v1", "v2", "v3", "v4", "webhooks", "webhook", "hooks", "hook", "events", "health", "healthz", "ready",
-    "readyz", "status", "metrics", "graphql", "rpc", "rest", "auth", "oauth", "oauth2", "token", "callback", "upload",
-    "download", "files", "blobs", "objects", "items", "records", "query", "search", "stream", "ws", "sse",
-];
+static SAFE_HTTP_PATH_SEGMENTS: Lazy<FxHashSet<&'static str>> = Lazy::new(|| {
+    "api v1 v2 v3 v4 webhooks webhook hooks hook events health healthz ready readyz status metrics \
+     graphql rpc rest auth oauth oauth2 token callback upload download files blobs objects items \
+     records query search stream ws sse"
+        .split_whitespace()
+        .collect()
+});
 
 fn is_safe_query_scalar(val: &str) -> bool {
-    if val.is_empty() || val.len() > 24 {
-        return false;
-    }
-    if !val
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+'))
+    if val.is_empty()
+        || val.len() > 24
+        || !val
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+'))
     {
         return false;
     }
-    // Reject values that look like IPv4 addresses or high-entropy secrets.
     if val.bytes().filter(|&b| b == b'.').count() == 3 && val.split('.').all(|p| p.parse::<u8>().is_ok()) {
         return false;
     }
     !(val.len() >= 16 && crate::classifier::shannon_entropy_bits(val.as_bytes()) >= 3.5)
 }
 
-/// Format a synthetic database or authenticated service URL while preserving scheme, credential
-/// presence, custom port (or omission for `mongodb+srv`), Redis numeric DB index, generic HTTP
-/// route structure, and safe connection query options.
 fn format_database_url_token(raw_val: &str, digest: &[u8; 32]) -> String {
-    let (scheme, rest) = match raw_val.split_once("://") {
-        Some((s, r)) => (s, r),
-        None => ("postgres", raw_val),
-    };
-    let scheme_lower = scheme.to_ascii_lowercase();
-    let is_http = matches!(scheme_lower.as_str(), "http" | "https");
-    let is_redis = matches!(scheme_lower.as_str(), "redis" | "rediss");
+    let (scheme, rest) = raw_val.split_once("://").unwrap_or(("postgres", raw_val));
+    let is_http = scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https");
+    let is_redis = scheme.eq_ignore_ascii_case("redis") || scheme.eq_ignore_ascii_case("rediss");
 
     let (before_frag, has_frag) = match rest.split_once('#') {
-        Some((head, _)) => (head, true),
+        Some((h, _)) => (h, true),
         None => (rest, false),
     };
     let (before_query, query_opt) = match before_frag.split_once('?') {
-        Some((head, q)) => (head, Some(q)),
+        Some((h, q)) => (h, Some(q)),
         None => (before_frag, None),
     };
     let (authority, path_opt) = match before_query.find('/') {
         Some(idx) => (&before_query[..idx], Some(&before_query[idx..])),
         None => (before_query, None),
     };
-
     let (userinfo_opt, hostport) = match authority.rfind('@') {
         Some(at) => (Some(&authority[..at]), &authority[at + 1..]),
         None => (None, authority),
     };
+    let port_opt = match hostport.strip_prefix('[') {
+        Some(after) => after.split_once("]:").map(|(_, p)| p),
+        None => hostport.rsplit_once(':').map(|(_, p)| p),
+    }
+    .filter(|p| !p.is_empty() && p.len() <= 5 && p.bytes().all(|b| b.is_ascii_digit()));
 
-    let port_opt = if let Some(after_bracket) = hostport.strip_prefix('[') {
-        after_bracket
-            .split_once("]:")
-            .map(|(_, p)| p)
-            .filter(|p| !p.is_empty() && p.len() <= 5 && p.bytes().all(|b| b.is_ascii_digit()))
-    } else {
-        hostport
-            .rsplit_once(':')
-            .map(|(_, p)| p)
-            .filter(|p| !p.is_empty() && p.len() <= 5 && p.bytes().all(|b| b.is_ascii_digit()))
-    };
-
-    let user_tag = encode_from_digest(digest, 6, LOWER_ALNUM, b"du");
-    let pass_tag = encode_from_digest(digest, 14, BASE62, b"dp");
-    let host_tag = encode_from_digest(digest, 6, LOWER_ALNUM, b"dh");
-    let db_tag = encode_from_digest(digest, 5, LOWER_ALNUM, b"dn");
     let role = HOST_ROLES[(digest[0] as usize) % HOST_ROLES.len()];
-    let domain_suffix = if is_http { "service.example" } else { "db.example" };
-
     let mut out = String::with_capacity(raw_val.len() + 24);
     out.push_str(scheme);
     out.push_str("://");
     if let Some(ui) = userinfo_opt {
+        let user_tag = encode_from_digest(digest, 6, LOWER_ALNUM, b"du");
+        let pass_tag = encode_from_digest(digest, 14, BASE62, b"dp");
         if ui.starts_with(':') {
             out.push(':');
             out.push_str(&pass_tag);
         } else if ui.contains(':') {
-            out.push_str("svc_");
-            out.push_str(&user_tag);
-            out.push(':');
-            out.push_str(&pass_tag);
+            out.push_str(&format!("svc_{user_tag}:{pass_tag}"));
         } else {
-            out.push_str("svc_");
-            out.push_str(&user_tag);
+            out.push_str(&format!("svc_{user_tag}"));
         }
         out.push('@');
     }
-    out.push_str(role);
-    out.push('-');
-    out.push_str(&host_tag);
-    out.push('.');
-    out.push_str(domain_suffix);
+    out.push_str(&format!(
+        "{role}-{}.{}",
+        encode_from_digest(digest, 6, LOWER_ALNUM, b"dh"),
+        if is_http { "service.example" } else { "db.example" }
+    ));
     if let Some(port) = port_opt {
         out.push(':');
         out.push_str(port);
@@ -805,61 +1021,57 @@ fn format_database_url_token(raw_val: &str, digest: &[u8; 32]) -> String {
                 if seg.is_empty() {
                     continue;
                 }
-                let lower = seg.to_ascii_lowercase();
-                if SAFE_HTTP_PATH_SEGMENTS.contains(&lower.as_str()) {
+                if SAFE_HTTP_PATH_SEGMENTS.contains(seg.to_ascii_lowercase().as_str()) {
                     out.push_str(seg);
                 } else {
-                    let tag_key = [b'p', b's', (seg_idx & 0xFF) as u8];
-                    let seg_tag = encode_from_digest(digest, 6, LOWER_ALNUM, &tag_key);
                     out.push_str("seg_");
-                    out.push_str(&seg_tag);
+                    out.push_str(&encode_from_digest(
+                        digest,
+                        6,
+                        LOWER_ALNUM,
+                        &[b'p', b's', seg_idx as u8],
+                    ));
                 }
             }
         } else {
             out.push_str("/app_");
-            out.push_str(&db_tag);
+            out.push_str(&encode_from_digest(digest, 5, LOWER_ALNUM, b"dn"));
         }
     }
 
-    if let Some(query) = query_opt {
-        if !query.is_empty() {
-            out.push('?');
-            for (q_idx, pair) in query.split('&').enumerate() {
-                if q_idx > 0 {
-                    out.push('&');
-                }
-                if let Some((k, v)) = pair.split_once('=') {
-                    let k_lower = k.to_ascii_lowercase();
-                    let benign_key = !k.is_empty()
-                        && k.len() <= 28
-                        && k.bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'));
-                    if SAFE_URL_QUERY_KEYS.contains(&k_lower.as_str()) && is_safe_query_scalar(v) {
-                        out.push_str(k);
-                        out.push('=');
-                        out.push_str(v);
-                    } else {
-                        if benign_key {
-                            out.push_str(k);
-                        } else {
-                            out.push_str(&format!("param_{q_idx}"));
-                        }
-                        out.push_str("=val_");
-                        let tag_key = [b'q', b'v', (q_idx & 0xFF) as u8];
-                        out.push_str(&encode_from_digest(digest, 8, LOWER_ALNUM, &tag_key));
-                    }
+    if let Some(query) = query_opt.filter(|q| !q.is_empty()) {
+        out.push('?');
+        for (q_idx, pair) in query.split('&').enumerate() {
+            if q_idx > 0 {
+                out.push('&');
+            }
+            if let Some((k, v)) = pair.split_once('=') {
+                let benign_key = !k.is_empty()
+                    && k.len() <= 28
+                    && k.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'));
+                if SAFE_URL_QUERY_KEYS.contains(k.to_ascii_lowercase().as_str()) && is_safe_query_scalar(v) {
+                    out.push_str(k);
+                    out.push('=');
+                    out.push_str(v);
                 } else {
-                    out.push_str(&format!("flag_{q_idx}"));
+                    if benign_key {
+                        out.push_str(k);
+                    } else {
+                        out.push_str(&format!("param_{q_idx}"));
+                    }
+                    out.push_str("=val_");
+                    out.push_str(&encode_from_digest(digest, 8, LOWER_ALNUM, &[b'q', b'v', q_idx as u8]));
                 }
+            } else {
+                out.push_str(&format!("flag_{q_idx}"));
             }
         }
     }
-
     if has_frag {
         out.push_str("#ref_");
         out.push_str(&encode_from_digest(digest, 6, LOWER_ALNUM, b"fr"));
     }
-
     out
 }
 
@@ -867,177 +1079,167 @@ fn format_email_or_pii_token(raw_val: &str, digest: &[u8; 32]) -> String {
     if raw_val.contains('@') {
         let first = FIRST_NAMES[(digest[0] as usize) % FIRST_NAMES.len()];
         let domain = MAIL_DOMAINS[(digest[1] as usize) % MAIL_DOMAINS.len()];
-        let tag6 = encode_from_digest(digest, 6, LOWER_ALNUM, b"em");
-        return format!("{first}.{tag6}@{domain}.example");
+        return format!(
+            "{first}.{}@{domain}.example",
+            encode_from_digest(digest, 6, LOWER_ALNUM, b"em")
+        );
     }
     if crate::guard_model::is_valid_cn_resident_id(raw_val) {
-        // Synthetic non-existent province `99` + valid ISO 7064 Mod 11-2 check digit
-        let d3 = encode_from_digest(digest, 3, DIGITS, b"id");
-        let prefix = format!("99010119900101{d3}");
+        let prefix = format!("99010119900101{}", encode_from_digest(digest, 3, DIGITS, b"id"));
         let arr: [u8; 17] = prefix.as_bytes().try_into().expect("17-byte id prefix");
-        let check = crate::guard_model::cn_id_check_char(&arr);
-        return format!("{prefix}{check}");
+        return format!("{prefix}{}", crate::guard_model::cn_id_check_char(&arr));
     }
     if crate::guard_model::is_valid_luhn_payment_card(raw_val) {
-        // Synthetic reserved test BIN (`400000` / `620000`) with exact Luhn check digit,
-        // preserving the original separator grouping (` ` or `-`).
-        let total_digits = raw_val.bytes().filter(u8::is_ascii_digit).count();
+        let total = raw_val.bytes().filter(u8::is_ascii_digit).count();
         let bin: &[u8] = if raw_val.trim_start().starts_with('6') {
             &[6, 2, 0, 0, 0, 0]
         } else {
             &[4, 0, 0, 0, 0, 0]
         };
-        let mut digits = Vec::with_capacity(total_digits);
+        let mut digits = Vec::with_capacity(total);
         digits.extend_from_slice(bin);
-        let fill = total_digits.saturating_sub(bin.len() + 1);
-        let fill_str = encode_from_digest(digest, fill, DIGITS, b"cc");
-        digits.extend(fill_str.bytes().map(|b| b - b'0'));
+        digits.extend(
+            encode_from_digest(digest, total.saturating_sub(bin.len() + 1), DIGITS, b"cc")
+                .bytes()
+                .map(|b| b - b'0'),
+        );
         digits.push(crate::guard_model::luhn_check_digit(&digits));
-        let mut out = String::with_capacity(raw_val.len());
-        let mut di = 0usize;
-        for ch in raw_val.chars() {
-            if ch.is_ascii_digit() {
-                if let Some(&d) = digits.get(di) {
-                    out.push((b'0' + d) as char);
+        let mut di = 0;
+        return raw_val
+            .chars()
+            .map(|ch| {
+                if ch.is_ascii_digit() {
+                    let c = digits.get(di).map_or(ch, |&d| (b'0' + d) as char);
                     di += 1;
+                    c
+                } else {
+                    ch
                 }
-            } else {
-                out.push(ch);
-            }
-        }
-        return out;
+            })
+            .collect();
     }
-    let digit_count = raw_val.bytes().filter(u8::is_ascii_digit).count();
-    let only_phone_chars = raw_val
-        .bytes()
-        .all(|b| b.is_ascii_digit() || matches!(b, b'+' | b'-' | b' ' | b'(' | b')'));
-    if digit_count >= 10 && only_phone_chars {
-        let tail6 = encode_from_digest(digest, 6, DIGITS, b"ph");
-        if raw_val.starts_with("+86") {
+    if raw_val.bytes().filter(u8::is_ascii_digit).count() >= 10
+        && raw_val
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'+' | b'-' | b' ' | b'(' | b')'))
+    {
+        let t = encode_from_digest(digest, 6, DIGITS, b"ph");
+        return if raw_val.starts_with("+86") {
             let sep = if raw_val.contains('-') { '-' } else { ' ' };
-            return format!("+86{sep}199{sep}00{}{sep}{}", &tail6[..2], &tail6[2..]);
-        }
-        if raw_val.starts_with('+') {
-            return format!("+1-555-01{}-{}", &tail6[..2], &tail6[2..6]);
-        }
-        if raw_val.contains('-') {
-            return format!("199-00{}-{}", &tail6[..2], &tail6[2..]);
-        }
-        if raw_val.contains(' ') {
-            return format!("199 00{} {}", &tail6[..2], &tail6[2..]);
-        }
-        return format!("19900{tail6}");
+            format!("+86{sep}199{sep}00{}{sep}{}", &t[..2], &t[2..])
+        } else if raw_val.starts_with('+') {
+            format!("+1-555-01{}-{}", &t[..2], &t[2..6])
+        } else if raw_val.contains('-') {
+            format!("199-00{}-{}", &t[..2], &t[2..])
+        } else if raw_val.contains(' ') {
+            format!("199 00{} {}", &t[..2], &t[2..])
+        } else {
+            format!("19900{t}")
+        };
     }
     if !raw_val.is_ascii() {
-        let char_count = raw_val.chars().count();
-        if char_count <= 4 && raw_val.chars().all(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)) {
-            const CJK_SURNAMES: &[&str] = &["林", "沈", "苏", "顾", "周", "陆", "许", "程", "宋", "唐", "梁", "谢"];
-            const CJK_GIVEN_A: &[&str] = &["清", "知", "明", "言", "景", "安", "思", "予", "文", "柏", "青", "云"];
-            const CJK_GIVEN_B: &[&str] = &["远", "行", "轩", "川", "宁", "然", "禾", "舟", "林", "溪", "松", "岚"];
-            let s = CJK_SURNAMES[(digest[0] as usize) % CJK_SURNAMES.len()];
-            let a = CJK_GIVEN_A[(digest[1] as usize) % CJK_GIVEN_A.len()];
-            let b = CJK_GIVEN_B[(digest[2] as usize) % CJK_GIVEN_B.len()];
-            return format!("{s}{a}{b}");
+        if raw_val.chars().count() <= 4 && raw_val.chars().all(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)) {
+            const SUR: &[&str] = &["林", "沈", "苏", "顾", "周", "陆", "许", "程", "宋", "唐", "梁", "谢"];
+            const GA: &[&str] = &["清", "知", "明", "言", "景", "安", "思", "予", "文", "柏", "青", "云"];
+            const GB: &[&str] = &["远", "行", "轩", "川", "宁", "然", "禾", "舟", "林", "溪", "松", "岚"];
+            return format!(
+                "{}{}{}",
+                SUR[digest[0] as usize % SUR.len()],
+                GA[digest[1] as usize % GA.len()],
+                GB[digest[2] as usize % GB.len()]
+            );
         }
-        // Physical CJK address
         const CITIES: &[&str] = &["松柏市", "青溪市", "云杉市", "林岚市", "清河市", "南枫市"];
-        const DISTRICTS: &[&str] = &["翠微区", "竹影区", "禾风区", "杏林区", "槐安区", "柳岸区"];
+        const DISTS: &[&str] = &["翠微区", "竹影区", "禾风区", "杏林区", "槐安区", "柳岸区"];
         const ROADS: &[&str] = &["林荫路", "清风路", "云杉大道", "松涛街", "溪畔路", "晨光街"];
-        let city = CITIES[(digest[0] as usize) % CITIES.len()];
-        let dist = DISTRICTS[(digest[1] as usize) % DISTRICTS.len()];
-        let road = ROADS[(digest[2] as usize) % ROADS.len()];
-        let num = 10 + (digest[3] as usize % 89);
-        return format!("{city}{dist}{road}{num}号");
+        return format!(
+            "{}{}{}{}号",
+            CITIES[digest[0] as usize % CITIES.len()],
+            DISTS[digest[1] as usize % DISTS.len()],
+            ROADS[digest[2] as usize % ROADS.len()],
+            10 + (digest[3] as usize % 89)
+        );
     }
     if raw_val.contains(' ') {
         if raw_val.as_bytes().first().is_some_and(u8::is_ascii_digit) {
             const STREETS: &[&str] = &["Maple", "Cedar", "Birch", "Willow", "Alder", "Spruce"];
             let num = 100 + ((digest[0] as usize * 7 + digest[1] as usize) % 880);
-            let st = STREETS[(digest[2] as usize) % STREETS.len()];
-            return format!("{num} {st} Ave");
+            return format!("{num} {} Ave", STREETS[digest[2] as usize % STREETS.len()]);
         }
-        const LAST_NAMES: &[&str] = &["Reed", "Hayes", "Brooks", "Cole", "Lane", "Shaw", "West", "Grant"];
-        let first = FIRST_NAMES[(digest[0] as usize) % FIRST_NAMES.len()];
-        let cap_first = format!("{}{}", first[..1].to_ascii_uppercase(), &first[1..]);
-        let last = LAST_NAMES[(digest[1] as usize) % LAST_NAMES.len()];
-        return format!("{cap_first} {last}");
+        const LASTS: &[&str] = &["Reed", "Hayes", "Brooks", "Cole", "Lane", "Shaw", "West", "Grant"];
+        let first = FIRST_NAMES[digest[0] as usize % FIRST_NAMES.len()];
+        return format!(
+            "{}{} {}",
+            first[..1].to_ascii_uppercase(),
+            &first[1..],
+            LASTS[digest[1] as usize % LASTS.len()]
+        );
     }
     format!("acct_{}", encode_from_digest(digest, 8, LOWER_ALNUM, b"ac"))
 }
 
 fn format_api_key_token(raw_val: &str, digest: &[u8; 32]) -> String {
-    if raw_val.starts_with("sk-ant-") {
-        format!("sk-ant-api03-{}", encode_from_digest(digest, 24, BASE62, b"ak"))
-    } else if raw_val.starts_with("sk-proj-") {
-        format!("sk-proj-{}", encode_from_digest(digest, 24, BASE62, b"ak"))
-    } else if raw_val.starts_with("sk_live_") || raw_val.starts_with("sk_test_") {
-        format!("sk_test_{}", encode_from_digest(digest, 24, BASE62, b"ak"))
-    } else if raw_val.starts_with("rk_live_") || raw_val.starts_with("rk_test_") {
-        format!("rk_test_{}", encode_from_digest(digest, 24, BASE62, b"ak"))
-    } else if raw_val.starts_with("sk-") {
-        format!("sk-{}", encode_from_digest(digest, 28, BASE62, b"ak"))
-    } else if raw_val.starts_with("github_pat_") {
+    type ApiPrefixSpec = (&'static str, &'static str, usize, &'static [u8], &'static [u8]);
+    const SIMPLE_PREFIXES: &[ApiPrefixSpec] = &[
+        ("sk-ant-", "sk-ant-api03-", 24, BASE62, b"ak"),
+        ("sk-proj-", "sk-proj-", 24, BASE62, b"ak"),
+        ("sk_live_", "sk_test_", 24, BASE62, b"ak"),
+        ("sk_test_", "sk_test_", 24, BASE62, b"ak"),
+        ("rk_live_", "rk_test_", 24, BASE62, b"ak"),
+        ("rk_test_", "rk_test_", 24, BASE62, b"ak"),
+        ("sk-", "sk-", 28, BASE62, b"ak"),
+        ("AKIA", "AKIA", 16, UPPER_ALNUM, b"aw"),
+        ("ASIA", "AKIA", 16, UPPER_ALNUM, b"aw"),
+        ("AIza", "AIza", 35, BASE62, b"gg"),
+        ("hf_", "hf_", 30, BASE62, b"hf"),
+        ("npm_", "npm_", 36, BASE62, b"np"),
+        ("pypi-", "pypi-AgEI", 36, BASE62, b"py"),
+        ("gsk_", "gsk_", 24, BASE62, b"gs"),
+        ("pplx-", "pplx-", 28, BASE62, b"px"),
+        ("r8_", "r8_", 28, BASE62, b"r8"),
+        ("LTAI", "LTAI", 20, BASE62, b"al"),
+        ("AKID", "AKID", 32, BASE62, b"tc"),
+        ("xai-", "xai-", 28, BASE62, b"xa"),
+        ("ok_live_", "ok_test_", 24, BASE62, b"ok"),
+    ];
+    for &(match_pfx, emit_pfx, len, alpha, tag) in SIMPLE_PREFIXES {
+        if raw_val.starts_with(match_pfx) {
+            return format!("{emit_pfx}{}", encode_from_digest(digest, len, alpha, tag));
+        }
+    }
+    if raw_val.starts_with("github_pat_") {
         format!(
             "github_pat_{}_{}",
             encode_from_digest(digest, 22, BASE62, b"gp1"),
             encode_from_digest(digest, 24, BASE62, b"gp2")
         )
-    } else if raw_val.starts_with("ghp_")
-        || raw_val.starts_with("gho_")
-        || raw_val.starts_with("ghu_")
-        || raw_val.starts_with("ghs_")
-        || raw_val.starts_with("ghr_")
+    } else if ["ghp_", "gho_", "ghu_", "ghs_", "ghr_"]
+        .into_iter()
+        .any(|p| raw_val.starts_with(p))
     {
-        let prefix = &raw_val[..4];
-        format!("{prefix}{}", encode_from_digest(digest, 36, BASE62, b"gh"))
+        format!("{}{}", &raw_val[..4], encode_from_digest(digest, 36, BASE62, b"gh"))
     } else if let Some(prefix) = ["glpat-", "glrt-", "glptt-", "gloass-"]
         .into_iter()
         .find(|p| raw_val.starts_with(p))
     {
         format!("{prefix}{}", encode_from_digest(digest, 20, BASE62, b"gl"))
-    } else if raw_val.starts_with("AKIA") || raw_val.starts_with("ASIA") {
-        format!("AKIA{}", encode_from_digest(digest, 16, UPPER_ALNUM, b"aw"))
-    } else if raw_val.starts_with("AIza") {
-        format!("AIza{}", encode_from_digest(digest, 35, BASE62, b"gg"))
-    } else if raw_val.starts_with("xoxb-")
-        || raw_val.starts_with("xoxp-")
-        || raw_val.starts_with("xoxa-")
-        || raw_val.starts_with("xoxr-")
-        || raw_val.starts_with("xoxs-")
+    } else if ["xoxb-", "xoxp-", "xoxa-", "xoxr-", "xoxs-"]
+        .into_iter()
+        .any(|p| raw_val.starts_with(p))
     {
-        let prefix = &raw_val[..5];
         format!(
-            "{prefix}{}-{}-{}",
+            "{}{}-{}-{}",
+            &raw_val[..5],
             encode_from_digest(digest, 10, DIGITS, b"sx1"),
             encode_from_digest(digest, 10, DIGITS, b"sx2"),
             encode_from_digest(digest, 24, BASE62, b"sx3")
         )
-    } else if raw_val.starts_with("hf_") {
-        format!("hf_{}", encode_from_digest(digest, 30, BASE62, b"hf"))
-    } else if raw_val.starts_with("npm_") {
-        format!("npm_{}", encode_from_digest(digest, 36, BASE62, b"np"))
-    } else if raw_val.starts_with("pypi-") {
-        format!("pypi-AgEI{}", encode_from_digest(digest, 36, BASE62, b"py"))
-    } else if raw_val.starts_with("gsk_") {
-        format!("gsk_{}", encode_from_digest(digest, 24, BASE62, b"gs"))
-    } else if raw_val.starts_with("pplx-") {
-        format!("pplx-{}", encode_from_digest(digest, 28, BASE62, b"px"))
-    } else if raw_val.starts_with("r8_") {
-        format!("r8_{}", encode_from_digest(digest, 28, BASE62, b"r8"))
     } else if raw_val.starts_with("SG.") {
         format!(
             "SG.{}.{}",
             encode_from_digest(digest, 16, BASE62, b"sg1"),
             encode_from_digest(digest, 20, BASE62, b"sg2")
         )
-    } else if raw_val.starts_with("LTAI") {
-        format!("LTAI{}", encode_from_digest(digest, 20, BASE62, b"al"))
-    } else if raw_val.starts_with("AKID") {
-        format!("AKID{}", encode_from_digest(digest, 32, BASE62, b"tc"))
-    } else if raw_val.starts_with("xai-") {
-        format!("xai-{}", encode_from_digest(digest, 28, BASE62, b"xa"))
-    } else if raw_val.starts_with("ok_live_") {
-        format!("ok_test_{}", encode_from_digest(digest, 24, BASE62, b"ok"))
     } else if raw_val.starts_with("eyJ") {
         format_jwt_token(raw_val, digest)
     } else if raw_val.starts_with("https://hooks.slack.com/") {
@@ -1064,10 +1266,9 @@ fn base64url_encode(input: &[u8]) -> String {
     let (chunks, rem) = input.as_chunks::<3>();
     for &[a, b, c] in chunks {
         let n = ((a as u32) << 16) | ((b as u32) << 8) | (c as u32);
-        out.push(BASE64URL[((n >> 18) & 0x3F) as usize] as char);
-        out.push(BASE64URL[((n >> 12) & 0x3F) as usize] as char);
-        out.push(BASE64URL[((n >> 6) & 0x3F) as usize] as char);
-        out.push(BASE64URL[(n & 0x3F) as usize] as char);
+        for shift in [18, 12, 6, 0] {
+            out.push(BASE64URL[((n >> shift) & 0x3F) as usize] as char);
+        }
     }
     match rem {
         [a] => {
@@ -1077,9 +1278,9 @@ fn base64url_encode(input: &[u8]) -> String {
         }
         [a, b] => {
             let n = ((*a as u32) << 16) | ((*b as u32) << 8);
-            out.push(BASE64URL[((n >> 18) & 0x3F) as usize] as char);
-            out.push(BASE64URL[((n >> 12) & 0x3F) as usize] as char);
-            out.push(BASE64URL[((n >> 6) & 0x3F) as usize] as char);
+            for shift in [18, 12, 6] {
+                out.push(BASE64URL[((n >> shift) & 0x3F) as usize] as char);
+            }
         }
         _ => {}
     }
@@ -1106,15 +1307,13 @@ fn base64url_decode_short(input: &str) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity((vals.len() * 3) / 4);
     let mut i = 0usize;
     while i + 1 < vals.len() {
-        let a = vals[i] as u32;
-        let b = vals[i + 1] as u32;
+        let (a, b) = (vals[i] as u32, vals[i + 1] as u32);
         out.push(((a << 2) | (b >> 4)) as u8);
         if i + 2 < vals.len() {
             let c = vals[i + 2] as u32;
             out.push((((b & 0x0F) << 4) | (c >> 2)) as u8);
             if i + 3 < vals.len() {
-                let d = vals[i + 3] as u32;
-                out.push((((c & 0x03) << 6) | d) as u8);
+                out.push((((c & 0x03) << 6) | vals[i + 3] as u32) as u8);
             }
         }
         i += 4;
@@ -1122,42 +1321,29 @@ fn base64url_decode_short(input: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Emit a syntactically valid RFC 7519 JWT with valid base64url JSON header and payload,
-/// preserving standard JWA algorithm identifiers (e.g. `RS256`, `ES256`, `HS256`) when present.
 fn format_jwt_token(raw_val: &str, digest: &[u8; 32]) -> String {
+    const ALGS: &[&str] = &[
+        "HS256", "HS384", "HS512", "RS256", "RS384", "RS512", "ES256", "ES384", "ES512", "PS256", "PS384", "PS512",
+        "EdDSA",
+    ];
     let alg = raw_val
         .split('.')
         .next()
         .and_then(base64url_decode_short)
         .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
         .and_then(|v| v.get("alg").and_then(Value::as_str).map(str::to_owned))
-        .filter(|a| {
-            matches!(
-                a.as_str(),
-                "HS256"
-                    | "HS384"
-                    | "HS512"
-                    | "RS256"
-                    | "RS384"
-                    | "RS512"
-                    | "ES256"
-                    | "ES384"
-                    | "ES512"
-                    | "PS256"
-                    | "PS384"
-                    | "PS512"
-                    | "EdDSA"
-            )
-        })
+        .filter(|a| ALGS.contains(&a.as_str()))
         .unwrap_or_else(|| "HS256".to_string());
-    let header_json = format!(r#"{{"alg":"{alg}","typ":"JWT"}}"#);
-    let sub_tag = encode_from_digest(digest, 12, LOWER_ALNUM, b"jw1");
-    let payload_json = format!(r#"{{"sub":"usr_{sub_tag}"}}"#);
+    let header = format!(r#"{{"alg":"{alg}","typ":"JWT"}}"#);
+    let payload = format!(
+        r#"{{"sub":"usr_{}"}}"#,
+        encode_from_digest(digest, 12, LOWER_ALNUM, b"jw1")
+    );
     let sig = encode_from_digest(digest, 43, BASE64URL, b"jw2");
     format!(
         "{}.{}.{}",
-        base64url_encode(header_json.as_bytes()),
-        base64url_encode(payload_json.as_bytes()),
+        base64url_encode(header.as_bytes()),
+        base64url_encode(payload.as_bytes()),
         sig
     )
 }
@@ -1170,8 +1356,7 @@ fn encode_from_digest(digest: &[u8; 32], len: usize, alphabet: &[u8], domain_tag
         hasher.update(digest);
         hasher.update(domain_tag);
         hasher.update(counter.to_le_bytes());
-        let block = hasher.finalize();
-        for &b in block.as_slice() {
+        for &b in hasher.finalize().as_slice() {
             if out.len() >= len {
                 break;
             }
@@ -1182,12 +1367,13 @@ fn encode_from_digest(digest: &[u8; 32], len: usize, alphabet: &[u8], domain_tag
     out
 }
 
-/// Map a keyed 64-bit value onto 198.18.0.0/15 (RFC 2544), skipping .0 and .255 host octets.
 fn benchmark_ip_keyed(keyed: u64) -> String {
-    let host = (keyed % 254) + 1;
-    let third = (keyed >> 8) % 256;
-    let second = 18 + ((keyed >> 16) % 2);
-    format!("198.{second}.{third}.{host}")
+    format!(
+        "198.{}.{}.{}",
+        18 + ((keyed >> 16) % 2),
+        (keyed >> 8) % 256,
+        (keyed % 254) + 1
+    )
 }
 
 #[cfg(test)]
