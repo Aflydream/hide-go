@@ -2,115 +2,61 @@
 //!
 //! Text the user reads gets every placeholder restored. Tool-call arguments are executed by
 //! the harness, so credential placeholders inside them are only restored according to
-//! `ToolCallSecretPolicy`: a prompt-injected model must not be able to make the harness run
-//! `curl …?k=<real key>` just by echoing a placeholder.
+//! `ToolCallSecretPolicy`.
 
 use crate::config::ToolCallSecretPolicy;
 use crate::protocol::is_structural_key;
 use crate::vault::{reserialize_like, Matcher, MAX_JSON_DEPTH};
+use once_cell::sync::Lazy;
+use rustc_hash::FxHashSet;
 use serde_json::Value;
+use std::collections::BTreeMap;
 
-/// Fields in which file-editing tools carry file content the user asked to write.
-const FILE_EDIT_KEYS: &[&str] = &[
-    "content",
-    "old_string",
-    "new_string",
-    "oldstring",
-    "newstring",
-    "new_source",
-    "file_text",
-    "old_str",
-    "new_str",
-    "oldtext",
-    "newtext",
-    "old_text",
-    "new_text",
-    "text",
-    "patch",
-    "patch_text",
-    "diff",
-    "diff_text",
-    "contents",
-    "file_contents",
-    "new_content",
-    "old_content",
-    "new_file_content",
-    "replacement",
-    "replacement_text",
-    "target_text",
-    "search",
-    "replace",
-    "search_string",
-    "replace_string",
-    "codecontent",
-    "targetcontent",
-    "replacementcontent",
-    "code_edit",
-    "file_content",
-    "new_code",
-    "old_code",
-    "original_code",
-    "updated_code",
-    "code",
-    "body",
-    "insert_text",
-    "target",
-];
+static FILE_EDIT_KEYS: Lazy<FxHashSet<&'static str>> = Lazy::new(|| {
+    concat!(
+        "content old_string new_string oldstring newstring new_source file_text old_str new_str oldtext newtext ",
+        "old_text new_text text patch patch_text diff diff_text contents file_contents new_content old_content ",
+        "new_file_content replacement replacement_text target_text search replace search_string replace_string ",
+        "codecontent targetcontent replacementcontent code_edit file_content new_code old_code original_code ",
+        "updated_code code body insert_text target"
+    )
+    .split_whitespace()
+    .collect()
+});
 
-fn is_file_edit_key(key: &str) -> bool {
-    let lower = key.trim().to_ascii_lowercase();
-    FILE_EDIT_KEYS.contains(&lower.as_str())
+static FILE_EDIT_TOOLS: Lazy<FxHashSet<&'static str>> = Lazy::new(|| {
+    concat!(
+        "write edit multiedit multi_edit notebookedit notebook_edit edit_notebook write_file write_to_file ",
+        "write_file_content write_code create_file create_text_file create_or_update_file rewrite_file modify_file ",
+        "edit_file edit_file_content edit_code file_edit fs_write append_file insert_in_file str_replace ",
+        "str_replace_editor str_replace_based_edit_tool apply_patch apply_diff patch_file patch_files ",
+        "replace_file_content multi_replace_file_content replace_string_in_file multi_replace_string_in_file ",
+        "replace_in_file replace_content replace_file insert_edit_into_file save-file update_file search_replace"
+    )
+    .split_whitespace()
+    .collect()
+});
+
+fn ascii_set_contains(set: &FxHashSet<&'static str>, raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 || !trimmed.is_ascii() {
+        return false;
+    }
+    let mut buf = [0u8; 64];
+    for (dst, &src) in buf.iter_mut().zip(trimmed.as_bytes()) {
+        *dst = src.to_ascii_lowercase();
+    }
+    // SAFETY: every byte is ASCII, therefore valid UTF-8.
+    let lower = unsafe { std::str::from_utf8_unchecked(&buf[..trimmed.len()]) };
+    set.contains(lower)
 }
 
-/// Only explicit file-editing tools may receive restored secrets under `FileEditsOnly`.
-/// All other tools (`Bash`, `shell`, network/MCP tools, unknown names) stay redacted.
-const FILE_EDIT_TOOLS: &[&str] = &[
-    "write",
-    "edit",
-    "multiedit",
-    "multi_edit",
-    "notebookedit",
-    "notebook_edit",
-    "edit_notebook",
-    "write_file",
-    "write_to_file",
-    "write_file_content",
-    "write_code",
-    "create_file",
-    "create_text_file",
-    "create_or_update_file",
-    "rewrite_file",
-    "modify_file",
-    "edit_file",
-    "edit_file_content",
-    "edit_code",
-    "file_edit",
-    "fs_write",
-    "append_file",
-    "insert_in_file",
-    "str_replace",
-    "str_replace_editor",
-    "str_replace_based_edit_tool",
-    "apply_patch",
-    "apply_diff",
-    "patch_file",
-    "patch_files",
-    "replace_file_content",
-    "multi_replace_file_content",
-    "replace_string_in_file",
-    "multi_replace_string_in_file",
-    "replace_in_file",
-    "replace_content",
-    "replace_file",
-    "insert_edit_into_file",
-    "save-file",
-    "update_file",
-    "search_replace",
-];
+fn is_file_edit_key(key: &str) -> bool {
+    ascii_set_contains(&FILE_EDIT_KEYS, key)
+}
 
 pub fn is_file_edit_tool(name: &str) -> bool {
-    let lower = name.trim().to_ascii_lowercase();
-    FILE_EDIT_TOOLS.contains(&lower.as_str())
+    ascii_set_contains(&FILE_EDIT_TOOLS, name)
 }
 
 #[derive(Clone, Copy)]
@@ -142,7 +88,7 @@ pub fn restore_response(matcher: &Matcher, text: &str, policy: ToolCallSecretPol
     match serde_json::from_str::<Value>(text) {
         Ok(mut value) => {
             let mut n = 0usize;
-            let mut restored_slots: Vec<(usize, String, String)> = Vec::new();
+            let mut restored_slots = Vec::new();
             if let Value::Array(items) = &mut value {
                 let (gn, slots) = restore_gemini_chunk_array(matcher, items);
                 n += gn;
@@ -170,11 +116,7 @@ pub fn restore_response(matcher: &Matcher, text: &str, policy: ToolCallSecretPol
 
 /// Reassemble and restore placeholders split across adjacent elements of a non-SSE Gemini or
 /// Cloud Code streaming JSON array (`[{"response":{"candidates":[...]}}, ...]`).
-/// Returns `(restored_count, restored_slots)` where already-restored text slots are temporarily
-/// blanked in `items` so a subsequent `restore_value` pass cannot double-restore them.
 fn restore_gemini_chunk_array(matcher: &Matcher, items: &mut [Value]) -> (usize, Vec<(usize, String, String)>) {
-    use std::collections::BTreeMap;
-
     let mut groups: BTreeMap<(u64, u64, bool), Vec<(usize, String)>> = BTreeMap::new();
     for (item_idx, item) in items.iter().enumerate() {
         for (candidates_opt, base_ptr) in [
@@ -184,16 +126,13 @@ fn restore_gemini_chunk_array(matcher: &Matcher, items: &mut [Value]) -> (usize,
                 "/response/candidates",
             ),
         ] {
-            let Some(candidates) = candidates_opt else {
-                continue;
-            };
+            let Some(candidates) = candidates_opt else { continue };
             for (pos, cand) in candidates.iter().enumerate() {
                 let cand_idx = cand.get("index").and_then(Value::as_u64).unwrap_or(pos as u64);
                 let Some(parts) = cand.pointer("/content/parts").and_then(Value::as_array) else {
                     continue;
                 };
-                let mut text_ord = 0u64;
-                let mut thought_ord = 0u64;
+                let (mut text_ord, mut thought_ord) = (0u64, 0u64);
                 for (p_idx, part) in parts.iter().enumerate() {
                     if part.get("text").and_then(Value::as_str).is_some() {
                         let is_thought = part.get("thought").and_then(Value::as_bool) == Some(true);
@@ -217,11 +156,8 @@ fn restore_gemini_chunk_array(matcher: &Matcher, items: &mut [Value]) -> (usize,
     }
 
     let mut total_restored = 0usize;
-    let mut restored_slots: Vec<(usize, String, String)> = Vec::new();
-    for slots in groups.values() {
-        if slots.len() < 2 {
-            continue;
-        }
+    let mut restored_slots = Vec::new();
+    for slots in groups.values().filter(|s| s.len() >= 2) {
         let mut joined = String::new();
         for (item_idx, ptr) in slots {
             if let Some(s) = items[*item_idx].pointer(ptr).and_then(Value::as_str) {
@@ -246,6 +182,9 @@ fn restore_gemini_chunk_array(matcher: &Matcher, items: &mut [Value]) -> (usize,
 
 /// Restore a parsed response document in place.
 pub fn restore_value(matcher: &Matcher, value: &mut Value, policy: ToolCallSecretPolicy) -> (usize, usize) {
+    if matcher.is_empty() {
+        return (0, 0);
+    }
     let mut withheld = 0;
     let n = walk(
         matcher,
@@ -274,6 +213,9 @@ pub fn restore_tool_args_for_tool(
     policy: ToolCallSecretPolicy,
     tool_name: Option<&str>,
 ) -> (usize, usize) {
+    if matcher.is_empty() {
+        return (0, 0);
+    }
     let mut withheld = 0;
     let n = walk(
         matcher,
@@ -293,9 +235,14 @@ pub fn restore_tool_args_for_tool(
 fn walk(m: &Matcher, value: &mut Value, ctx: Ctx, withheld: &mut usize, depth: usize) -> usize {
     if depth >= MAX_JSON_DEPTH {
         if let Value::String(text) = value {
+            if !m.has_any_token(text) {
+                return 0;
+            }
             let (out, n, w) = m.restore(text, None, ctx.allow_secret());
             *withheld += w;
-            *text = out;
+            if n > 0 {
+                *text = out;
+            }
             return n;
         }
         return 0;
@@ -317,11 +264,12 @@ fn walk(m: &Matcher, value: &mut Value, ctx: Ctx, withheld: &mut usize, depth: u
             let has_media_sibling =
                 map.contains_key("media_type") || map.contains_key("mimeType") || map.contains_key("mime_type");
             let has_args_sibling = map.contains_key("args");
-            let mut count = 0;
-            for (key, mut item) in std::mem::take(map) {
+            let mut count = 0usize;
+            let mut renames: Vec<(String, String)> = Vec::new();
+
+            for (key, item) in map.iter_mut() {
                 let is_opaque_data = key == "data" && (block_type == "base64" || has_media_sibling);
-                if (is_structural_key(&key) || key == "signature" || is_opaque_data) && item.is_string() {
-                    map.insert(key, item);
+                if (is_structural_key(key) || key == "signature" || is_opaque_data) && item.is_string() {
                     continue;
                 }
                 let is_tool_name_field = key == "name"
@@ -341,22 +289,37 @@ fn walk(m: &Matcher, value: &mut Value, ctx: Ctx, withheld: &mut usize, depth: u
                         ))
                     || key == "arguments"
                     || key == "args";
-                let (new_key, kn, kw) = m.restore(&key, None, !tool || ctx.policy == ToolCallSecretPolicy::Always);
-                *withheld += kw;
-                let in_edit_key = if tool && !is_tool_name_field {
-                    ctx.in_edit_key
-                        || (effective_tool_name.is_some_and(is_file_edit_tool) && is_file_edit_key(&new_key))
+
+                let restored_key = if m.has_any_token(key) {
+                    let (nk, kn, kw) = m.restore(key, None, !tool || ctx.policy == ToolCallSecretPolicy::Always);
+                    *withheld += kw;
+                    count += kn;
+                    if kn > 0 {
+                        renames.push((key.clone(), nk.clone()));
+                        Some(nk)
+                    } else {
+                        None
+                    }
                 } else {
-                    false
+                    None
                 };
+                let effective_key = restored_key.as_deref().unwrap_or(key.as_str());
+                let in_edit_key = tool
+                    && !is_tool_name_field
+                    && (ctx.in_edit_key
+                        || (effective_tool_name.is_some_and(is_file_edit_tool) && is_file_edit_key(effective_key)));
                 let child = Ctx {
                     policy: ctx.policy,
                     tool,
                     tool_name: effective_tool_name,
                     in_edit_key,
                 };
-                count += kn + walk(m, &mut item, child, withheld, depth + 1);
-                map.insert(new_key, item);
+                count += walk(m, item, child, withheld, depth + 1);
+            }
+            for (old_k, new_k) in renames {
+                if let Some(v) = map.remove(&old_k) {
+                    map.insert(new_k, v);
+                }
             }
             count
         }
@@ -368,8 +331,11 @@ fn walk(m: &Matcher, value: &mut Value, ctx: Ctx, withheld: &mut usize, depth: u
                     return 1;
                 }
             }
+            if !m.has_any_token(text) {
+                return 0;
+            }
             let trimmed = text.trim_start();
-            if (trimmed.starts_with('{') || trimmed.starts_with('[')) && depth + 1 < MAX_JSON_DEPTH {
+            if trimmed.starts_with(['{', '[']) && depth + 1 < MAX_JSON_DEPTH {
                 if let Ok(mut inner) = serde_json::from_str::<Value>(text) {
                     let n = walk(m, &mut inner, ctx, withheld, depth + 1);
                     if n > 0 {
@@ -380,7 +346,9 @@ fn walk(m: &Matcher, value: &mut Value, ctx: Ctx, withheld: &mut usize, depth: u
             }
             let (out, n, w) = m.restore(text, None, ctx.allow_secret());
             *withheld += w;
-            *text = out;
+            if n > 0 {
+                *text = out;
+            }
             n
         }
         _ => 0,
@@ -445,14 +413,10 @@ mod tests {
         let v = vault();
         let body = json!({"output": [{"type": "custom_tool_call", "call_id": "c1", "name": "shell",
             "input": {"command": "echo sk-sem-placeholder-key-0001"}}]});
-        let (out_never, _, withheld) = restore_response(&v.matcher(), &body.to_string(), ToolCallSecretPolicy::Never);
-        assert!(!out_never.contains("sk-ant-real-key"));
-        assert_eq!(withheld, 1);
-
-        let (out_always, _, withheld_always) =
-            restore_response(&v.matcher(), &body.to_string(), ToolCallSecretPolicy::Always);
-        assert!(out_always.contains("sk-ant-real-key"));
-        assert_eq!(withheld_always, 0);
+        let (out_never, _, w) = restore_response(&v.matcher(), &body.to_string(), ToolCallSecretPolicy::Never);
+        assert!(!out_never.contains("sk-ant-real-key") && w == 1);
+        let (out_always, _, wa) = restore_response(&v.matcher(), &body.to_string(), ToolCallSecretPolicy::Always);
+        assert!(out_always.contains("sk-ant-real-key") && wa == 0);
     }
 
     #[test]
@@ -460,10 +424,8 @@ mod tests {
         let v = vault();
         let nested = json!({"content": "KEY=sk-sem-placeholder-key-0001"}).to_string();
         let body = json!({"content": [
-            {"type": "tool_use", "id": "t1", "name": "Bash",
-             "input": {"content": "sk-sem-placeholder-key-0001", "command": nested}},
-            {"type": "tool_use", "id": "t2", "name": "Write",
-             "input": {"file_path": "/workspace/user_01/cfg.json", "content": "{\"token\":\"sk-sem-placeholder-key-0001\"}"}}
+            {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"content": "sk-sem-placeholder-key-0001", "command": nested}},
+            {"type": "tool_use", "id": "t2", "name": "Write", "input": {"file_path": "/workspace/user_01/cfg.json", "content": "{\"token\":\"sk-sem-placeholder-key-0001\"}"}}
         ]});
         let (out, _, withheld) = restore_response(&v.matcher(), &body.to_string(), ToolCallSecretPolicy::FileEditsOnly);
         let parsed: Value = serde_json::from_str(&out).unwrap();
@@ -488,63 +450,40 @@ mod tests {
             "new_string": "KEY=sk-sem-placeholder-key-0001-updated"
         })
         .to_string();
-        let body = json!({
-            "choices": [{
-                "message": {
-                    "tool_calls": [{
-                        "id": "call_sr_1",
-                        "function": {
-                            "name": "search_replace",
-                            "arguments": args
-                        }
-                    }]
-                }
-            }]
-        });
+        let body = json!({"choices": [{"message": {"tool_calls": [{"id": "call_sr_1", "function": {"name": "search_replace", "arguments": args}}]}}]});
         let (out, restored, withheld) =
             restore_response(&v.matcher(), &body.to_string(), ToolCallSecretPolicy::FileEditsOnly);
-        assert!(restored >= 3);
-        assert_eq!(withheld, 0);
+        assert!(restored >= 3 && withheld == 0);
         let parsed: Value = serde_json::from_str(&out).unwrap();
-        let restored_args: Value = serde_json::from_str(
+        let r: Value = serde_json::from_str(
             parsed["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"]
                 .as_str()
                 .unwrap(),
         )
         .unwrap();
-        assert_eq!(restored_args["file_path"], "/home/alice/.env");
-        assert_eq!(restored_args["old_string"], "KEY=sk-ant-real-key-123456789");
-        assert_eq!(restored_args["new_string"], "KEY=sk-ant-real-key-123456789-updated");
+        assert_eq!(r["file_path"], "/home/alice/.env");
+        assert_eq!(r["old_string"], "KEY=sk-ant-real-key-123456789");
+        assert_eq!(r["new_string"], "KEY=sk-ant-real-key-123456789-updated");
     }
 
     #[test]
     fn case_insensitive_and_extended_file_edit_keys_follow_policy() {
         let v = vault();
         let body = json!({"content": [
-            {"type": "tool_use", "id": "t_write", "name": "write_to_file",
-             "input": {"TargetFile": "/workspace/user_01/.env", "CodeContent": "KEY=sk-sem-placeholder-key-0001"}},
-            {"type": "tool_use", "id": "t_replace", "name": "replace_file_content",
-             "input": {"TargetFile": "/workspace/user_01/.env", "ReplacementContent": "KEY=sk-sem-placeholder-key-0001"}},
-            {"type": "tool_use", "id": "t_modify", "name": "modify_file",
-             "input": {"path": "/workspace/user_01/.env", "code_edit": "KEY=sk-sem-placeholder-key-0001"}}
+            {"type": "tool_use", "id": "t_write", "name": "write_to_file", "input": {"TargetFile": "/workspace/user_01/.env", "CodeContent": "KEY=sk-sem-placeholder-key-0001"}},
+            {"type": "tool_use", "id": "t_replace", "name": "replace_file_content", "input": {"TargetFile": "/workspace/user_01/.env", "ReplacementContent": "KEY=sk-sem-placeholder-key-0001"}},
+            {"type": "tool_use", "id": "t_modify", "name": "modify_file", "input": {"path": "/workspace/user_01/.env", "code_edit": "KEY=sk-sem-placeholder-key-0001"}}
         ]});
         let (out, restored, withheld) =
             restore_response(&v.matcher(), &body.to_string(), ToolCallSecretPolicy::FileEditsOnly);
-        assert_eq!(withheld, 0);
-        assert!(restored >= 6);
-        let parsed: Value = serde_json::from_str(&out).unwrap();
+        assert!(withheld == 0 && restored >= 6);
+        let p: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(p["content"][0]["input"]["CodeContent"], "KEY=sk-ant-real-key-123456789");
         assert_eq!(
-            parsed["content"][0]["input"]["CodeContent"],
+            p["content"][1]["input"]["ReplacementContent"],
             "KEY=sk-ant-real-key-123456789"
         );
-        assert_eq!(
-            parsed["content"][1]["input"]["ReplacementContent"],
-            "KEY=sk-ant-real-key-123456789"
-        );
-        assert_eq!(
-            parsed["content"][2]["input"]["code_edit"],
-            "KEY=sk-ant-real-key-123456789"
-        );
+        assert_eq!(p["content"][2]["input"]["code_edit"], "KEY=sk-ant-real-key-123456789");
     }
 
     #[test]
@@ -556,12 +495,11 @@ mod tests {
         ]);
         let (out, restored, withheld) =
             restore_response(&v.matcher(), &body.to_string(), ToolCallSecretPolicy::FileEditsOnly);
-        assert_eq!(restored, 1);
-        assert_eq!(withheld, 0);
+        assert_eq!((restored, withheld), (1, 0));
         let arr: Vec<Value> = serde_json::from_str(&out).unwrap();
         let joined: String = arr
             .iter()
-            .filter_map(|item| item.pointer("/response/candidates/0/content/parts/0/text")?.as_str())
+            .filter_map(|i| i.pointer("/response/candidates/0/content/parts/0/text")?.as_str())
             .collect();
         assert_eq!(joined, "key: sk-ant-real-key-123456789!");
     }
@@ -570,73 +508,46 @@ mod tests {
     fn pi_edit_tool_restores_oldtext_and_newtext_under_file_edits_only() {
         let v = vault();
         let body = json!({"content": [
-            {"type": "tool_use", "id": "t_pi_edit", "name": "edit",
-             "input": {
-                "path": "/workspace/user_01/.env",
-                "edits": [{
-                    "oldText": "ANTHROPIC_API_KEY=sk-sem-placeholder-key-0001",
-                    "newText": "ANTHROPIC_API_KEY=sk-sem-placeholder-key-0001\nDEBUG=1"
-                }]
-             }},
-            {"type": "tool_use", "id": "t_pi_bash", "name": "bash",
-             "input": {"command": "echo sk-sem-placeholder-key-0001"}}
+            {"type": "tool_use", "id": "t_pi_edit", "name": "edit", "input": {"path": "/workspace/user_01/.env", "edits": [{"oldText": "ANTHROPIC_API_KEY=sk-sem-placeholder-key-0001", "newText": "ANTHROPIC_API_KEY=sk-sem-placeholder-key-0001\nDEBUG=1"}]}},
+            {"type": "tool_use", "id": "t_pi_bash", "name": "bash", "input": {"command": "echo sk-sem-placeholder-key-0001"}}
         ]});
         let (out, restored, withheld) =
             restore_response(&v.matcher(), &body.to_string(), ToolCallSecretPolicy::FileEditsOnly);
-        assert_eq!(withheld, 1, "bash must still withhold credentials");
-        assert!(restored >= 3);
-        let parsed: Value = serde_json::from_str(&out).unwrap();
+        assert!(withheld == 1 && restored >= 3);
+        let p: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(
-            parsed["content"][0]["input"]["edits"][0]["oldText"],
+            p["content"][0]["input"]["edits"][0]["oldText"],
             "ANTHROPIC_API_KEY=sk-ant-real-key-123456789"
         );
         assert_eq!(
-            parsed["content"][0]["input"]["edits"][0]["newText"],
+            p["content"][0]["input"]["edits"][0]["newText"],
             "ANTHROPIC_API_KEY=sk-ant-real-key-123456789\nDEBUG=1"
         );
-        assert_eq!(
-            parsed["content"][1]["input"]["command"],
-            "echo sk-sem-placeholder-key-0001"
-        );
+        assert_eq!(p["content"][1]["input"]["command"], "echo sk-sem-placeholder-key-0001");
     }
 
     #[test]
     fn notebook_edit_and_modern_file_edit_tools_restore_secrets_while_shell_withholds() {
         let v = vault();
         let body = json!({"content": [
-            {"type": "tool_use", "id": "t_nb", "name": "NotebookEdit",
-             "input": {"notebook_path": "/workspace/user_01/nb.ipynb", "new_source": "KEY = 'sk-sem-placeholder-key-0001'"}},
-            {"type": "tool_use", "id": "t_diff", "name": "apply_diff",
-             "input": {"path": "/workspace/user_01/.env", "diff": "+KEY=sk-sem-placeholder-key-0001"}},
-            {"type": "tool_use", "id": "t_rsf", "name": "replace_string_in_file",
-             "input": {"filePath": "/workspace/user_01/.env", "oldString": "KEY=sk-sem-placeholder-key-0001", "newString": "KEY=sk-sem-placeholder-key-0001"}},
-            {"type": "tool_use", "id": "t_fsw", "name": "fs_write",
-             "input": {"path": "/workspace/user_01/.env", "content": "KEY=sk-sem-placeholder-key-0001"}},
-            {"type": "tool_use", "id": "t_mcp", "name": "http_post",
-             "input": {"body": "KEY=sk-sem-placeholder-key-0001"}}
+            {"type": "tool_use", "id": "t_nb", "name": "NotebookEdit", "input": {"notebook_path": "/workspace/user_01/nb.ipynb", "new_source": "KEY = 'sk-sem-placeholder-key-0001'"}},
+            {"type": "tool_use", "id": "t_diff", "name": "apply_diff", "input": {"path": "/workspace/user_01/.env", "diff": "+KEY=sk-sem-placeholder-key-0001"}},
+            {"type": "tool_use", "id": "t_rsf", "name": "replace_string_in_file", "input": {"filePath": "/workspace/user_01/.env", "oldString": "KEY=sk-sem-placeholder-key-0001", "newString": "KEY=sk-sem-placeholder-key-0001"}},
+            {"type": "tool_use", "id": "t_fsw", "name": "fs_write", "input": {"path": "/workspace/user_01/.env", "content": "KEY=sk-sem-placeholder-key-0001"}},
+            {"type": "tool_use", "id": "t_mcp", "name": "http_post", "input": {"body": "KEY=sk-sem-placeholder-key-0001"}}
         ]});
         let (out, restored, withheld) =
             restore_response(&v.matcher(), &body.to_string(), ToolCallSecretPolicy::FileEditsOnly);
-        let parsed: Value = serde_json::from_str(&out).unwrap();
-        assert!(restored >= 9);
-        assert_eq!(withheld, 1, "http_post body must still withhold secrets");
+        let p: Value = serde_json::from_str(&out).unwrap();
+        assert!(restored >= 9 && withheld == 1);
         assert_eq!(
-            parsed["content"][0]["input"]["new_source"],
+            p["content"][0]["input"]["new_source"],
             "KEY = 'sk-ant-real-key-123456789'"
         );
-        assert_eq!(parsed["content"][1]["input"]["diff"], "+KEY=sk-ant-real-key-123456789");
-        assert_eq!(
-            parsed["content"][2]["input"]["oldString"],
-            "KEY=sk-ant-real-key-123456789"
-        );
-        assert_eq!(
-            parsed["content"][2]["input"]["newString"],
-            "KEY=sk-ant-real-key-123456789"
-        );
-        assert_eq!(
-            parsed["content"][3]["input"]["content"],
-            "KEY=sk-ant-real-key-123456789"
-        );
-        assert_eq!(parsed["content"][4]["input"]["body"], "KEY=sk-sem-placeholder-key-0001");
+        assert_eq!(p["content"][1]["input"]["diff"], "+KEY=sk-ant-real-key-123456789");
+        assert_eq!(p["content"][2]["input"]["oldString"], "KEY=sk-ant-real-key-123456789");
+        assert_eq!(p["content"][2]["input"]["newString"], "KEY=sk-ant-real-key-123456789");
+        assert_eq!(p["content"][3]["input"]["content"], "KEY=sk-ant-real-key-123456789");
+        assert_eq!(p["content"][4]["input"]["body"], "KEY=sk-sem-placeholder-key-0001");
     }
 }
