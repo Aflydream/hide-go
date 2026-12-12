@@ -451,6 +451,12 @@ pub struct TrafficAuditRecord {
     /// Telemetry and bulk-upload audit signals detected for this request
     #[serde(default)]
     pub audit_signals: Vec<crate::audit::AuditSignal>,
+    /// Files discovered inside packaged/archive/multipart/batch uploads for this request
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub uploaded_files: Vec<crate::upload_inspector::UploadedFileEntry>,
+    /// Total number of uploaded files discovered (may exceed `uploaded_files.len()` when capped)
+    #[serde(default)]
+    pub uploaded_file_total: usize,
     /// Number of tokens/identifiers mapped and restored
     pub restored_count: usize,
     /// Credential placeholders deliberately left unresolved inside tool-call arguments
@@ -490,6 +496,12 @@ pub struct TrafficAuditSummary {
     pub top_severity: Option<String>,
     #[serde(default)]
     pub audit_signals: Vec<crate::audit::AuditSignal>,
+    #[serde(default)]
+    pub uploaded_file_count: usize,
+    #[serde(default)]
+    pub sensitive_file_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub uploaded_files_preview: Vec<String>,
     pub restored_count: usize,
     pub withheld_count: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -524,6 +536,13 @@ impl From<&TrafficAuditRecord> for TrafficAuditSummary {
             finding_count: r.findings.iter().map(|f| f.count).sum(),
             top_severity: r.findings.iter().map(|f| f.severity.clone()).max_by_key(|s| rank(s)),
             audit_signals: r.audit_signals.clone(),
+            uploaded_file_count: r.uploaded_file_total.max(r.uploaded_files.len()),
+            sensitive_file_count: r
+                .uploaded_files
+                .iter()
+                .filter(|f| f.risk == crate::upload_inspector::UploadedFileRisk::Sensitive)
+                .count(),
+            uploaded_files_preview: r.uploaded_files.iter().take(4).map(|f| f.path.clone()).collect(),
             restored_count: r.restored_count,
             withheld_count: r.withheld_count,
             client_process: r.client_process.clone(),

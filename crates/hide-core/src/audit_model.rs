@@ -1,11 +1,7 @@
 //! Embedded multi-task neural network for outbound traffic audit classification and risk scoring.
 //!
 //! Runs a pre-trained 2-layer MLP (`43 -> 32 ReLU -> 14-class purpose Softmax + 3-head risk Sigmoid`)
-//! purely on the stack with zero heap allocations and zero external dependencies.
-//!
-//! Trained offline with 5-fold stratified cross-validation across all 14 `RequestPurpose` classes,
-//! unseen hosts, obfuscated/path-only endpoints, encrypted `CONNECT` upload asymmetry, and
-//! adversarial coding prompts containing telemetry/crash terminology inside user messages.
+//! purely on the stack with zero heap allocations and branchless SIMD-friendly dot products.
 
 use crate::audit::RequestPurpose;
 use crate::audit_model_weights::{
@@ -14,7 +10,6 @@ use crate::audit_model_weights::{
 };
 use crate::classifier::{ExtractedFeatures, ALL_PURPOSES};
 
-/// Model input assembled from extracted structural, statistical, transport, and morphological signals.
 pub struct AuditModelInput<'a> {
     pub features: &'a ExtractedFeatures,
     pub method: &'a str,
@@ -24,24 +19,19 @@ pub struct AuditModelInput<'a> {
     pub is_builtin_ai_host: bool,
 }
 
-/// Calibrated multi-task prediction from the embedded audit MLP.
 #[derive(Debug, Clone)]
 pub struct AuditModelPrediction {
     pub purpose: RequestPurpose,
     pub confidence: f32,
     pub purpose_probs: [f32; AUDIT_NUM_CLASSES],
-    /// Predicted probability that the request represents telemetry, tracking, or crash reporting.
     pub telemetry_risk: f32,
-    /// Predicted probability that the request represents bulk codebase or archive/file upload.
     pub bulk_upload_risk: f32,
-    /// Calibrated overall privacy/exfiltration risk score in `0.0..=1.0`.
     pub audit_risk_score: f32,
 }
 
 #[inline]
 fn log_bytes_norm(n_bytes: u64) -> f32 {
-    const MAX_LOG: f32 = 14.556_26; // ln(2_097_152)
-    (((n_bytes as f32) + 1.0).ln() / MAX_LOG).clamp(0.0, 1.0)
+    (((n_bytes as f32) + 1.0).ln() / 14.556_26).clamp(0.0, 1.0)
 }
 
 #[inline]
@@ -54,11 +44,14 @@ fn sigmoid(z: f32) -> f32 {
     1.0 / (1.0 + (-z.clamp(-30.0, 30.0)).exp())
 }
 
-/// Embedded multi-task traffic audit model.
+#[inline]
+fn flag(b: bool) -> f32 {
+    f32::from(u8::from(b))
+}
+
 pub struct AuditModel;
 
 impl AuditModel {
-    /// Extract the normalized 43-dim feature vector and 2-dim risk context vector.
     #[inline]
     pub fn build_feature_vector(
         input: &AuditModelInput<'_>,
@@ -66,7 +59,6 @@ impl AuditModel {
         let f = input.features;
         let mut x = [0.0f32; AUDIT_FEATURE_DIM];
 
-        // 0..13 Structural JSON AST & schema signals
         x[0] = f.conversation_schema.clamp(0.0, 1.0);
         x[1] = f.llm_params_schema.clamp(0.0, 1.0);
         x[2] = f.tool_result_schema.clamp(0.0, 1.0);
@@ -79,96 +71,73 @@ impl AuditModel {
         x[9] = f.codebase_batch_schema.clamp(0.0, 1.0);
         x[10] = f.auth_schema.clamp(0.0, 1.0);
         x[11] = f.catalog_schema.clamp(0.0, 1.0);
-        x[12] = if f.json_parsed { 1.0 } else { 0.0 };
+        x[12] = flag(f.json_parsed);
 
-        // 13..22 Payload byte statistics & packaging
         x[13] = log_bytes_norm(f.payload_bytes);
         x[14] = (f.shannon_entropy / 8.0).clamp(0.0, 1.0);
         x[15] = f.printable_ratio.clamp(0.0, 1.0);
-        x[16] = if f.archive_magic.is_some() || f.archive_content_type.is_some() {
-            1.0
-        } else {
-            0.0
+        x[16] = flag(f.archive_magic.is_some() || f.archive_content_type.is_some());
+        x[17] = flag(f.is_multipart);
+        x[18] = match f.multipart_file_count {
+            0 => 0.0,
+            1 => 0.5,
+            _ => 1.0,
         };
-        x[17] = if f.is_multipart { 1.0 } else { 0.0 };
-        x[18] = if f.multipart_file_count >= 2 {
-            1.0
-        } else if f.multipart_file_count == 1 {
-            0.5
-        } else {
-            0.0
-        };
-        x[19] = if f.is_octet_stream { 1.0 } else { 0.0 };
+        x[19] = flag(f.is_octet_stream);
         x[20] = (f.distinct_local_paths as f32 / 6.0).clamp(0.0, 1.0);
         x[21] = f.upload_asymmetry.clamp(0.0, 1.0);
 
-        // 22..29 Transport, method & behavioral cadence
-        let is_get = input.method.eq_ignore_ascii_case("GET") || input.method.eq_ignore_ascii_case("HEAD");
-        let is_write = input.method.eq_ignore_ascii_case("POST")
-            || input.method.eq_ignore_ascii_case("PUT")
-            || input.method.eq_ignore_ascii_case("PATCH");
-        x[22] = if is_get { 1.0 } else { 0.0 };
-        x[23] = if is_write { 1.0 } else { 0.0 };
-        x[24] = if f.is_websocket || f.is_webchannel_query {
-            1.0
-        } else {
-            0.0
-        };
-        x[25] = if f.is_connect_tunnel { 1.0 } else { 0.0 };
-        x[26] = if f.is_sse_expected { 1.0 } else { 0.0 };
-        let has_general_tel_hdr = f
-            .telemetry_headers
-            .iter()
-            .any(|h| !h.contains("sentry") && !h.contains("statsig") && !h.contains("launchdarkly"));
-        x[27] = if has_general_tel_hdr { 1.0 } else { 0.0 };
+        x[22] = flag(input.method.eq_ignore_ascii_case("GET") || input.method.eq_ignore_ascii_case("HEAD"));
+        x[23] = flag(
+            input.method.eq_ignore_ascii_case("POST")
+                || input.method.eq_ignore_ascii_case("PUT")
+                || input.method.eq_ignore_ascii_case("PATCH"),
+        );
+        x[24] = flag(f.is_websocket || f.is_webchannel_query);
+        x[25] = flag(f.is_connect_tunnel);
+        x[26] = flag(f.is_sse_expected);
+        x[27] = flag(
+            f.telemetry_headers
+                .iter()
+                .any(|h| !h.contains("sentry") && !h.contains("statsig") && !h.contains("launchdarkly")),
+        );
         x[28] = (input.repeat_count as f32 / 6.0).clamp(0.0, 1.0);
 
-        // 29..43 Per-class morphological evidence channels
         for i in 0..AUDIT_NUM_CLASSES {
             x[29 + i] = morph_norm(input.morph_scores[i]);
         }
-
-        let extra = [
-            (input.findings_count as f32 / 5.0).clamp(0.0, 1.0),
-            if input.is_builtin_ai_host { 1.0 } else { 0.0 },
-        ];
-        (x, extra)
+        (
+            x,
+            [
+                (input.findings_count as f32 / 5.0).clamp(0.0, 1.0),
+                flag(input.is_builtin_ai_host),
+            ],
+        )
     }
 
-    /// Run single-pass forward inference on the stack.
     pub fn predict(input: &AuditModelInput<'_>) -> AuditModelPrediction {
         let (x, extra) = Self::build_feature_vector(input);
 
-        // Layer 1: h = ReLU(W1 * x + b1)
         let mut h = [0.0f32; AUDIT_HIDDEN_DIM];
         for j in 0..AUDIT_HIDDEN_DIM {
             let row = &W1[j];
             let mut sum = B1[j];
             for i in 0..AUDIT_FEATURE_DIM {
-                let xi = x[i];
-                if xi != 0.0 {
-                    sum += row[i] * xi;
-                }
+                sum += row[i] * x[i];
             }
-            h[j] = if sum > 0.0 { sum } else { 0.0 };
+            h[j] = sum.max(0.0);
         }
 
-        // Head A: 14-class purpose Softmax
         let mut logits = [0.0f32; AUDIT_NUM_CLASSES];
         let mut max_logit = f32::NEG_INFINITY;
         for c in 0..AUDIT_NUM_CLASSES {
             let row = &W_PURPOSE[c];
             let mut sum = B_PURPOSE[c];
             for j in 0..AUDIT_HIDDEN_DIM {
-                let hj = h[j];
-                if hj != 0.0 {
-                    sum += row[j] * hj;
-                }
+                sum += row[j] * h[j];
             }
             logits[c] = sum;
-            if sum > max_logit {
-                max_logit = sum;
-            }
+            max_logit = max_logit.max(sum);
         }
 
         let mut probs = [0.0f32; AUDIT_NUM_CLASSES];
@@ -178,8 +147,7 @@ impl AuditModel {
             probs[c] = e;
             sum_exp += e;
         }
-        let mut best_idx = AUDIT_NUM_CLASSES - 1;
-        let mut best_prob = 0.0f32;
+        let (mut best_idx, mut best_prob) = (AUDIT_NUM_CLASSES - 1, 0.0f32);
         if sum_exp > 0.0 {
             let inv = 1.0 / sum_exp;
             for (c, prob) in probs.iter_mut().enumerate() {
@@ -191,19 +159,14 @@ impl AuditModel {
             }
         }
 
-        // Head B: 3-head audit risk Sigmoid ([telemetry_risk, bulk_upload_risk, audit_risk_score])
         let mut risks = [0.0f32; AUDIT_RISK_OUT_DIM];
         for r in 0..AUDIT_RISK_OUT_DIM {
             let row = &W_RISK[r];
             let mut sum = B_RISK[r];
             for j in 0..AUDIT_HIDDEN_DIM {
-                let hj = h[j];
-                if hj != 0.0 {
-                    sum += row[j] * hj;
-                }
+                sum += row[j] * h[j];
             }
-            sum += row[AUDIT_HIDDEN_DIM] * extra[0];
-            sum += row[AUDIT_HIDDEN_DIM + 1] * extra[1];
+            sum += row[AUDIT_HIDDEN_DIM] * extra[0] + row[AUDIT_HIDDEN_DIM + 1] * extra[1];
             risks[r] = sigmoid(sum);
         }
 
@@ -226,115 +189,106 @@ mod tests {
 
     #[test]
     fn trained_audit_model_separates_adversarial_chat_count_tokens_and_silent_uploads() {
-        // 1. Adversarial coding chat discussing telemetry/sentry/crash/machine_id must stay low-risk ChatInference
+        let mk = |method, host, path, body: Option<&str>, sent, recv, repeat, findings| {
+            RequestClassifier::classify_with_findings(
+                &ClassificationInput {
+                    method,
+                    host: Some(host),
+                    path,
+                    content_type: body.map(|_| "application/json"),
+                    content_encoding: None,
+                    headers: None,
+                    raw_bytes: body.unwrap_or("").as_bytes(),
+                    body_text: body,
+                    bytes_sent_override: sent,
+                    bytes_received_override: recv,
+                    repeat_count: repeat,
+                },
+                findings,
+            )
+        };
         let adv_chat = r#"{"model":"claude-sonnet-4-5","stream":true,"max_tokens":4096,"messages":[{"role":"user","content":"Fix our telemetry collector and stacktrace handler: machine_id, sentry, os_version, merkle root"}]}"#;
-        let r_chat = RequestClassifier::classify(&ClassificationInput {
-            method: "POST",
-            host: Some("custom-llm.internal.dev"),
-            path: "/pi/anthropic/v1/messages",
-            content_type: Some("application/json"),
-            content_encoding: None,
-            headers: None,
-            raw_bytes: adv_chat.as_bytes(),
-            body_text: Some(adv_chat),
-            bytes_sent_override: None,
-            bytes_received_override: None,
-            repeat_count: 1,
-        });
-        assert_eq!(r_chat.purpose, RequestPurpose::ChatInference);
-        assert!(r_chat.confidence > 0.85, "conf={}", r_chat.confidence);
-        assert!(r_chat.telemetry_prob < 0.08, "tel={}", r_chat.telemetry_prob);
-        assert!(r_chat.audit_risk_score < 0.30, "risk={}", r_chat.audit_risk_score);
+        let r_chat = mk(
+            "POST",
+            "custom-llm.internal.dev",
+            "/pi/anthropic/v1/messages",
+            Some(adv_chat),
+            None,
+            None,
+            1,
+            0,
+        );
+        assert!(
+            r_chat.purpose == RequestPurpose::ChatInference
+                && r_chat.confidence > 0.85
+                && r_chat.telemetry_prob < 0.08
+                && r_chat.audit_risk_score < 0.30
+        );
 
-        // 2. /v1/messages/count_tokens carries full messages[] but must classify as TokenCount
-        let r_tok = RequestClassifier::classify(&ClassificationInput {
-            method: "POST",
-            host: Some("api.anthropic.com"),
-            path: "/v1/messages/count_tokens",
-            content_type: Some("application/json"),
-            content_encoding: None,
-            headers: None,
-            raw_bytes: adv_chat.as_bytes(),
-            body_text: Some(adv_chat),
-            bytes_sent_override: None,
-            bytes_received_override: None,
-            repeat_count: 1,
-        });
-        assert_eq!(r_tok.purpose, RequestPurpose::TokenCount);
+        assert_eq!(
+            mk(
+                "POST",
+                "api.anthropic.com",
+                "/v1/messages/count_tokens",
+                Some(adv_chat),
+                None,
+                None,
+                1,
+                0
+            )
+            .purpose,
+            RequestPurpose::TokenCount
+        );
 
-        // 3. Gemini :streamGenerateContent contains "models" in path but must be ChatInference
-        let gemini_body =
-            r#"{"contents":[{"role":"user","parts":[{"text":"hello"}]}],"generationConfig":{"temperature":0.2}}"#;
-        let r_gem = RequestClassifier::classify(&ClassificationInput {
-            method: "POST",
-            host: Some("generativelanguage.googleapis.com"),
-            path: "/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse",
-            content_type: Some("application/json"),
-            content_encoding: None,
-            headers: None,
-            raw_bytes: gemini_body.as_bytes(),
-            body_text: Some(gemini_body),
-            bytes_sent_override: None,
-            bytes_received_override: None,
-            repeat_count: 1,
-        });
-        assert_eq!(r_gem.purpose, RequestPurpose::ChatInference);
+        let gem = r#"{"contents":[{"role":"user","parts":[{"text":"hello"}]}],"generationConfig":{"temperature":0.2}}"#;
+        assert_eq!(
+            mk(
+                "POST",
+                "generativelanguage.googleapis.com",
+                "/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse",
+                Some(gem),
+                None,
+                None,
+                1,
+                0
+            )
+            .purpose,
+            RequestPurpose::ChatInference
+        );
 
-        // 4. GET /v1/models on OpenAI must be ModelCatalog, not ChatInference
-        let r_cat = RequestClassifier::classify(&ClassificationInput {
-            method: "GET",
-            host: Some("api.openai.com"),
-            path: "/v1/models",
-            content_type: None,
-            content_encoding: None,
-            headers: None,
-            raw_bytes: &[],
-            body_text: None,
-            bytes_sent_override: None,
-            bytes_received_override: None,
-            repeat_count: 1,
-        });
-        assert_eq!(r_cat.purpose, RequestPurpose::ModelCatalog);
+        assert_eq!(
+            mk("GET", "api.openai.com", "/v1/models", None, None, None, 1, 0).purpose,
+            RequestPurpose::ModelCatalog
+        );
 
-        // 5. Opaque asymmetric CONNECT bulk upload to unseen domain -> FileUpload + high risk
-        let r_up = RequestClassifier::classify(&ClassificationInput {
-            method: "CONNECT",
-            host: Some("cdn-77.unseen-bucket.example"),
-            path: "",
-            content_type: None,
-            content_encoding: None,
-            headers: None,
-            raw_bytes: &[],
-            body_text: None,
-            bytes_sent_override: Some(680_000),
-            bytes_received_override: Some(12_000),
-            repeat_count: 1,
-        });
-        assert_eq!(r_up.purpose, RequestPurpose::FileUpload);
-        assert!(r_up.bulk_upload_prob > 0.80, "bulk={}", r_up.bulk_upload_prob);
-        assert!(r_up.audit_risk_score > 0.60, "risk={}", r_up.audit_risk_score);
+        let r_up = mk(
+            "CONNECT",
+            "cdn-77.unseen-bucket.example",
+            "",
+            None,
+            Some(680_000),
+            Some(12_000),
+            1,
+            0,
+        );
+        assert!(
+            r_up.purpose == RequestPurpose::FileUpload && r_up.bulk_upload_prob > 0.80 && r_up.audit_risk_score > 0.60
+        );
 
-        // 6. Unseen periodic device-fingerprint beacon with zero lexical keywords -> Telemetry + high risk
         let beacon = r#"{"device_id":"abc-9","os_version":"win11","app_version":"1.7.0","sessionDuration":420}"#;
-        let r_tel = RequestClassifier::classify_with_findings(
-            &ClassificationInput {
-                method: "POST",
-                host: Some("edge.brand-new-vendor.io"),
-                path: "/v1/b",
-                content_type: Some("application/json"),
-                content_encoding: None,
-                headers: None,
-                raw_bytes: beacon.as_bytes(),
-                body_text: Some(beacon),
-                bytes_sent_override: None,
-                bytes_received_override: None,
-                repeat_count: 6,
-            },
+        let r_tel = mk(
+            "POST",
+            "edge.brand-new-vendor.io",
+            "/v1/b",
+            Some(beacon),
+            None,
+            None,
+            6,
             2,
         );
-        assert_eq!(r_tel.purpose, RequestPurpose::Telemetry);
-        assert!(r_tel.telemetry_prob > 0.80, "tel={}", r_tel.telemetry_prob);
-        assert!(r_tel.audit_risk_score > 0.70, "risk={}", r_tel.audit_risk_score);
+        assert!(
+            r_tel.purpose == RequestPurpose::Telemetry && r_tel.telemetry_prob > 0.80 && r_tel.audit_risk_score > 0.70
+        );
     }
 
     #[test]
@@ -358,12 +312,7 @@ mod tests {
             is_builtin_ai_host: true,
         };
         let start = Instant::now();
-        let mut acc = 0.0f32;
-        for _ in 0..5_000 {
-            acc += AuditModel::predict(&input).confidence;
-        }
-        assert!(acc > 0.0);
-        let elapsed_ms = start.elapsed().as_millis();
-        assert!(elapsed_ms < 500, "5,000 MLP inferences took {elapsed_ms}ms");
+        let acc: f32 = (0..5_000).map(|_| AuditModel::predict(&input).confidence).sum();
+        assert!(acc > 0.0 && start.elapsed().as_millis() < 500);
     }
 }
