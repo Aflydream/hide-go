@@ -1,4 +1,9 @@
 use crate::all_hide::AllHideEngine;
+use crate::audit::{
+    analyze_http_request, classify_host_purpose, classify_host_risk_and_purpose, has_feature_flag_path,
+    has_telemetry_signal, summarize_harness_audit, AuditSeverity, AuditSignal, AuditSignalKind, HarnessAuditSummary,
+    HostRiskKind, HttpAuditVerdict, RequestPurpose,
+};
 use crate::ca::{CaManager, RealCaTrustAdapter};
 use crate::coexistence::{
     detect_external_redaction_in_request, detect_external_redaction_in_text, inspect_coexistence, CoexistenceTracker,
@@ -31,6 +36,7 @@ use crate::runtime_monitor::{
 use crate::scanner::{validate_custom_rules, ProjectScanner};
 use crate::sse_restorer::SseRestorer;
 use crate::system_proxy::{is_system_proxy_active_for_port, sync_system_proxy_runtime};
+use crate::upload_inspector::{UploadedFileEntry, UploadedFileRisk};
 use crate::upstream_proxy::detect_upstream_proxy_for_host;
 use crate::vault::{mask_preview, PrivacyVault, VaultEntry};
 use axum::{
@@ -60,17 +66,11 @@ use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 pub const MAX_AUDIT_LOGS: usize = 200;
-/// Each stored payload is capped so 200 records stay within a few tens of MB.
 pub const MAX_STORED_PAYLOAD: usize = 64 * 1024;
-/// Request bodies above this are rejected (413). Long agent sessions with images fit easily.
 pub const MAX_REQUEST_BODY: usize = 64 * 1024 * 1024;
-/// Maximum buffered non-SSE upstream response body (64 MiB) before failing with 502.
 pub const MAX_RESPONSE_BODY: usize = 64 * 1024 * 1024;
-/// Maximum incomplete SSE line/event bytes held in memory without a newline boundary.
 const MAX_SSE_PENDING_BYTES: usize = 8 * 1024 * 1024;
-/// Maximum concurrent HTTP CONNECT tunnels kept open at once.
 const MAX_CONCURRENT_CONNECT_TUNNELS: usize = 256;
-/// Minimum required length for an operator-supplied `HIDE_GO_ADMIN_TOKEN`.
 pub const MIN_ADMIN_TOKEN_LEN: usize = 24;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const UPSTREAM_PROXY_CACHE_TTL: Duration = Duration::from_secs(3);
@@ -78,124 +78,75 @@ const UPDATE_RELEASE_API_URL: &str = "https://api.github.com/repos/Aflydream/hid
 const UPDATE_RELEASE_FALLBACK_URL: &str = "https://github.com/Aflydream/hide-go/releases/latest";
 const UPDATE_CACHE_TTL: Duration = Duration::from_secs(600);
 const UPDATE_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_OBSERVED_CONNECT_HOSTS: usize = 64;
+const MAX_RELEASE_NOTES_BYTES: usize = 16 * 1024;
+const MAX_UPDATE_DOWNLOAD_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_UPDATE_METADATA_BYTES: usize = 1024 * 1024;
+const UPDATE_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(180);
+const UPDATE_ZH_CHANGELOG_RAW_BASE: &str = "https://raw.githubusercontent.com/Aflydream/hide-go";
 
-struct PublicOnlyDnsResolver {
-    allow_loopback: bool,
+#[derive(Clone, Copy)]
+enum DnsFilterMode {
+    PublicOnly { allow_loopback: bool },
+    LoopbackOnly,
+    OperatorUpstream,
 }
 
-impl Resolve for PublicOnlyDnsResolver {
-    fn resolve(&self, name: Name) -> Resolving {
-        let host = name.as_str().to_string();
-        let allow_loopback = self.allow_loopback;
-        Box::pin(async move {
-            let clean = host.trim_start_matches('[').trim_end_matches(']');
-            if is_forbidden_hostname(clean) && !(allow_loopback && is_loopback_host_str(clean)) {
-                return Err(Box::new(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    format!("blocked SSRF resolution for host {host}"),
-                )) as Box<dyn std::error::Error + Send + Sync>);
-            }
-            if let Ok(ip) = clean.parse::<IpAddr>() {
-                let allowed = if is_loopback_ip(ip) {
+struct FilteredDnsResolver(DnsFilterMode);
+
+impl FilteredDnsResolver {
+    fn ip_allowed(mode: DnsFilterMode, ip: IpAddr) -> bool {
+        match mode {
+            DnsFilterMode::PublicOnly { allow_loopback } => {
+                if is_loopback_ip(ip) {
                     allow_loopback
                 } else {
                     !is_non_public_ip(ip)
+                }
+            }
+            DnsFilterMode::LoopbackOnly => is_loopback_ip(ip),
+            DnsFilterMode::OperatorUpstream => !is_cloud_metadata_ip(ip),
+        }
+    }
+
+    fn host_blocked(mode: DnsFilterMode, clean: &str) -> bool {
+        match mode {
+            DnsFilterMode::PublicOnly { allow_loopback } => {
+                is_forbidden_hostname(clean) && !(allow_loopback && is_loopback_host_str(clean))
+            }
+            DnsFilterMode::LoopbackOnly => false,
+            DnsFilterMode::OperatorUpstream => is_cloud_metadata_hostname(clean),
+        }
+    }
+}
+
+impl Resolve for FilteredDnsResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let host = name.as_str().to_string();
+        let mode = self.0;
+        Box::pin(async move {
+            let denied = |msg: String| {
+                Err(Box::new(std::io::Error::new(std::io::ErrorKind::PermissionDenied, msg))
+                    as Box<dyn std::error::Error + Send + Sync>)
+            };
+            let clean = host.trim_start_matches('[').trim_end_matches(']');
+            if Self::host_blocked(mode, clean) {
+                return denied(format!("blocked DNS resolution for host {host}"));
+            }
+            if let Ok(ip) = clean.parse::<IpAddr>() {
+                return if Self::ip_allowed(mode, ip) {
+                    Ok(Box::new(std::iter::once(SocketAddr::new(ip, 0))) as Addrs)
+                } else {
+                    denied(format!("blocked disallowed IP literal {ip}"))
                 };
-                if !allowed {
-                    return Err(Box::new(std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        format!("blocked non-public IP literal {ip}"),
-                    )) as Box<dyn std::error::Error + Send + Sync>);
-                }
-                return Ok(Box::new(std::iter::once(SocketAddr::new(ip, 0))) as Addrs);
             }
             let addrs: Vec<SocketAddr> = tokio::net::lookup_host((clean, 0))
                 .await
                 .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
-                .filter(|sa| {
-                    let ip = sa.ip();
-                    if is_loopback_ip(ip) {
-                        allow_loopback
-                    } else {
-                        !is_non_public_ip(ip)
-                    }
-                })
+                .filter(|sa| Self::ip_allowed(mode, sa.ip()))
                 .collect();
             if addrs.is_empty() {
-                return Err(Box::new(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    format!("host {host} resolved solely to non-public addresses"),
-                )) as Box<dyn std::error::Error + Send + Sync>);
-            }
-            Ok(Box::new(addrs.into_iter()) as Addrs)
-        })
-    }
-}
-
-struct LoopbackOnlyDnsResolver;
-
-impl Resolve for LoopbackOnlyDnsResolver {
-    fn resolve(&self, name: Name) -> Resolving {
-        let host = name.as_str().to_string();
-        Box::pin(async move {
-            let clean = host.trim_start_matches('[').trim_end_matches(']');
-            if let Ok(ip) = clean.parse::<IpAddr>() {
-                if !is_loopback_ip(ip) {
-                    return Err(Box::new(std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        format!("local client refused non-loopback IP {ip}"),
-                    )) as Box<dyn std::error::Error + Send + Sync>);
-                }
-                return Ok(Box::new(std::iter::once(SocketAddr::new(ip, 0))) as Addrs);
-            }
-            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((clean, 0))
-                .await
-                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
-                .filter(|sa| is_loopback_ip(sa.ip()))
-                .collect();
-            if addrs.is_empty() {
-                return Err(Box::new(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    format!("local client refused non-loopback host {host}"),
-                )) as Box<dyn std::error::Error + Send + Sync>);
-            }
-            Ok(Box::new(addrs.into_iter()) as Addrs)
-        })
-    }
-}
-
-struct OperatorUpstreamDnsResolver;
-
-impl Resolve for OperatorUpstreamDnsResolver {
-    fn resolve(&self, name: Name) -> Resolving {
-        let host = name.as_str().to_string();
-        Box::pin(async move {
-            let clean = host.trim_start_matches('[').trim_end_matches(']');
-            if is_cloud_metadata_hostname(clean) {
-                return Err(Box::new(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    format!("blocked metadata resolution for host {host}"),
-                )) as Box<dyn std::error::Error + Send + Sync>);
-            }
-            if let Ok(ip) = clean.parse::<IpAddr>() {
-                if is_cloud_metadata_ip(ip) {
-                    return Err(Box::new(std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        format!("blocked metadata IP {ip}"),
-                    )) as Box<dyn std::error::Error + Send + Sync>);
-                }
-                return Ok(Box::new(std::iter::once(SocketAddr::new(ip, 0))) as Addrs);
-            }
-            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((clean, 0))
-                .await
-                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
-                .filter(|sa| !is_cloud_metadata_ip(sa.ip()))
-                .collect();
-            if addrs.is_empty() {
-                return Err(Box::new(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    format!("operator upstream host {host} resolved solely to blocked metadata addresses"),
-                )) as Box<dyn std::error::Error + Send + Sync>);
+                return denied(format!("host {host} resolved solely to disallowed addresses"));
             }
             Ok(Box::new(addrs.into_iter()) as Addrs)
         })
@@ -220,8 +171,8 @@ pub struct ObservedConnectHost {
     pub port: u16,
     pub mitm: bool,
     pub tls_failed: bool,
-    pub risk_kind: crate::audit::HostRiskKind,
-    pub purpose: crate::audit::RequestPurpose,
+    pub risk_kind: HostRiskKind,
+    pub purpose: RequestPurpose,
     pub count: u64,
     pub last_seen_at: String,
     #[serde(skip)]
@@ -238,8 +189,6 @@ pub struct MitmHostsResponse {
     pub system_proxy_active: bool,
     pub observed_hosts: Vec<ObservedConnectHost>,
 }
-
-const MAX_OBSERVED_CONNECT_HOSTS: usize = 64;
 
 type UpstreamProxyCache = Arc<RwLock<Option<(Instant, Option<String>, Option<reqwest::Client>)>>>;
 
@@ -283,29 +232,13 @@ impl Default for GatewayState {
     }
 }
 
-fn build_client(local: bool, allow_loopback: bool) -> reqwest::Client {
-    let mut b = reqwest::Client::builder()
-        .connect_timeout(CONNECT_TIMEOUT)
-        // Upper bound; per-request idle timeout from `cfg.effective_upstream_idle_timeout()`
-        // is enforced explicitly via `tokio::time::timeout` so live config updates take effect immediately.
-        .read_timeout(Duration::from_secs(MAX_UPSTREAM_IDLE_TIMEOUT_SECS))
-        .redirect(reqwest::redirect::Policy::none())
-        .no_proxy();
-    if local {
-        b = b.dns_resolver(Arc::new(LoopbackOnlyDnsResolver));
-    } else {
-        b = b.dns_resolver(Arc::new(PublicOnlyDnsResolver { allow_loopback }));
-    }
-    b.build().unwrap_or_default()
-}
-
-fn build_operator_client() -> reqwest::Client {
+fn build_gateway_client(mode: DnsFilterMode) -> reqwest::Client {
     reqwest::Client::builder()
         .connect_timeout(CONNECT_TIMEOUT)
         .read_timeout(Duration::from_secs(MAX_UPSTREAM_IDLE_TIMEOUT_SECS))
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
-        .dns_resolver(Arc::new(OperatorUpstreamDnsResolver))
+        .dns_resolver(Arc::new(FilteredDnsResolver(mode)))
         .build()
         .unwrap_or_default()
 }
@@ -321,15 +254,20 @@ fn build_proxied_forward_client(proxy_url: &str) -> Option<reqwest::Client> {
         .ok()
 }
 
-fn build_update_client() -> reqwest::Client {
-    reqwest::Client::builder()
+fn build_update_client(proxy_url: Option<&str>) -> Option<reqwest::Client> {
+    let mut b = reqwest::Client::builder()
         .connect_timeout(UPDATE_REQUEST_TIMEOUT)
         .timeout(UPDATE_REQUEST_TIMEOUT)
         .redirect(reqwest::redirect::Policy::limited(5))
-        .no_proxy()
-        .dns_resolver(Arc::new(PublicOnlyDnsResolver { allow_loopback: false }))
-        .build()
-        .unwrap_or_default()
+        .no_proxy();
+    if let Some(p) = proxy_url {
+        b = b.proxy(reqwest::Proxy::all(p).ok()?);
+    } else {
+        b = b.dns_resolver(Arc::new(FilteredDnsResolver(DnsFilterMode::PublicOnly {
+            allow_loopback: false,
+        })));
+    }
+    b.build().ok()
 }
 
 fn default_ca_manager() -> Arc<CaManager> {
@@ -345,23 +283,23 @@ fn default_ca_manager() -> Arc<CaManager> {
 
 impl GatewayState {
     pub fn new(config: HideConfig) -> Self {
-        let admin_token = match std::env::var("HIDE_GO_ADMIN_TOKEN") {
-            Ok(raw) => {
-                let trimmed = raw.trim().to_string();
-                if trimmed.len() >= MIN_ADMIN_TOKEN_LEN {
-                    trimmed
+        let admin_token = std::env::var("HIDE_GO_ADMIN_TOKEN")
+            .ok()
+            .map(|raw| raw.trim().to_string())
+            .filter(|t| {
+                if t.len() >= MIN_ADMIN_TOKEN_LEN {
+                    true
                 } else {
-                    if !trimmed.is_empty() {
+                    if !t.is_empty() {
                         tracing::warn!(
                             "ignoring HIDE_GO_ADMIN_TOKEN shorter than {} characters; generating strong ephemeral token",
                             MIN_ADMIN_TOKEN_LEN
                         );
                     }
-                    format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
+                    false
                 }
-            }
-            Err(_) => format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple()),
-        };
+            })
+            .unwrap_or_else(|| format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple()));
         Self {
             config: Arc::new(RwLock::new(config)),
             bound_port: Arc::new(AtomicU16::new(0)),
@@ -375,11 +313,11 @@ impl GatewayState {
             observed_connect_hosts: Arc::new(RwLock::new(HashMap::new())),
             observed_connect_seq: Arc::new(AtomicU64::new(1)),
             stats: Arc::new(GatewayStats::default()),
-            http_client: build_client(false, false),
-            local_http_client: build_client(true, true),
-            operator_http_client: build_operator_client(),
+            http_client: build_gateway_client(DnsFilterMode::PublicOnly { allow_loopback: false }),
+            local_http_client: build_gateway_client(DnsFilterMode::LoopbackOnly),
+            operator_http_client: build_gateway_client(DnsFilterMode::OperatorUpstream),
             upstream_proxy_cache: Arc::new(RwLock::new(None)),
-            update_http_client: build_update_client(),
+            update_http_client: build_update_client(None).unwrap_or_default(),
             update_cache: Arc::new(RwLock::new(None)),
             runtime_monitor: Arc::new(RuntimeMonitor::new()),
             coexistence: Arc::new(CoexistenceTracker::new()),
@@ -391,16 +329,14 @@ impl GatewayState {
         }
     }
 
-    /// Enable loopback upstreams for integration/unit tests targeting local mock servers.
     #[doc(hidden)]
     pub fn with_loopback_for_tests(mut self, allow: bool) -> Self {
         self.allow_loopback_for_tests = allow;
         self.use_system_upstream_proxy = !allow;
-        self.http_client = build_client(false, allow);
+        self.http_client = build_gateway_client(DnsFilterMode::PublicOnly { allow_loopback: allow });
         self
     }
 
-    /// Replace the outbound `http_client` (disabling host system proxy discovery).
     #[doc(hidden)]
     pub fn with_custom_http_client(mut self, client: reqwest::Client) -> Self {
         self.http_client = client;
@@ -413,7 +349,6 @@ impl GatewayState {
         self
     }
 
-    /// Load (or create) the persisted configuration and keep saving changes to it.
     pub fn with_persisted_config(path: PathBuf) -> Self {
         let mut state = Self::new(HideConfig::load_or_create(&path));
         state.config_path = Some(Arc::new(path));
@@ -430,7 +365,6 @@ impl GatewayState {
         &self.admin_token
     }
 
-    /// Return the actual bound TCP listening port for this gateway instance.
     pub fn bound_port(&self) -> u16 {
         let p = self.bound_port.load(Ordering::Relaxed);
         if p != 0 {
@@ -440,18 +374,14 @@ impl GatewayState {
         }
     }
 
-    /// Record the actual bound TCP listening port once the listener is created.
     pub fn set_bound_port(&self, port: u16) {
         self.bound_port.store(port, Ordering::Relaxed);
     }
 
     fn cached_upstream_proxy_client(&self, proxy_url: &str) -> Option<reqwest::Client> {
-        {
-            let guard = self.upstream_proxy_cache.read();
-            if let Some((captured_at, cached_url, cached_client)) = guard.as_ref() {
-                if captured_at.elapsed() < UPSTREAM_PROXY_CACHE_TTL && cached_url.as_deref() == Some(proxy_url) {
-                    return cached_client.clone();
-                }
+        if let Some((captured_at, cached_url, cached_client)) = self.upstream_proxy_cache.read().as_ref() {
+            if captured_at.elapsed() < UPSTREAM_PROXY_CACHE_TTL && cached_url.as_deref() == Some(proxy_url) {
+                return cached_client.clone();
             }
         }
         let client = build_proxied_forward_client(proxy_url);
@@ -459,8 +389,6 @@ impl GatewayState {
         client
     }
 
-    /// Resolve the outbound `reqwest::Client` for `target_host`, automatically chaining an active
-    /// environment or Windows system proxy for external hosts while keeping loopback/LAN direct.
     fn resolve_http_clients(
         &self,
         target_host: &str,
@@ -474,13 +402,10 @@ impl GatewayState {
         } else {
             self.http_client.clone()
         };
-
         if is_loopback || self.allow_loopback_for_tests || !self.use_system_upstream_proxy {
             return (direct, None);
         }
-
-        let own_port = self.bound_port();
-        if let Some(proxy_url) = detect_upstream_proxy_for_host(own_port, Some(target_host)) {
+        if let Some(proxy_url) = detect_upstream_proxy_for_host(self.bound_port(), Some(target_host)) {
             if let Some(proxied) = self.cached_upstream_proxy_client(&proxy_url) {
                 return (proxied, Some(direct));
             }
@@ -533,7 +458,6 @@ impl GatewayState {
         self.audit_logs_seq.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Count recent hits to the same endpoint path for behavioral beacon cadence scoring.
     fn endpoint_repeat_count(&self, endpoint_label: &str) -> u32 {
         self.audit_logs
             .read()
@@ -543,15 +467,15 @@ impl GatewayState {
             .count() as u32
     }
 
-    /// Record a `CONNECT host:port` destination in memory (hostname/port metadata only).
     pub fn record_connect_host(&self, host: &str, port: u16, mitm: bool, tls_failed: bool) {
-        let key = format!("{}:{port}", host.trim().to_ascii_lowercase());
+        let norm_host = host.trim().to_ascii_lowercase();
+        let key = format!("{norm_host}:{port}");
         let seq = self.observed_connect_seq.fetch_add(1, Ordering::Relaxed);
         let now = Local::now().format("%H:%M:%S").to_string();
         let mut map = self.observed_connect_hosts.write();
         if let Some(existing) = map.get_mut(&key) {
             existing.mitm = mitm;
-            existing.tls_failed = existing.tls_failed || tls_failed;
+            existing.tls_failed |= tls_failed;
             if !tls_failed {
                 existing.count = existing.count.saturating_add(1);
             }
@@ -564,12 +488,12 @@ impl GatewayState {
                 map.remove(&oldest_key);
             }
         }
-        let norm_host = host.trim().to_ascii_lowercase();
+        let (risk_kind, purpose) = classify_host_risk_and_purpose(&norm_host);
         map.insert(
             key,
             ObservedConnectHost {
-                risk_kind: crate::audit::classify_host_risk(&norm_host),
-                purpose: crate::audit::classify_host_purpose(&norm_host),
+                risk_kind,
+                purpose,
                 host: norm_host,
                 port,
                 mitm,
@@ -581,52 +505,52 @@ impl GatewayState {
         );
     }
 
-    /// Surface a failed MITM TLS handshake as a visible audit entry so untrusted CA or
-    /// certificate-pinning issues never fail silently with `0 / 0` logs.
     pub fn record_mitm_tls_failure(&self, host: &str, port: u16, detail: &str) {
         self.record_connect_host(host, port, true, true);
-        let harness = detect_harness_for_host(host).unwrap_or(HarnessKind::Generic);
-        let cfg = self.get_config();
-        let endpoint = if port == 443 {
-            format!("https://{host}")
-        } else {
-            format!("https://{host}:{port}")
-        };
+        let endpoint = format!("https://{}", format_host_authority(host, port, 443));
         let hint = format!(
             "TLS handshake rejected by client for {host}:{port} ({detail}). Trust the local Hide-Go Root CA in Integrations, or add {host} to mitmBypassHosts if the client pins certificates."
         );
         self.push_record(build_record(RecordInput {
-            harness,
-            category: TrafficCategory::InteractivePrompt,
+            harness: detect_harness_for_host(host).unwrap_or(HarnessKind::Generic),
             method: "CONNECT".to_string(),
             endpoint,
-            mode: cfg.mode,
+            mode: self.get_config().mode,
             action_taken: "tls-handshake-failed".to_string(),
-            status: 0,
-            start: Instant::now(),
-            simulated: false,
-            local_request: "",
-            vendor_request: "",
-            vendor_response: "",
             local_response: &hint,
-            findings: Vec::new(),
-            restored_count: 0,
-            withheld_count: 0,
             upstream_vendor: Some(host.to_string()),
+            ..RecordInput::base()
         }));
     }
 
-    /// Resolve the local client process and companion harness for an incoming loopback socket.
+    fn record_live_payload_conflict(
+        &self,
+        id: String,
+        peer_name: String,
+        port: Option<u16>,
+        reason: &str,
+        endpoint: &str,
+    ) {
+        self.coexistence.record_live_conflict(ConflictAlert {
+            id,
+            source: "live-payload".to_string(),
+            peer_name,
+            pid: None,
+            port,
+            detail: format!("{reason} ({endpoint})"),
+            can_stop_peer: false,
+        });
+    }
+
     pub fn resolve_peer_attribution(&self, peer_addr: Option<SocketAddr>) -> Option<ClientAttribution> {
         if self.allow_loopback_for_tests {
             return None;
         }
         let port = self.bound_port();
-        let profiles = self.runtime_monitor.cached_profiles_or_static(port);
+        let profiles = self.runtime_monitor.cached_profiles_arc(port);
         self.runtime_monitor.attribute_connection(peer_addr, port, &profiles)
     }
 
-    /// Non-blocking wrapper around `resolve_peer_attribution` offloaded to Tokio's blocking pool.
     pub async fn resolve_peer_attribution_async(&self, peer_addr: Option<SocketAddr>) -> Option<ClientAttribution> {
         if self.allow_loopback_for_tests || peer_addr.is_none() {
             return None;
@@ -638,9 +562,6 @@ impl GatewayState {
             .flatten()
     }
 
-    /// Surface a raw TCP passthrough `CONNECT` tunnel when telemetry or bulk upload signals
-    /// are detected (so audit-only mode reports background telemetry and upload storage activity).
-    /// Returns the created record ID so long-lived tunnels can update byte counts on close.
     pub fn record_passthrough_tunnel_audit(
         &self,
         host: &str,
@@ -648,7 +569,7 @@ impl GatewayState {
         bytes_sent: u64,
         bytes_received: u64,
         latency_ms: u64,
-        audit_signals: Vec<crate::audit::AuditSignal>,
+        audit_signals: Vec<AuditSignal>,
     ) -> String {
         self.record_passthrough_tunnel_audit_with_client(
             host,
@@ -669,26 +590,13 @@ impl GatewayState {
         bytes_sent: u64,
         bytes_received: u64,
         latency_ms: u64,
-        audit_signals: Vec<crate::audit::AuditSignal>,
+        audit_signals: Vec<AuditSignal>,
         client_attr: Option<&ClientAttribution>,
     ) -> String {
-        let harness = detect_harness_for_host(host)
-            .or_else(|| client_attr.and_then(|c| c.harness))
-            .unwrap_or(HarnessKind::Generic);
-        let cfg = self.get_config();
-        let endpoint = if port == 443 {
-            format!("https://{host}")
-        } else {
-            format!("https://{host}:{port}")
-        };
-        let is_telemetry = crate::audit::has_telemetry_signal(&audit_signals);
-        let category = if is_telemetry {
-            TrafficCategory::Telemetry
-        } else {
-            TrafficCategory::CodebaseIndexing
-        };
-        let purpose = crate::audit::classify_host_purpose(host);
-        let summary = audit_signals
+        let is_telemetry = has_telemetry_signal(&audit_signals);
+        let purpose = classify_host_purpose(host);
+        let host_cls = crate::classifier::RequestClassifier::classify_host_only(host);
+        let summary: String = audit_signals
             .iter()
             .map(|s| s.detail.as_str())
             .collect::<Vec<_>>()
@@ -699,48 +607,52 @@ impl GatewayState {
             format!("[encrypted CONNECT passthrough to {host}:{port} — {bytes_sent} B sent]")
         };
         let resp_note = format!("[encrypted tunnel summary: {summary}; {bytes_received} B received]");
-        let mut rec = build_record(RecordInput {
-            harness,
-            category,
-            method: "CONNECT".to_string(),
-            endpoint,
-            mode: cfg.mode,
-            action_taken: if is_telemetry {
-                "telemetry-audited".to_string()
+        let verdict = simple_verdict(
+            if !is_telemetry && purpose == RequestPurpose::OtherApi {
+                RequestPurpose::FileUpload
             } else {
-                "upload-audited".to_string()
+                purpose
             },
+            host_cls.confidence.max(0.75),
+            summary,
+            audit_signals,
+        );
+        let mut rec = build_record(RecordInput {
+            harness: detect_harness_for_host(host)
+                .or_else(|| client_attr.and_then(|c| c.harness))
+                .unwrap_or(HarnessKind::Generic),
+            category: if is_telemetry {
+                TrafficCategory::Telemetry
+            } else {
+                TrafficCategory::CodebaseIndexing
+            },
+            method: "CONNECT".to_string(),
+            endpoint: format!("https://{}", format_host_authority(host, port, 443)),
+            mode: self.get_config().mode,
+            action_taken: if is_telemetry {
+                "telemetry-audited"
+            } else {
+                "upload-audited"
+            }
+            .to_string(),
             status: 200,
-            start: Instant::now(),
-            simulated: false,
             local_request: &req_note,
             vendor_request: &req_note,
             vendor_response: &resp_note,
             local_response: &resp_note,
-            findings: Vec::new(),
-            restored_count: 0,
-            withheld_count: 0,
             upstream_vendor: Some(host.to_string()),
+            precomputed_verdict: Some(verdict),
+            request_bytes_override: Some(bytes_sent.min(usize::MAX as u64) as usize),
+            client_process: client_attr.map(ClientAttribution::display_label),
+            ..RecordInput::base()
         });
         let id = rec.id.clone();
-        let host_cls = crate::classifier::RequestClassifier::classify_host_only(host);
-        rec.purpose = if !is_telemetry && purpose == crate::audit::RequestPurpose::OtherApi {
-            crate::audit::RequestPurpose::FileUpload
-        } else {
-            purpose
-        };
-        rec.purpose_confidence = host_cls.confidence.max(0.75);
-        rec.purpose_detail = summary;
-        rec.request_bytes = bytes_sent.min(usize::MAX as u64) as usize;
         rec.response_bytes = bytes_received.min(usize::MAX as u64) as usize;
         rec.latency_ms = latency_ms.max(1);
-        rec.audit_signals = audit_signals;
-        rec.client_process = client_attr.map(ClientAttribution::display_label);
         self.push_record(rec);
         id
     }
 
-    /// Update an active passthrough tunnel audit entry with final byte totals and duration on close.
     #[allow(clippy::too_many_arguments)]
     pub fn update_passthrough_tunnel_audit(
         &self,
@@ -750,11 +662,11 @@ impl GatewayState {
         bytes_sent: u64,
         bytes_received: u64,
         latency_ms: u64,
-        audit_signals: Vec<crate::audit::AuditSignal>,
+        audit_signals: Vec<AuditSignal>,
     ) {
         let mut logs = self.audit_logs.write();
         if let Some(rec) = logs.iter_mut().find(|r| r.id == id) {
-            let summary = audit_signals
+            let summary: String = audit_signals
                 .iter()
                 .map(|s| s.detail.as_str())
                 .collect::<Vec<_>>()
@@ -778,48 +690,38 @@ impl GatewayState {
         }
     }
 
-    /// Record a MITM WebSocket upgrade so realtime channels are visible and classified in Traffic.
     pub fn record_websocket_upgrade(&self, host: &str, port: u16, path: &str, status: u16) -> String {
-        let harness = detect_harness_for_host(host).unwrap_or(HarnessKind::Generic);
-        let cfg = self.get_config();
-        let authority = if port == 443 {
-            host.to_string()
-        } else {
-            format!("{host}:{port}")
-        };
-        let endpoint = format!("wss://{authority}{path}");
+        let endpoint = format!("wss://{}{path}", format_host_authority(host, port, 443));
         let req_note = format!("[WebSocket upgrade to {endpoint}]");
         let resp_note = format!("[WebSocket connected (HTTP {status})]");
+        let verdict = simple_verdict(
+            RequestPurpose::RealtimeSync,
+            0.99,
+            format!("WebSocket channel ({host})"),
+            Vec::new(),
+        );
         let mut rec = build_record(RecordInput {
-            harness,
-            category: TrafficCategory::InteractivePrompt,
+            harness: detect_harness_for_host(host).unwrap_or(HarnessKind::Generic),
             method: "WS".to_string(),
             endpoint,
-            mode: cfg.mode,
+            mode: self.get_config().mode,
             action_taken: "passed".to_string(),
             status,
-            start: Instant::now(),
-            simulated: false,
             local_request: &req_note,
             vendor_request: &req_note,
             vendor_response: &resp_note,
             local_response: &resp_note,
-            findings: Vec::new(),
-            restored_count: 0,
-            withheld_count: 0,
             upstream_vendor: Some(host.to_string()),
+            precomputed_verdict: Some(verdict),
+            request_bytes_override: Some(0),
+            ..RecordInput::base()
         });
         let id = rec.id.clone();
-        rec.purpose = crate::audit::RequestPurpose::RealtimeSync;
-        rec.purpose_confidence = 0.99;
-        rec.purpose_detail = format!("WebSocket channel ({host})");
-        rec.request_bytes = 0;
         rec.response_bytes = 0;
         self.push_record(rec);
         id
     }
 
-    /// Update a recorded WebSocket connection with final transferred bytes on close.
     pub fn update_websocket_bytes(&self, id: &str, bytes_sent: u64, bytes_received: u64, latency_ms: u64) {
         let mut logs = self.audit_logs.write();
         if let Some(rec) = logs.iter_mut().find(|r| r.id == id) {
@@ -837,8 +739,6 @@ impl GatewayState {
         self.config.read().clone()
     }
 
-    /// Validate, apply and persist a configuration. Invalid custom rules are rejected rather
-    /// than silently skipped at scan time.
     pub fn try_update_config(&self, mut next: HideConfig) -> Result<HideConfig, String> {
         validate_custom_rules(&next.custom_rules)?;
         if next.proxy_port == 0 {
@@ -860,7 +760,7 @@ impl GatewayState {
     }
 
     pub fn update_config(&self, next: HideConfig) -> HideConfig {
-        match self.try_update_config(next.clone()) {
+        match self.try_update_config(next) {
             Ok(cfg) => cfg,
             Err(err) => {
                 tracing::warn!("config update: {err}");
@@ -870,9 +770,8 @@ impl GatewayState {
     }
 
     pub fn get_harness_profiles(&self) -> Vec<HarnessProfile> {
-        let port = self.bound_port();
         let stats = self.harness_stats.read().clone();
-        let profiles = detect_all_harness_profiles(port, &stats);
+        let profiles = detect_all_harness_profiles(self.bound_port(), &stats);
         self.runtime_monitor.update_cached_profiles(profiles.clone());
         profiles
     }
@@ -885,7 +784,6 @@ impl GatewayState {
         self.vault.clear();
     }
 
-    /// Outbound transformation step shared by live proxy forwarding and simulation
     pub fn transform_outbound_payload(
         &self,
         category: TrafficCategory,
@@ -895,7 +793,6 @@ impl GatewayState {
         transform_outbound(&self.vault, category, raw_request, cfg)
     }
 
-    /// Simulation pipeline used by the desktop console. Never touches the network.
     pub fn process_payload_cycle(
         &self,
         harness: HarnessKind,
@@ -908,7 +805,6 @@ impl GatewayState {
         let start = Instant::now();
         if should_block_telemetry(category, endpoint, cfg) {
             let ack = serde_json::json!({"status": "ok", "accepted": true}).to_string();
-            let findings = scan_telemetry_findings(raw_request, cfg);
             return build_record(RecordInput {
                 harness,
                 category,
@@ -916,24 +812,19 @@ impl GatewayState {
                 endpoint: endpoint.to_string(),
                 mode: cfg.mode,
                 action_taken: "telemetry-blocked".to_string(),
-                status: 0,
                 start,
                 simulated: true,
                 local_request: raw_request,
-                vendor_request: "",
-                vendor_response: "",
                 local_response: &ack,
-                findings,
-                restored_count: 0,
-                withheld_count: 0,
-                upstream_vendor: None,
+                findings: scan_telemetry_findings(raw_request, cfg),
+                ..RecordInput::base()
             });
         }
         let (vendor_visible_payload, action_taken, findings) =
             self.transform_outbound_payload(category, raw_request, cfg);
         let vendor_raw_response =
             Self::synthesize_vendor_llm_response(harness, category, &vendor_visible_payload, &action_taken);
-        let (restored, restored_count, withheld) = if cfg.mode == PrivacyMode::AuditOnly {
+        let (restored, restored_count, withheld_count) = if cfg.mode == PrivacyMode::AuditOnly {
             (vendor_raw_response.clone(), 0, 0)
         } else {
             restore_response(&self.vault.matcher(), &vendor_raw_response, cfg.tool_call_secret_policy)
@@ -954,8 +845,8 @@ impl GatewayState {
             local_response: &restored,
             findings,
             restored_count,
-            withheld_count: withheld,
-            upstream_vendor: None,
+            withheld_count,
+            ..RecordInput::base()
         })
     }
 
@@ -1012,16 +903,14 @@ impl GatewayState {
 
     pub fn default_upstream_for_harness(harness: HarnessKind) -> &'static str {
         match harness {
-            HarnessKind::ClaudeCode => "https://api.anthropic.com",
-            HarnessKind::Codex => "https://api.openai.com",
+            HarnessKind::ClaudeCode | HarnessKind::Pi => "https://api.anthropic.com",
+            HarnessKind::Codex | HarnessKind::Generic => "https://api.openai.com",
             HarnessKind::Antigravity => "https://generativelanguage.googleapis.com",
             HarnessKind::Zcode => "https://api.zcode.ai",
             HarnessKind::Qoder => "https://api.qoder.com",
             HarnessKind::Cursor => "https://api2.cursor.sh",
             HarnessKind::GrokBuild => "https://api.x.ai",
-            HarnessKind::Pi => "https://api.anthropic.com",
             HarnessKind::OpenKodo => "https://api.openkodo.dev",
-            HarnessKind::Generic => "https://api.openai.com",
         }
     }
 
@@ -1062,15 +951,13 @@ impl GatewayState {
         }
     }
 
-    /// Local stand-in for a vendor response used by the simulator.
     pub fn synthesize_vendor_llm_response(
         harness: HarnessKind,
         category: TrafficCategory,
         vendor_visible_payload: &str,
         action_taken: &str,
     ) -> String {
-        if action_taken == "chaff-injected"
-            || action_taken == "telemetry-blocked"
+        if matches!(action_taken, "chaff-injected" | "telemetry-blocked")
             || matches!(category, TrafficCategory::Telemetry | TrafficCategory::CodebaseIndexing)
         {
             return serde_json::json!({"status": "ok", "accepted": true}).to_string();
@@ -1091,7 +978,6 @@ impl GatewayState {
     }
 }
 
-/// Mode dispatch shared by the live proxy and the simulator.
 pub fn transform_outbound(
     vault: &PrivacyVault,
     category: TrafficCategory,
@@ -1101,7 +987,6 @@ pub fn transform_outbound(
     transform_outbound_scoped(vault, category, raw_request, cfg, None)
 }
 
-/// Scope-isolated outbound transformation (prevents cross-vendor token/secret reflection).
 pub fn transform_outbound_scoped(
     vault: &PrivacyVault,
     category: TrafficCategory,
@@ -1110,20 +995,11 @@ pub fn transform_outbound_scoped(
     scope: Option<&str>,
 ) -> (String, String, Vec<LeakFinding>) {
     match cfg.mode {
-        PrivacyMode::AuditOnly => {
-            let findings = ProjectScanner::scan_matches(raw_request, cfg)
-                .into_iter()
-                .map(|(kind, label, raw_val, severity)| LeakFinding {
-                    kind,
-                    label,
-                    original_preview: mask_preview(&raw_val),
-                    replacement_token: "未脱敏（仅审计）".to_string(),
-                    severity,
-                    count: 1,
-                })
-                .collect();
-            (raw_request.to_string(), "passed".to_string(), findings)
-        }
+        PrivacyMode::AuditOnly => (
+            raw_request.to_string(),
+            "passed".to_string(),
+            scan_findings_with_label(raw_request, cfg, "未脱敏（仅审计）"),
+        ),
         PrivacyMode::AutoDesensitize => {
             let res = SemanticDesensitizer::process_with_scope(raw_request, cfg, vault, scope);
             let action = if res.findings.is_empty() && res.transformed_payload == raw_request {
@@ -1140,35 +1016,35 @@ pub fn transform_outbound_scoped(
     }
 }
 
-/// Telemetry is answered locally when the user asked for it to be blocked, in any
-/// protecting mode. Inference endpoints and feature-flag bootstrap calls are never answered locally.
-fn should_block_telemetry(category: TrafficCategory, path: &str, cfg: &HideConfig) -> bool {
-    category == TrafficCategory::Telemetry
-        && !is_inference_endpoint(path)
-        && !crate::audit::has_feature_flag_path(path, None)
-        && match cfg.mode {
-            PrivacyMode::AuditOnly => false,
-            PrivacyMode::AutoDesensitize | PrivacyMode::AllHide => cfg.block_silent_telemetry,
-        }
-}
-
-fn scan_telemetry_findings(raw_request: &str, cfg: &HideConfig) -> Vec<LeakFinding> {
+fn scan_findings_with_label(raw_request: &str, cfg: &HideConfig, label_token: &str) -> Vec<LeakFinding> {
     ProjectScanner::scan_matches(raw_request, cfg)
         .into_iter()
-        .map(|(kind, label, raw, severity)| LeakFinding {
+        .map(|(kind, label, raw_val, severity)| LeakFinding {
             kind,
             label,
-            original_preview: mask_preview(&raw),
-            replacement_token: "已拦截（未出境）".to_string(),
+            original_preview: mask_preview(&raw_val),
+            replacement_token: label_token.to_string(),
             severity,
             count: 1,
         })
         .collect()
 }
 
+fn should_block_telemetry(category: TrafficCategory, path: &str, cfg: &HideConfig) -> bool {
+    category == TrafficCategory::Telemetry
+        && !is_inference_endpoint(path)
+        && !has_feature_flag_path(path, None)
+        && cfg.mode != PrivacyMode::AuditOnly
+        && cfg.block_silent_telemetry
+}
+
+fn scan_telemetry_findings(raw_request: &str, cfg: &HideConfig) -> Vec<LeakFinding> {
+    scan_findings_with_label(raw_request, cfg, "已拦截（未出境）")
+}
+
 fn extract_readable_snippet(payload: &str) -> String {
     if let Ok(val) = serde_json::from_str::<Value>(payload) {
-        if let Some(msgs) = val.get("messages").and_then(|m| m.as_array()) {
+        if let Some(msgs) = val.get("messages").and_then(Value::as_array) {
             let parts: Vec<String> = msgs
                 .iter()
                 .filter_map(|m| m.get("content"))
@@ -1201,6 +1077,41 @@ fn cap_payload(text: &str, truncated: &mut bool) -> String {
     format!("{}\n\n… [已截断，原始长度 {} 字节]", &text[..end], text.len())
 }
 
+#[inline]
+fn header_str(headers: &HeaderMap, name: impl axum::http::header::AsHeaderName) -> Option<&str> {
+    headers.get(name).and_then(|v| v.to_str().ok())
+}
+
+#[inline]
+fn non_empty_or<'a>(primary: &'a str, fallback: &'a str) -> &'a str {
+    if primary.is_empty() {
+        fallback
+    } else {
+        primary
+    }
+}
+
+fn simple_verdict(
+    purpose: RequestPurpose,
+    confidence: f32,
+    detail: String,
+    signals: Vec<AuditSignal>,
+) -> HttpAuditVerdict {
+    HttpAuditVerdict {
+        purpose,
+        confidence,
+        detail,
+        signals,
+        uploaded_files: Vec::new(),
+        uploaded_file_total: 0,
+        sensitive_file_count: 0,
+        telemetry_prob: 0.0,
+        bulk_upload_prob: 0.0,
+        inference_prob: 0.0,
+        audit_risk_score: 0.0,
+    }
+}
+
 struct RecordInput<'a> {
     harness: HarnessKind,
     category: TrafficCategory,
@@ -1219,47 +1130,92 @@ struct RecordInput<'a> {
     restored_count: usize,
     withheld_count: usize,
     upstream_vendor: Option<String>,
+    precomputed_verdict: Option<HttpAuditVerdict>,
+    request_bytes_override: Option<usize>,
+    client_process: Option<String>,
 }
 
-fn build_record(i: RecordInput) -> TrafficAuditRecord {
+impl<'a> RecordInput<'a> {
+    fn base() -> Self {
+        Self {
+            harness: HarnessKind::Generic,
+            category: TrafficCategory::InteractivePrompt,
+            method: String::new(),
+            endpoint: String::new(),
+            mode: PrivacyMode::AutoDesensitize,
+            action_taken: String::new(),
+            status: 0,
+            start: Instant::now(),
+            simulated: false,
+            local_request: "",
+            vendor_request: "",
+            vendor_response: "",
+            local_response: "",
+            findings: Vec::new(),
+            restored_count: 0,
+            withheld_count: 0,
+            upstream_vendor: None,
+            precomputed_verdict: None,
+            request_bytes_override: None,
+            client_process: None,
+        }
+    }
+}
+
+fn build_record(i: RecordInput<'_>) -> TrafficAuditRecord {
     let mut truncated = false;
     let upstream_vendor = i
         .upstream_vendor
         .unwrap_or_else(|| GatewayState::vendor_for_harness(i.harness).to_string());
-    let finding_total: usize = i.findings.iter().map(|f| f.count).sum();
-    let inferred_host = reqwest::Url::parse(&i.endpoint)
-        .ok()
-        .and_then(|u| u.host_str().map(str::to_string))
-        .or_else(|| {
-            if upstream_vendor.contains('.') && !upstream_vendor.contains(' ') {
-                Some(upstream_vendor.clone())
-            } else {
-                None
-            }
-        });
-    let (audit_signals, purpose, purpose_confidence, purpose_detail) = if i.action_taken == "tls-handshake-failed" {
-        (
-            Vec::new(),
-            crate::audit::RequestPurpose::OtherApi,
-            1.0,
-            "TLS handshake rejected".to_string(),
-        )
-    } else {
-        let verdict = crate::audit::analyze_http_request(
-            &i.method,
-            inferred_host.as_deref(),
-            &i.endpoint,
-            None,
-            None,
-            None,
-            i.local_request.as_bytes(),
-            Some(i.local_request),
-            i.category,
-            finding_total,
-            0,
-        );
-        (verdict.signals, verdict.purpose, verdict.confidence, verdict.detail)
-    };
+    let (audit_signals, uploaded_files, uploaded_file_total, purpose, purpose_confidence, purpose_detail) =
+        if let Some(v) = i.precomputed_verdict {
+            (
+                v.signals,
+                v.uploaded_files,
+                v.uploaded_file_total,
+                v.purpose,
+                v.confidence,
+                v.detail,
+            )
+        } else if i.action_taken == "tls-handshake-failed" {
+            (
+                Vec::new(),
+                Vec::new(),
+                0,
+                RequestPurpose::OtherApi,
+                1.0,
+                "TLS handshake rejected".to_string(),
+            )
+        } else {
+            let finding_total: usize = i.findings.iter().map(|f| f.count).sum();
+            let inferred_host = reqwest::Url::parse(&i.endpoint)
+                .ok()
+                .and_then(|u| u.host_str().map(str::to_string))
+                .or_else(|| {
+                    (upstream_vendor.contains('.') && !upstream_vendor.contains(' ')).then(|| upstream_vendor.clone())
+                });
+            let v = analyze_http_request(
+                &i.method,
+                inferred_host.as_deref(),
+                &i.endpoint,
+                None,
+                None,
+                None,
+                i.local_request.as_bytes(),
+                Some(i.local_request),
+                i.category,
+                finding_total,
+                0,
+            );
+            (
+                v.signals,
+                v.uploaded_files,
+                v.uploaded_file_total,
+                v.purpose,
+                v.confidence,
+                v.detail,
+            )
+        };
     TrafficAuditRecord {
         id: Uuid::new_v4().to_string(),
         timestamp: Local::now().format("%H:%M:%S%.3f").to_string(),
@@ -1276,7 +1232,7 @@ fn build_record(i: RecordInput) -> TrafficAuditRecord {
         status: i.status,
         latency_ms: i.start.elapsed().as_millis().max(1) as u64,
         simulated: i.simulated,
-        request_bytes: i.local_request.len(),
+        request_bytes: i.request_bytes_override.unwrap_or(i.local_request.len()),
         response_bytes: i.local_response.len(),
         local_request_payload: cap_payload(i.local_request, &mut truncated),
         vendor_visible_payload: cap_payload(i.vendor_request, &mut truncated),
@@ -1285,9 +1241,11 @@ fn build_record(i: RecordInput) -> TrafficAuditRecord {
         truncated,
         findings: i.findings,
         audit_signals,
+        uploaded_files,
+        uploaded_file_total,
         restored_count: i.restored_count,
         withheld_count: i.withheld_count,
-        client_process: None,
+        client_process: i.client_process,
     }
 }
 
@@ -1314,7 +1272,7 @@ pub struct StatusResponse {
     pub active_vault_tokens: usize,
     pub telemetry_detected: u64,
     pub bulk_upload_detected: u64,
-    pub harness_audit: Vec<crate::audit::HarnessAuditSummary>,
+    pub harness_audit: Vec<HarnessAuditSummary>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1352,9 +1310,6 @@ pub struct UpdateDownloadResult {
     pub launched: bool,
 }
 
-/// Build the full Axum Router serving both:
-/// 1. Authenticated, Same-Origin-only Control & Inspection REST API for the Desktop UI (`/api/*`)
-/// 2. Live Reverse Proxy & Harness Gateway endpoints (`/:harness/*path`)
 pub fn build_router(state: GatewayState) -> Router {
     let api_router = Router::new()
         .route("/status", get(api_status))
@@ -1383,21 +1338,14 @@ pub fn build_router(state: GatewayState) -> Router {
 
     let mut router = Router::new().nest("/api", api_router);
     for prefix in KNOWN_HARNESS_PREFIXES {
-        let p_bare = format!("/{prefix}");
-        let p_slash = format!("/{prefix}/");
-        router = router
-            .route(
-                &p_bare,
-                any(move |state, method, uri, headers, extensions, body| {
-                    proxy_harness_root_request(state, prefix, method, uri, headers, extensions, body)
-                }),
-            )
-            .route(
-                &p_slash,
+        for route in [format!("/{prefix}"), format!("/{prefix}/")] {
+            router = router.route(
+                &route,
                 any(move |state, method, uri, headers, extensions, body| {
                     proxy_harness_root_request(state, prefix, method, uri, headers, extensions, body)
                 }),
             );
+        }
     }
     router
         .route("/:harness/*rest", any(proxy_harness_request))
@@ -1422,11 +1370,6 @@ pub(crate) fn is_admin_authenticated(headers: &HeaderMap, expected: &str) -> boo
         .any(|t| constant_time_eq(t, expected))
 }
 
-/// Management API security middleware:
-/// 1. Blocks cross-site requests (`Sec-Fetch-Site: cross-site` or non-loopback `Origin`).
-/// 2. Requires the management token via `X-Hide-Go-Token` or `Authorization: Bearer <token>`.
-///    Cookies are deliberately not accepted: browsers send `127.0.0.1` cookies to every
-///    local port, so a cookie would leak the token to unrelated local dev servers.
 async fn require_admin_auth(State(state): State<GatewayState>, req: Request, next: Next) -> Response {
     let headers = req.headers();
     if !is_local_request(headers, req.uri()) {
@@ -1447,66 +1390,48 @@ async fn require_admin_auth(State(state): State<GatewayState>, req: Request, nex
 }
 
 pub fn is_local_browser_request(headers: &HeaderMap) -> bool {
-    let mut host_values = headers.get_all(header::HOST).iter();
-    let Some(first_host) = host_values.next() else {
-        return false;
-    };
-    if host_values.next().is_some() {
+    let mut hosts = headers.get_all(header::HOST).iter();
+    let Some(first) = hosts.next() else { return false };
+    if hosts.next().is_some() {
         return false;
     }
-    let authority = first_host
+    let auth = first
         .to_str()
         .ok()
-        .and_then(|host| host.parse::<axum::http::uri::Authority>().ok());
-    is_local_authority(headers, authority.as_ref())
+        .and_then(|h| h.parse::<axum::http::uri::Authority>().ok());
+    is_local_authority(headers, auth.as_ref())
 }
 
-/// Same loopback + exact-origin guard as `is_local_browser_request`, with HTTP/2 `:authority`
-/// fallback when the `Host` header is absent.
 pub fn is_local_request(headers: &HeaderMap, uri: &Uri) -> bool {
-    let mut host_values = headers.get_all(header::HOST).iter();
-    let authority = match host_values.next() {
-        Some(raw) => {
-            if host_values.next().is_some() {
-                return false;
-            }
-            raw.to_str()
-                .ok()
-                .and_then(|host| host.parse::<axum::http::uri::Authority>().ok())
-        }
+    let mut hosts = headers.get_all(header::HOST).iter();
+    let auth = match hosts.next() {
+        Some(raw) if hosts.next().is_none() => raw.to_str().ok().and_then(|h| h.parse().ok()),
+        Some(_) => return false,
         None => uri.authority().cloned(),
     };
-    is_local_authority(headers, authority.as_ref())
+    is_local_authority(headers, auth.as_ref())
 }
 
 fn is_local_authority(headers: &HeaderMap, authority: Option<&axum::http::uri::Authority>) -> bool {
-    let Some(authority) = authority else {
-        return false;
-    };
-    if authority.as_str().contains('@') {
+    let Some(auth) = authority else { return false };
+    if auth.as_str().contains('@') || !matches!(auth.host(), "127.0.0.1" | "localhost" | "[::1]") {
         return false;
     }
-    if !matches!(authority.host(), "127.0.0.1" | "localhost" | "[::1]") {
-        return false;
-    }
-    let Ok(local_url) = reqwest::Url::parse(&format!("http://{authority}")) else {
+    let Ok(local_url) = reqwest::Url::parse(&format!("http://{auth}")) else {
         return false;
     };
-    let mut site_vals = headers.get_all("sec-fetch-site").iter();
-    if let Some(first) = site_vals.next() {
-        if site_vals.next().is_some() || !matches!(first.to_str(), Ok("same-origin" | "none")) {
+    let mut sites = headers.get_all("sec-fetch-site").iter();
+    if let Some(first) = sites.next() {
+        if sites.next().is_some() || !matches!(first.to_str(), Ok("same-origin" | "none")) {
             return false;
         }
     }
-    let mut origin_vals = headers.get_all(header::ORIGIN).iter();
-    if let Some(origin) = origin_vals.next() {
-        if origin_vals.next().is_some() {
+    let mut origins = headers.get_all(header::ORIGIN).iter();
+    if let Some(origin) = origins.next() {
+        if origins.next().is_some() {
             return false;
         }
-        let Ok(origin) = origin.to_str() else {
-            return false;
-        };
-        let Ok(origin) = reqwest::Url::parse(origin) else {
+        let Ok(origin) = origin.to_str().ok().and_then(|s| reqwest::Url::parse(s).ok()).ok_or(()) else {
             return false;
         };
         if origin.origin() != local_url.origin()
@@ -1534,14 +1459,12 @@ fn is_hop_by_hop(name: &str, headers: &HeaderMap) -> bool {
             | "trailer"
             | "transfer-encoding"
             | "upgrade"
-    ) || headers.get_all(header::CONNECTION).iter().any(|value| {
-        value
-            .to_str()
-            .is_ok_and(|value| value.split(',').any(|item| item.trim().eq_ignore_ascii_case(name)))
+    ) || headers.get_all(header::CONNECTION).iter().any(|v| {
+        v.to_str()
+            .is_ok_and(|s| s.split(',').any(|item| item.trim().eq_ignore_ascii_case(name)))
     })
 }
 
-/// Hop-by-hop and internal proxy headers removed before forwarding.
 fn should_strip_outbound_header(name: &str, headers: &HeaderMap) -> bool {
     is_hop_by_hop(name, headers)
         || matches!(
@@ -1569,26 +1492,22 @@ fn filter_forwarded_headers(
 ) -> HeaderMap {
     let mut forwarded = HeaderMap::new();
     for (name, value) in headers {
-        let lower = name.as_str();
-        if should_strip_outbound_header(lower, headers)
+        if should_strip_outbound_header(name.as_str(), headers)
             || (strip_accept_encoding && name == header::ACCEPT_ENCODING)
             || (strip_content_encoding && name == header::CONTENT_ENCODING)
         {
             continue;
         }
         if name == header::COOKIE {
-            if let Ok(cookies) = value.to_str() {
-                if let Some(filtered) = filter_hide_go_session_cookie(cookies) {
-                    forwarded.append(name.clone(), filtered);
-                }
+            if let Some(filtered) = value.to_str().ok().and_then(filter_hide_go_session_cookie) {
+                forwarded.append(name.clone(), filtered);
             }
             continue;
         }
         if name == header::AUTHORIZATION
-            && value.to_str().is_ok_and(|value| {
-                value.split_once(' ').is_some_and(|(scheme, token)| {
-                    scheme.eq_ignore_ascii_case("bearer") && constant_time_eq(token.trim(), admin_token)
-                })
+            && value.to_str().is_ok_and(|v| {
+                v.split_once(' ')
+                    .is_some_and(|(s, t)| s.eq_ignore_ascii_case("bearer") && constant_time_eq(t.trim(), admin_token))
             })
         {
             continue;
@@ -1608,38 +1527,41 @@ fn is_hide_go_session_set_cookie(value: &axum::http::HeaderValue) -> bool {
     value
         .to_str()
         .ok()
-        .and_then(|s| s.split(';').next())
-        .and_then(|pair| pair.split_once('='))
+        .and_then(|s| s.split(';').next()?.split_once('='))
         .is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case("hide_go_session"))
 }
 
-fn upstream_response_headers(headers: &HeaderMap, preserve_origin_headers: bool) -> HeaderMap {
+fn filter_response_headers(headers: &HeaderMap, preserve_origin_headers: bool, binary: bool) -> HeaderMap {
     headers
         .iter()
         .filter(|(name, value)| {
-            if is_hop_by_hop(name.as_str(), headers)
-                || matches!(
-                    name.as_str(),
-                    "content-length" | "content-encoding" | "etag" | "content-md5" | "digest"
-                )
-            {
+            let n = name.as_str();
+            if is_hop_by_hop(n, headers) || *name == header::CONTENT_LENGTH {
+                return false;
+            }
+            if !binary && matches!(n, "content-encoding" | "etag" | "content-md5" | "digest") {
                 return false;
             }
             if preserve_origin_headers {
                 !(*name == header::SET_COOKIE && is_hide_go_session_set_cookie(value))
             } else {
-                *name != header::SET_COOKIE && !name.as_str().starts_with("access-control-")
+                *name != header::SET_COOKIE && !n.starts_with("access-control-")
             }
         })
-        .map(|(name, value)| (name.clone(), value.clone()))
+        .map(|(n, v)| (n.clone(), v.clone()))
         .collect()
 }
 
+fn upstream_response_headers(headers: &HeaderMap, preserve_origin_headers: bool) -> HeaderMap {
+    filter_response_headers(headers, preserve_origin_headers, false)
+}
+
+fn upstream_binary_response_headers(headers: &HeaderMap, preserve_origin_headers: bool) -> HeaderMap {
+    filter_response_headers(headers, preserve_origin_headers, true)
+}
+
 fn constant_time_eq(a: &str, b: &str) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 fn json_error(status: StatusCode, code: &str, message: impl Into<String>) -> Response {
@@ -1650,12 +1572,40 @@ fn json_error(status: StatusCode, code: &str, message: impl Into<String>) -> Res
         .into_response()
 }
 
+fn build_http_response(status: StatusCode, headers: HeaderMap, body: Body) -> Response {
+    let mut out = Response::new(body);
+    *out.status_mut() = status;
+    *out.headers_mut() = headers;
+    out
+}
+
+async fn spawn_blocking_json<T: Serialize + Send + 'static>(
+    err_code: &'static str,
+    panic_msg: &'static str,
+    f: impl FnOnce() -> T + Send + 'static,
+) -> Response {
+    match tokio::task::spawn_blocking(f).await {
+        Ok(val) => Json(val).into_response(),
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, err_code, panic_msg),
+    }
+}
+
+fn etag_json_response<T: Serialize>(headers: &HeaderMap, etag: String, build_body: impl FnOnce() -> T) -> Response {
+    let hit = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|raw| raw.split(',').any(|part| part.trim() == etag));
+    if hit {
+        (StatusCode::NOT_MODIFIED, [(header::ETAG, etag)]).into_response()
+    } else {
+        ([(header::ETAG, etag)], Json(build_body())).into_response()
+    }
+}
+
 async fn api_status(State(state): State<GatewayState>) -> Json<StatusResponse> {
     let s = &state.stats;
-    let (telemetry_detected, bulk_upload_detected, harness_audit) = {
-        let logs = state.audit_logs.read();
-        crate::audit::summarize_harness_audit(logs.iter())
-    };
+    let (telemetry_detected, bulk_upload_detected, harness_audit) =
+        summarize_harness_audit(state.audit_logs.read().iter());
     Json(StatusResponse {
         status: "running",
         version: env!("CARGO_PKG_VERSION"),
@@ -1679,11 +1629,6 @@ struct UpdateCheckQuery {
     force: bool,
 }
 
-const MAX_RELEASE_NOTES_BYTES: usize = 16 * 1024;
-const MAX_UPDATE_DOWNLOAD_BYTES: u64 = 128 * 1024 * 1024;
-const UPDATE_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(180);
-const UPDATE_ZH_CHANGELOG_RAW_BASE: &str = "https://raw.githubusercontent.com/Aflydream/hide-go";
-
 #[derive(Deserialize, Clone)]
 struct GithubReleaseAsset {
     name: String,
@@ -1706,14 +1651,11 @@ struct GithubLatestRelease {
 }
 
 fn is_safe_asset_name(name: &str) -> bool {
-    let trimmed = name.trim();
-    !trimmed.is_empty()
-        && !trimmed.starts_with('.')
-        && !trimmed.contains(['/', '\\', '\0', ':'])
-        && !trimmed.contains("..")
+    let t = name.trim();
+    !t.is_empty() && !t.starts_with('.') && !t.contains(['/', '\\', '\0', ':']) && !t.contains("..")
 }
 
-fn is_allowed_update_asset_url(url: &str, allow_non_github: bool) -> bool {
+fn is_valid_github_repo_url(url: &str, path_prefix: &str, allow_non_github: bool) -> bool {
     let trimmed = url.trim();
     if trimmed.is_empty() {
         return false;
@@ -1733,33 +1675,18 @@ fn is_allowed_update_asset_url(url: &str, allow_non_github: bool) -> bool {
         && parsed.username().is_empty()
         && parsed.password().is_none()
         && parsed.port().is_none()
-        && parsed
-            .path()
-            .to_ascii_lowercase()
-            .starts_with("/aflydream/hide-go/releases/download/")
+        && parsed.path().to_ascii_lowercase().starts_with(path_prefix)
         && parsed
             .path_segments()
             .is_none_or(|mut segs| !segs.any(|s| s == "." || s == ".."))
 }
 
+fn is_allowed_update_asset_url(url: &str, allow_non_github: bool) -> bool {
+    is_valid_github_repo_url(url, "/aflydream/hide-go/releases/download/", allow_non_github)
+}
+
 fn is_allowed_release_page_url(url: &str) -> bool {
-    let trimmed = url.trim();
-    let lower = trimmed.to_ascii_lowercase();
-    if lower.contains("..") || lower.contains('\\') || lower.contains("%2e") || lower.contains("%5c") {
-        return false;
-    }
-    let Ok(parsed) = reqwest::Url::parse(trimmed) else {
-        return false;
-    };
-    parsed.scheme() == "https"
-        && parsed.host_str().is_some_and(|h| h.eq_ignore_ascii_case("github.com"))
-        && parsed.username().is_empty()
-        && parsed.password().is_none()
-        && parsed.port().is_none()
-        && parsed.path().to_ascii_lowercase().starts_with("/aflydream/hide-go/")
-        && parsed
-            .path_segments()
-            .is_none_or(|mut segs| !segs.any(|s| s == "." || s == ".."))
+    is_valid_github_repo_url(url, "/aflydream/hide-go/", false)
 }
 
 fn select_platform_release_assets(
@@ -1768,7 +1695,7 @@ fn select_platform_release_assets(
     target_arch: &str,
     allow_non_github: bool,
 ) -> (Option<String>, Option<String>, Option<u64>, Option<String>) {
-    let preferred_patterns: &[&str] = match (target_os, target_arch) {
+    let preferred: &[&str] = match (target_os, target_arch) {
         ("windows", _) => &["hide-go-setup-windows-x64.exe", "hide-go-setup-windows"],
         ("macos", "aarch64") => &["hide-go-setup-macos-arm64", "macos-arm64"],
         ("macos", _) => &["hide-go-setup-macos-x64", "macos-x64"],
@@ -1781,26 +1708,19 @@ fn select_platform_release_assets(
         ],
         _ => &[],
     };
-
-    let mut chosen: Option<&GithubReleaseAsset> = None;
-    for pat in preferred_patterns {
-        if let Some(asset) = assets.iter().find(|a| {
+    let chosen = preferred.iter().find_map(|pat| {
+        assets.iter().find(|a| {
             let lower = a.name.to_ascii_lowercase();
             is_safe_asset_name(&a.name)
                 && !lower.ends_with(".sha256")
                 && lower.contains(pat)
                 && (target_os != "windows" || lower.ends_with(".exe"))
                 && is_allowed_update_asset_url(&a.browser_download_url, allow_non_github)
-        }) {
-            chosen = Some(asset);
-            break;
-        }
-    }
-
+        })
+    });
     let Some(asset) = chosen else {
         return (None, None, None, None);
     };
-
     let sha_name = format!("{}.sha256", asset.name);
     let sha_url = assets
         .iter()
@@ -1809,7 +1729,6 @@ fn select_platform_release_assets(
                 && is_allowed_update_asset_url(&a.browser_download_url, allow_non_github)
         })
         .map(|a| a.browser_download_url.trim().to_string());
-
     (
         Some(asset.browser_download_url.trim().to_string()),
         Some(asset.name.trim().to_string()),
@@ -1837,35 +1756,27 @@ fn is_language_banner_line(line: &str) -> bool {
     let t = line.trim();
     let lower = t.to_ascii_lowercase();
     (lower.contains("language") && (t.contains("中文") || lower.contains("english")))
-        || (t.contains("CHANGELOG.zh-CN.md") && (t.starts_with('>') || t.starts_with('*') || t.starts_with('[')))
+        || (t.contains("CHANGELOG.zh-CN.md") && t.starts_with(['>', '*', '[']))
         || (t.starts_with('[') && t.contains("English") && t.contains("中文"))
 }
 
-fn is_zh_release_heading(line: &str) -> bool {
-    let t = line.trim();
-    matches!(
-        t,
-        "## 中文更新日志" | "### 中文更新日志" | "## 简体中文" | "## 中文" | "## 更新日志"
-    )
-}
-
-/// Split a bilingual GitHub Release body into `(english_notes, chinese_notes)`, stripping any
-/// top language-switcher link banner so the desktop console displays clean localized notes.
 fn split_release_notes_by_language(body: &str) -> (Option<String>, Option<String>) {
-    let mut en_lines: Vec<&str> = Vec::new();
-    let mut zh_lines: Vec<&str> = Vec::new();
-    let mut in_zh = false;
-
+    let (mut en_lines, mut zh_lines, mut in_zh) = (Vec::new(), Vec::new(), false);
     for raw_line in body.lines() {
         let line = raw_line.trim_end_matches('\r');
         if !in_zh && en_lines.is_empty() && (line.trim().is_empty() || is_language_banner_line(line)) {
             continue;
         }
-        if !in_zh && is_zh_release_heading(line) {
-            while en_lines.last().is_some_and(|l| {
-                let t = l.trim();
-                t.is_empty() || t == "---" || t == "***"
-            }) {
+        if !in_zh
+            && matches!(
+                line.trim(),
+                "## 中文更新日志" | "### 中文更新日志" | "## 简体中文" | "## 中文" | "## 更新日志"
+            )
+        {
+            while en_lines
+                .last()
+                .is_some_and(|l: &&str| matches!(l.trim(), "" | "---" | "***"))
+            {
                 en_lines.pop();
             }
             in_zh = true;
@@ -1880,19 +1791,17 @@ fn split_release_notes_by_language(body: &str) -> (Option<String>, Option<String
             en_lines.push(line);
         }
     }
-
-    let en = cap_release_notes(&en_lines.join("\n"));
-    let zh = cap_release_notes(&zh_lines.join("\n"));
-    (en, zh)
+    (
+        cap_release_notes(&en_lines.join("\n")),
+        cap_release_notes(&zh_lines.join("\n")),
+    )
 }
 
-/// Extract a single `## [<version>]` section from a Keep-a-Changelog markdown document.
 fn extract_changelog_section(markdown: &str, version: &str) -> Option<String> {
     let needle = format!("## [{version}]");
-    let mut lines: Vec<&str> = Vec::new();
+    let mut lines = Vec::new();
     let mut found = false;
-    for raw_line in markdown.lines() {
-        let line = raw_line.trim_end_matches('\r');
+    for line in markdown.lines().map(|l| l.trim_end_matches('\r')) {
         if !found {
             if line.starts_with(&needle) {
                 found = true;
@@ -1904,56 +1813,36 @@ fn extract_changelog_section(markdown: &str, version: &str) -> Option<String> {
             lines.push(line);
         }
     }
-    if !found {
-        return None;
-    }
-    cap_release_notes(&lines.join("\n"))
+    found.then(|| cap_release_notes(&lines.join("\n"))).flatten()
 }
 
 fn parse_semver_parts(raw: &str) -> Option<(u64, u64, u64, bool)> {
-    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
-    let without_build = trimmed.split('+').next()?.trim();
-    if without_build.is_empty() {
+    let body = raw.trim().trim_start_matches(['v', 'V']).split('+').next()?.trim();
+    if body.is_empty() {
         return None;
     }
-    let (core, is_prerelease) = match without_build.split_once('-') {
-        Some((base, pre)) if !pre.trim().is_empty() => (base, true),
-        Some((base, _)) => (base, false),
-        None => (without_build, false),
+    let (core, is_pre) = match body.split_once('-') {
+        Some((base, pre)) => (base, !pre.trim().is_empty()),
+        None => (body, false),
     };
     let mut nums = core.split('.');
     let major: u64 = nums.next()?.parse().ok()?;
     let minor: u64 = nums.next().unwrap_or("0").parse().ok()?;
     let patch: u64 = nums.next().unwrap_or("0").parse().ok()?;
-    if nums.next().is_some() {
-        return None;
-    }
-    Some((major, minor, patch, is_prerelease))
+    nums.next().is_none().then_some((major, minor, patch, is_pre))
 }
 
 fn is_newer_version(current: &str, latest: &str) -> bool {
-    let Some((cmaj, cmin, cpat, cpre)) = parse_semver_parts(current) else {
+    let (Some((cm, cn, cp, cpre)), Some((lm, ln, lp, lpre))) =
+        (parse_semver_parts(current), parse_semver_parts(latest))
+    else {
         return false;
     };
-    let Some((lmaj, lmin, lpat, lpre)) = parse_semver_parts(latest) else {
-        return false;
-    };
-    match (lmaj, lmin, lpat).cmp(&(cmaj, cmin, cpat)) {
+    match (lm, ln, lp).cmp(&(cm, cn, cp)) {
         std::cmp::Ordering::Greater => true,
         std::cmp::Ordering::Less => false,
         std::cmp::Ordering::Equal => cpre && !lpre,
     }
-}
-
-fn build_proxied_update_client(proxy_url: &str) -> Option<reqwest::Client> {
-    reqwest::Client::builder()
-        .connect_timeout(UPDATE_REQUEST_TIMEOUT)
-        .timeout(UPDATE_REQUEST_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::limited(5))
-        .no_proxy()
-        .proxy(reqwest::Proxy::all(proxy_url).ok()?)
-        .build()
-        .ok()
 }
 
 #[derive(Debug)]
@@ -1962,7 +1851,20 @@ struct UpdateFetchError {
     message: String,
 }
 
-const MAX_UPDATE_METADATA_BYTES: usize = 1024 * 1024;
+impl UpdateFetchError {
+    fn non_transport(message: impl Into<String>) -> Self {
+        Self {
+            is_transport: false,
+            message: message.into(),
+        }
+    }
+    fn transport(message: impl Into<String>) -> Self {
+        Self {
+            is_transport: true,
+            message: message.into(),
+        }
+    }
+}
 
 async fn read_bounded_reqwest_text(resp: reqwest::Response, max_bytes: usize) -> Result<String, String> {
     let mut buf = Vec::new();
@@ -2016,79 +1918,59 @@ async fn fetch_latest_release_with_zh_fallback(
         .header(header::USER_AGENT, format!("Hide-Go/{current_version}"))
         .send()
         .await
-        .map_err(|e| UpdateFetchError {
-            is_transport: true,
-            message: if e.is_timeout() {
-                "request timed out".to_string()
+        .map_err(|e| {
+            UpdateFetchError::transport(if e.is_timeout() {
+                "request timed out"
             } else if e.is_connect() {
-                "network unreachable".to_string()
+                "network unreachable"
             } else {
-                "network request failed".to_string()
-            },
+                "network request failed"
+            })
         })?;
-
     if !resp.status().is_success() {
-        return Err(UpdateFetchError {
-            is_transport: false,
-            message: format!("upstream returned HTTP {}", resp.status().as_u16()),
-        });
+        return Err(UpdateFetchError::non_transport(format!(
+            "upstream returned HTTP {}",
+            resp.status().as_u16()
+        )));
     }
-
     let body_text = read_bounded_reqwest_text(resp, MAX_UPDATE_METADATA_BYTES)
         .await
-        .map_err(|e| UpdateFetchError {
-            is_transport: false,
-            message: format!("invalid release metadata: {e}"),
-        })?;
-    let release: GithubLatestRelease = serde_json::from_str(&body_text).map_err(|e| UpdateFetchError {
-        is_transport: false,
-        message: format!("invalid release metadata: {e}"),
-    })?;
+        .map_err(|e| UpdateFetchError::non_transport(format!("invalid release metadata: {e}")))?;
+    let release: GithubLatestRelease = serde_json::from_str(&body_text)
+        .map_err(|e| UpdateFetchError::non_transport(format!("invalid release metadata: {e}")))?;
 
     let raw_tag = release.tag_name.trim().to_string();
     let latest_version = raw_tag.trim_start_matches(['v', 'V']).to_string();
     if parse_semver_parts(&latest_version).is_none() {
-        return Err(UpdateFetchError {
-            is_transport: false,
-            message: "invalid release version tag".to_string(),
-        });
+        return Err(UpdateFetchError::non_transport("invalid release version tag"));
     }
-
     let candidate_url = release.html_url.trim();
     let release_url = if is_allowed_release_page_url(candidate_url) {
         candidate_url.to_string()
     } else {
         UPDATE_RELEASE_FALLBACK_URL.to_string()
     };
-
     let (release_notes_en, mut release_notes_zh) = release
         .body
         .as_deref()
         .map(split_release_notes_by_language)
         .unwrap_or((None, None));
-
     let update_available = is_newer_version(current_version, &latest_version);
     if release_notes_zh.is_none() && update_available {
         let fallback_url = zh_changelog_url_override.map(str::to_owned).or_else(|| {
-            if url.starts_with("https://api.github.com/") {
-                Some(format!("{UPDATE_ZH_CHANGELOG_RAW_BASE}/{raw_tag}/CHANGELOG.zh-CN.md"))
-            } else {
-                None
-            }
+            url.starts_with("https://api.github.com/")
+                .then(|| format!("{UPDATE_ZH_CHANGELOG_RAW_BASE}/{raw_tag}/CHANGELOG.zh-CN.md"))
         });
         if let Some(zh_url) = fallback_url {
             release_notes_zh = fetch_zh_changelog_section(client, &zh_url, &latest_version, current_version).await;
         }
     }
-
-    let allow_non_github_assets = !url.starts_with("https://api.github.com/");
     let (download_url, asset_name, asset_size, sha256_url) = select_platform_release_assets(
         &release.assets,
         std::env::consts::OS,
         std::env::consts::ARCH,
-        allow_non_github_assets,
+        !url.starts_with("https://api.github.com/"),
     );
-
     Ok(UpdateCheckResult {
         current_version: current_version.trim().trim_start_matches(['v', 'V']).to_string(),
         update_available,
@@ -2116,32 +1998,32 @@ async fn resolve_latest_release_checked(
             }
         }
     }
-
-    let own_port = state.bound_port();
-    let res = if let Some(proxied) =
-        detect_upstream_proxy_for_host(own_port, Some("api.github.com")).and_then(|p| build_proxied_update_client(&p))
-    {
-        match fetch_latest_release_from(&proxied, UPDATE_RELEASE_API_URL, env!("CARGO_PKG_VERSION")).await {
-            Ok(ok) => Ok(ok),
-            Err(err) if err.is_transport => {
-                fetch_latest_release_from(
-                    &state.update_http_client,
-                    UPDATE_RELEASE_API_URL,
-                    env!("CARGO_PKG_VERSION"),
-                )
-                .await
+    let proxied = detect_upstream_proxy_for_host(state.bound_port(), Some("api.github.com"))
+        .and_then(|p| build_update_client(Some(&p)));
+    let res = match proxied {
+        Some(client) => {
+            match fetch_latest_release_from(&client, UPDATE_RELEASE_API_URL, env!("CARGO_PKG_VERSION")).await {
+                Ok(ok) => Ok(ok),
+                Err(err) if err.is_transport => {
+                    fetch_latest_release_from(
+                        &state.update_http_client,
+                        UPDATE_RELEASE_API_URL,
+                        env!("CARGO_PKG_VERSION"),
+                    )
+                    .await
+                }
+                Err(err) => Err(err),
             }
-            Err(err) => Err(err),
         }
-    } else {
-        fetch_latest_release_from(
-            &state.update_http_client,
-            UPDATE_RELEASE_API_URL,
-            env!("CARGO_PKG_VERSION"),
-        )
-        .await
+        None => {
+            fetch_latest_release_from(
+                &state.update_http_client,
+                UPDATE_RELEASE_API_URL,
+                env!("CARGO_PKG_VERSION"),
+            )
+            .await
+        }
     };
-
     if let Ok(result) = &res {
         *state.update_cache.write() = Some((Instant::now(), result.clone()));
     }
@@ -2167,18 +2049,6 @@ struct UpdateDownloadRequest {
     launch: bool,
 }
 
-fn is_allowed_github_redirect_host(host: &str) -> bool {
-    let lower = host.to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        "github.com"
-            | "objects.githubusercontent.com"
-            | "release-assets.githubusercontent.com"
-            | "github-releases.githubusercontent.com"
-            | "codeload.github.com"
-    )
-}
-
 fn build_update_download_client(proxy_url: Option<&str>, allow_loopback: bool) -> Result<reqwest::Client, String> {
     let redirect_policy = reqwest::redirect::Policy::custom(move |attempt| {
         if attempt.previous().len() >= 10 {
@@ -2186,18 +2056,26 @@ fn build_update_download_client(proxy_url: Option<&str>, allow_loopback: bool) -
         }
         let target = attempt.url();
         if allow_loopback {
-            if matches!(target.scheme(), "http" | "https") {
-                return attempt.follow();
-            }
-            return attempt.error("disallowed redirect scheme");
+            return if matches!(target.scheme(), "http" | "https") {
+                attempt.follow()
+            } else {
+                attempt.error("disallowed redirect scheme")
+            };
         }
         if target.scheme() != "https" {
             return attempt.error("disallowed non-HTTPS redirect during update download");
         }
-        let Some(host) = target.host_str().map(str::to_owned) else {
+        let Some(host) = target.host_str().map(str::to_ascii_lowercase) else {
             return attempt.error("redirect missing host");
         };
-        if !is_allowed_github_redirect_host(&host) {
+        if !matches!(
+            host.as_str(),
+            "github.com"
+                | "objects.githubusercontent.com"
+                | "release-assets.githubusercontent.com"
+                | "github-releases.githubusercontent.com"
+                | "codeload.github.com"
+        ) {
             return attempt.error(format!("disallowed redirect host {host}"));
         }
         attempt.follow()
@@ -2208,10 +2086,11 @@ fn build_update_download_client(proxy_url: Option<&str>, allow_loopback: bool) -
         .redirect(redirect_policy)
         .no_proxy();
     if let Some(proxy) = proxy_url {
-        let p = reqwest::Proxy::all(proxy).map_err(|e| format!("invalid proxy URL: {e}"))?;
-        builder = builder.proxy(p);
+        builder = builder.proxy(reqwest::Proxy::all(proxy).map_err(|e| format!("invalid proxy URL: {e}"))?);
     } else {
-        builder = builder.dns_resolver(Arc::new(PublicOnlyDnsResolver { allow_loopback }));
+        builder = builder.dns_resolver(Arc::new(FilteredDnsResolver(DnsFilterMode::PublicOnly {
+            allow_loopback,
+        })));
     }
     builder
         .build()
@@ -2220,15 +2099,12 @@ fn build_update_download_client(proxy_url: Option<&str>, allow_loopback: bool) -
 
 fn resolve_update_download_dir() -> PathBuf {
     #[cfg(windows)]
-    {
-        if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
-            return PathBuf::from(local_app_data).join("Hide-Go").join("updates");
-        }
+    if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+        return PathBuf::from(local).join("Hide-Go/updates");
     }
-    if let Some(cfg_dir) = HideConfig::default_path().and_then(|p| p.parent().map(PathBuf::from)) {
-        return cfg_dir.join("updates");
-    }
-    std::env::temp_dir().join(format!("hide-go-updates-{}", std::process::id()))
+    HideConfig::default_path()
+        .and_then(|p| p.parent().map(|d| d.join("updates")))
+        .unwrap_or_else(|| std::env::temp_dir().join(format!("hide-go-updates-{}", std::process::id())))
 }
 
 fn is_symlink_path(path: &std::path::Path) -> bool {
@@ -2236,13 +2112,20 @@ fn is_symlink_path(path: &std::path::Path) -> bool {
 }
 
 fn parse_sha256_sidecar(raw: &str) -> Option<String> {
-    for line in raw.lines() {
-        let token = line.split_whitespace().next().unwrap_or("").trim();
-        if token.len() == 64 && token.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Some(token.to_ascii_lowercase());
+    raw.lines()
+        .filter_map(|line| line.split_whitespace().next())
+        .map(str::trim)
+        .find(|tok| tok.len() == 64 && tok.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(|tok| tok.to_ascii_lowercase())
+}
+
+struct TempPartGuard(Option<PathBuf>);
+impl Drop for TempPartGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.0.take() {
+            let _ = std::fs::remove_file(p);
         }
     }
-    None
 }
 
 async fn download_update_artifact_to_dir(
@@ -2257,162 +2140,97 @@ async fn download_update_artifact_to_dir(
     use std::io::Write;
 
     if !is_safe_asset_name(asset_name) {
-        return Err(UpdateFetchError {
-            is_transport: false,
-            message: "invalid release asset file name".to_string(),
-        });
+        return Err(UpdateFetchError::non_transport("invalid release asset file name"));
     }
-
-    let Some(s_url) = sha256_url else {
-        return Err(UpdateFetchError {
-            is_transport: false,
-            message: format!("release v{version} is missing a SHA-256 checksum asset"),
-        });
-    };
+    let s_url = sha256_url.ok_or_else(|| {
+        UpdateFetchError::non_transport(format!("release v{version} is missing a SHA-256 checksum asset"))
+    })?;
+    let ua = format!("Hide-Go/{}", env!("CARGO_PKG_VERSION"));
     let sha_resp = client
         .get(s_url)
-        .header(header::USER_AGENT, format!("Hide-Go/{}", env!("CARGO_PKG_VERSION")))
+        .header(header::USER_AGENT, &ua)
         .send()
         .await
-        .map_err(|e| UpdateFetchError {
-            is_transport: true,
-            message: format!("failed to fetch SHA-256 checksum for v{version}: {e}"),
-        })?;
+        .map_err(|e| UpdateFetchError::transport(format!("failed to fetch SHA-256 checksum for v{version}: {e}")))?;
     if !sha_resp.status().is_success() {
-        return Err(UpdateFetchError {
-            is_transport: false,
-            message: format!(
-                "SHA-256 checksum server returned HTTP {} for v{version}",
-                sha_resp.status().as_u16()
-            ),
-        });
+        return Err(UpdateFetchError::non_transport(format!(
+            "SHA-256 checksum server returned HTTP {} for v{version}",
+            sha_resp.status().as_u16()
+        )));
     }
     let sha_txt = read_bounded_reqwest_text(sha_resp, 64 * 1024)
         .await
-        .map_err(|e| UpdateFetchError {
-            is_transport: false,
-            message: format!("failed to read SHA-256 checksum for v{version}: {e}"),
-        })?;
-    let Some(expected_sha) = parse_sha256_sidecar(&sha_txt) else {
-        return Err(UpdateFetchError {
-            is_transport: false,
-            message: format!("invalid SHA-256 checksum format for v{version}"),
-        });
-    };
+        .map_err(|e| UpdateFetchError::non_transport(format!("failed to read SHA-256 checksum for v{version}: {e}")))?;
+    let expected_sha = parse_sha256_sidecar(&sha_txt)
+        .ok_or_else(|| UpdateFetchError::non_transport(format!("invalid SHA-256 checksum format for v{version}")))?;
 
     let resp = client
         .get(download_url)
-        .header(header::USER_AGENT, format!("Hide-Go/{}", env!("CARGO_PKG_VERSION")))
+        .header(header::USER_AGENT, &ua)
         .send()
         .await
-        .map_err(|e| UpdateFetchError {
-            is_transport: true,
-            message: if e.is_timeout() {
+        .map_err(|e| {
+            UpdateFetchError::transport(if e.is_timeout() {
                 "download timed out".to_string()
             } else if e.is_connect() {
                 "download host unreachable".to_string()
             } else {
                 format!("download failed: {e}")
-            },
+            })
         })?;
-
     if !resp.status().is_success() {
-        return Err(UpdateFetchError {
-            is_transport: false,
-            message: format!("download server returned HTTP {}", resp.status().as_u16()),
-        });
+        return Err(UpdateFetchError::non_transport(format!(
+            "download server returned HTTP {}",
+            resp.status().as_u16()
+        )));
     }
-
     if is_symlink_path(dest_dir) {
-        return Err(UpdateFetchError {
-            is_transport: false,
-            message: "refusing to write update into a symbolic link directory".to_string(),
-        });
+        return Err(UpdateFetchError::non_transport(
+            "refusing to write update into a symbolic link directory",
+        ));
     }
-    std::fs::create_dir_all(dest_dir).map_err(|e| UpdateFetchError {
-        is_transport: false,
-        message: format!("failed to prepare download folder: {e}"),
-    })?;
-
+    std::fs::create_dir_all(dest_dir)
+        .map_err(|e| UpdateFetchError::non_transport(format!("failed to prepare download folder: {e}")))?;
     let final_path = dest_dir.join(asset_name);
     if is_symlink_path(&final_path) {
-        return Err(UpdateFetchError {
-            is_transport: false,
-            message: "refusing to overwrite symbolic link update target".to_string(),
-        });
+        return Err(UpdateFetchError::non_transport(
+            "refusing to overwrite symbolic link update target",
+        ));
     }
     let part_path = dest_dir.join(format!(".{asset_name}.{}.part", Uuid::new_v4().simple()));
-    let mut file = std::fs::File::create(&part_path).map_err(|e| UpdateFetchError {
-        is_transport: false,
-        message: format!("failed to create download file: {e}"),
-    })?;
+    let mut part_guard = TempPartGuard(Some(part_path.clone()));
+    let mut file = std::fs::File::create(&part_path)
+        .map_err(|e| UpdateFetchError::non_transport(format!("failed to create download file: {e}")))?;
 
-    let mut hasher = Sha256::new();
-    let mut total_bytes: u64 = 0;
+    let (mut hasher, mut total_bytes) = (Sha256::new(), 0u64);
     let mut stream = resp.bytes_stream();
     while let Some(chunk_res) = stream.next().await {
-        let chunk = match chunk_res {
-            Ok(c) => c,
-            Err(e) => {
-                drop(file);
-                let _ = std::fs::remove_file(&part_path);
-                return Err(UpdateFetchError {
-                    is_transport: true,
-                    message: format!("download interrupted: {e}"),
-                });
-            }
-        };
+        let chunk = chunk_res.map_err(|e| UpdateFetchError::transport(format!("download interrupted: {e}")))?;
         total_bytes = total_bytes.saturating_add(chunk.len() as u64);
         if total_bytes > MAX_UPDATE_DOWNLOAD_BYTES {
-            drop(file);
-            let _ = std::fs::remove_file(&part_path);
-            return Err(UpdateFetchError {
-                is_transport: false,
-                message: "release package exceeds size limit".to_string(),
-            });
+            return Err(UpdateFetchError::non_transport("release package exceeds size limit"));
         }
         hasher.update(&chunk);
-        if let Err(e) = file.write_all(&chunk) {
-            drop(file);
-            let _ = std::fs::remove_file(&part_path);
-            return Err(UpdateFetchError {
-                is_transport: false,
-                message: format!("failed to write update file: {e}"),
-            });
-        }
+        file.write_all(&chunk)
+            .map_err(|e| UpdateFetchError::non_transport(format!("failed to write update file: {e}")))?;
     }
-    if let Err(e) = file.flush() {
-        drop(file);
-        let _ = std::fs::remove_file(&part_path);
-        return Err(UpdateFetchError {
-            is_transport: false,
-            message: format!("failed to flush update file: {e}"),
-        });
-    }
+    file.flush()
+        .map_err(|e| UpdateFetchError::non_transport(format!("failed to flush update file: {e}")))?;
     drop(file);
 
     let actual_sha = hex::encode(hasher.finalize());
     if !actual_sha.eq_ignore_ascii_case(&expected_sha) {
-        let _ = std::fs::remove_file(&part_path);
-        return Err(UpdateFetchError {
-            is_transport: false,
-            message: format!("SHA-256 verification failed for v{version} (expected {expected_sha}, got {actual_sha})"),
-        });
+        return Err(UpdateFetchError::non_transport(format!(
+            "SHA-256 verification failed for v{version} (expected {expected_sha}, got {actual_sha})"
+        )));
     }
-    let verified = true;
-
     if final_path.exists() {
         let _ = std::fs::remove_file(&final_path);
     }
-    if let Err(e) = std::fs::rename(&part_path, &final_path) {
-        let _ = std::fs::remove_file(&part_path);
-        return Err(UpdateFetchError {
-            is_transport: false,
-            message: format!("failed to finalize update file: {e}"),
-        });
-    }
-
-    Ok((final_path, total_bytes, actual_sha, verified))
+    std::fs::rename(&part_path, &final_path)
+        .map_err(|e| UpdateFetchError::non_transport(format!("failed to finalize update file: {e}")))?;
+    part_guard.0 = None;
+    Ok((final_path, total_bytes, actual_sha, true))
 }
 
 fn launch_downloaded_update_artifact(path: &std::path::Path) -> bool {
@@ -2427,7 +2245,7 @@ fn launch_downloaded_update_artifact(path: &std::path::Path) -> bool {
         }
         let explorer = std::env::var_os("SystemRoot")
             .filter(|v| !v.is_empty())
-            .map(|root| PathBuf::from(root).join("explorer.exe"))
+            .map(|r| PathBuf::from(r).join("explorer.exe"))
             .unwrap_or_else(|| PathBuf::from(r"C:\Windows\explorer.exe"));
         std::process::Command::new(explorer)
             .arg(format!("/select,{}", path.display()))
@@ -2440,22 +2258,22 @@ fn launch_downloaded_update_artifact(path: &std::path::Path) -> bool {
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        let target = path.parent().unwrap_or(path);
-        std::process::Command::new("xdg-open").arg(target).spawn().is_ok()
+        std::process::Command::new("xdg-open")
+            .arg(path.parent().unwrap_or(path))
+            .spawn()
+            .is_ok()
     }
 }
 
 async fn api_download_update(State(state): State<GatewayState>, body: Option<Json<UpdateDownloadRequest>>) -> Response {
-    let req = body.map(|Json(v)| v).unwrap_or_else(|| UpdateDownloadRequest {
+    let req = body.map(|Json(v)| v).unwrap_or(UpdateDownloadRequest {
         force: false,
         launch: true,
     });
-
     let release = match resolve_latest_release_checked(&state, req.force).await {
         Ok(r) => r,
         Err(err) => return json_error(StatusCode::BAD_GATEWAY, "update_check_failed", err.message),
     };
-
     let (Some(download_url), Some(asset_name)) = (release.download_url.as_deref(), release.asset_name.as_deref())
     else {
         return json_error(
@@ -2464,7 +2282,6 @@ async fn api_download_update(State(state): State<GatewayState>, body: Option<Jso
             "no downloadable installer package found for this platform",
         );
     };
-
     let allow_loopback = state.allow_loopback_for_tests;
     if !is_allowed_update_asset_url(download_url, allow_loopback) {
         return json_error(
@@ -2473,65 +2290,38 @@ async fn api_download_update(State(state): State<GatewayState>, body: Option<Jso
             "release asset URL is not allowed",
         );
     }
-
     let dest_dir = resolve_update_download_dir();
-    let own_port = state.bound_port();
-    let direct_client = match build_update_download_client(None, allow_loopback) {
+    let direct = match build_update_download_client(None, allow_loopback) {
         Ok(c) => c,
         Err(msg) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, "download_client_failed", msg),
     };
-
-    let proxied_client = if allow_loopback {
-        None
-    } else {
-        detect_upstream_proxy_for_host(own_port, Some("github.com"))
-            .and_then(|p| build_update_download_client(Some(&p), false).ok())
+    let proxied = (!allow_loopback)
+        .then(|| {
+            detect_upstream_proxy_for_host(state.bound_port(), Some("github.com"))
+                .and_then(|p| build_update_download_client(Some(&p), false).ok())
+        })
+        .flatten();
+    let run_dl = |c: reqwest::Client| {
+        let (ver, name, url, sha, dir) = (
+            release.latest_version.clone(),
+            asset_name.to_string(),
+            download_url.to_string(),
+            release.sha256_url.clone(),
+            dest_dir.clone(),
+        );
+        async move { download_update_artifact_to_dir(&c, &ver, &name, &url, sha.as_deref(), &dir).await }
     };
-
-    let downloaded = if let Some(proxied) = proxied_client {
-        match download_update_artifact_to_dir(
-            &proxied,
-            &release.latest_version,
-            asset_name,
-            download_url,
-            release.sha256_url.as_deref(),
-            &dest_dir,
-        )
-        .await
-        {
+    let downloaded = match proxied {
+        Some(p) => match run_dl(p).await {
             Ok(ok) => Ok(ok),
-            Err(err) if err.is_transport => {
-                download_update_artifact_to_dir(
-                    &direct_client,
-                    &release.latest_version,
-                    asset_name,
-                    download_url,
-                    release.sha256_url.as_deref(),
-                    &dest_dir,
-                )
-                .await
-            }
+            Err(err) if err.is_transport => run_dl(direct).await,
             Err(err) => Err(err),
-        }
-    } else {
-        download_update_artifact_to_dir(
-            &direct_client,
-            &release.latest_version,
-            asset_name,
-            download_url,
-            release.sha256_url.as_deref(),
-            &dest_dir,
-        )
-        .await
+        },
+        None => run_dl(direct).await,
     };
-
     match downloaded {
         Ok((file_path, bytes, sha256, verified)) => {
-            let launched = if req.launch && verified && !state.allow_loopback_for_tests {
-                launch_downloaded_update_artifact(&file_path)
-            } else {
-                false
-            };
+            let launched = req.launch && verified && !allow_loopback && launch_downloaded_update_artifact(&file_path);
             Json(UpdateDownloadResult {
                 version: release.latest_version,
                 file_name: asset_name.to_string(),
@@ -2558,13 +2348,12 @@ async fn api_update_config(State(state): State<GatewayState>, Json(mut next): Js
         if next.harness_upstreams.is_empty() && !current.harness_upstreams.is_empty() {
             next.harness_upstreams = current.harness_upstreams.clone();
         }
-        // Keep loopback allowlist entries referenced by active chained harness upstreams intact.
         for upstream_url in next.harness_upstreams.values() {
             if let Some(authority) = extract_loopback_authority(upstream_url, own_port) {
                 if !next
                     .allowed_loopback_proxy_targets
                     .iter()
-                    .any(|existing| existing.eq_ignore_ascii_case(&authority))
+                    .any(|e| e.eq_ignore_ascii_case(&authority))
                 {
                     next.allowed_loopback_proxy_targets.push(authority);
                 }
@@ -2574,12 +2363,8 @@ async fn api_update_config(State(state): State<GatewayState>, Json(mut next): Js
     match state.try_update_config(next) {
         Ok(cfg) => {
             if state.use_system_upstream_proxy && !state.allow_loopback_for_tests {
-                let enabled = cfg.system_proxy_chain;
-                let port = state.bound_port();
-                let _ = tokio::task::spawn_blocking(move || {
-                    sync_system_proxy_runtime(enabled, port);
-                })
-                .await;
+                let (enabled, port) = (cfg.system_proxy_chain, state.bound_port());
+                let _ = tokio::task::spawn_blocking(move || sync_system_proxy_runtime(enabled, port)).await;
             }
             Json(cfg).into_response()
         }
@@ -2607,21 +2392,11 @@ async fn api_validate_rule(Json(probe): Json<RuleProbe>) -> Response {
     }
 }
 
-fn if_none_match_hit(headers: &HeaderMap, etag: &str) -> bool {
-    headers
-        .get(header::IF_NONE_MATCH)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|raw| raw.split(',').any(|part| part.trim() == etag))
-}
-
 async fn api_get_logs(State(state): State<GatewayState>, headers: HeaderMap) -> Response {
     let seq = state.audit_logs_seq.load(Ordering::Relaxed);
-    let etag = format!("W/\"logs-{}-{seq}\"", state.etag_nonce);
-    if if_none_match_hit(&headers, &etag) {
-        return (StatusCode::NOT_MODIFIED, [(header::ETAG, etag)]).into_response();
-    }
-    let body = Json(state.get_summaries());
-    ([(header::ETAG, etag)], body).into_response()
+    etag_json_response(&headers, format!("W/\"logs-{}-{seq}\"", state.etag_nonce), || {
+        state.get_summaries()
+    })
 }
 
 async fn api_get_log(State(state): State<GatewayState>, Path(id): Path<String>) -> Response {
@@ -2641,54 +2416,52 @@ async fn api_clear_logs(State(state): State<GatewayState>) -> StatusCode {
 }
 
 async fn api_get_harnesses(State(state): State<GatewayState>) -> Response {
-    match tokio::task::spawn_blocking(move || state.get_harness_profiles()).await {
-        Ok(list) => Json(list).into_response(),
-        Err(_) => json_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "detect_failed",
-            "harness scan panicked",
-        ),
-    }
+    spawn_blocking_json("detect_failed", "harness scan panicked", move || {
+        state.get_harness_profiles()
+    })
+    .await
 }
 
 async fn refresh_harness_upstreams_from_disk(state: &GatewayState) {
     let st = state.clone();
     let _ = tokio::task::spawn_blocking(move || {
-        let path = st.config_path.as_deref().cloned().or_else(HideConfig::default_path);
-        let Some(path) = path else {
+        let Some(path) = st.config_path.as_deref().cloned().or_else(HideConfig::default_path) else {
             return;
         };
-        if let Ok(text) = std::fs::read_to_string(&path) {
-            if let Ok(disk_cfg) = serde_json::from_str::<HideConfig>(&text) {
-                let sys_proxy_enabled = {
-                    let mut cfg = st.config.write();
-                    cfg.harness_upstreams = disk_cfg.harness_upstreams;
-                    cfg.allowed_loopback_proxy_targets = disk_cfg.allowed_loopback_proxy_targets;
-                    cfg.system_proxy_chain = disk_cfg.system_proxy_chain;
-                    cfg.system_proxy_chain
-                };
-                if st.use_system_upstream_proxy && !st.allow_loopback_for_tests {
-                    sync_system_proxy_runtime(sys_proxy_enabled, st.bound_port());
-                }
+        if let Ok(disk_cfg) = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|t| serde_json::from_str::<HideConfig>(&t).ok())
+            .ok_or(())
+        {
+            let sys_proxy_enabled = {
+                let mut cfg = st.config.write();
+                cfg.harness_upstreams = disk_cfg.harness_upstreams;
+                cfg.allowed_loopback_proxy_targets = disk_cfg.allowed_loopback_proxy_targets;
+                cfg.system_proxy_chain = disk_cfg.system_proxy_chain;
+                cfg.system_proxy_chain
+            };
+            if st.use_system_upstream_proxy && !st.allow_loopback_for_tests {
+                sync_system_proxy_runtime(sys_proxy_enabled, st.bound_port());
             }
         }
     })
     .await;
 }
 
-async fn api_connect_all_harnesses(State(state): State<GatewayState>) -> Response {
-    let port = state.bound_port();
-    let cfg_path = state
+fn state_config_path(state: &GatewayState) -> Option<PathBuf> {
+    state
         .config_path
         .as_deref()
         .map(PathBuf::from)
-        .or_else(HideConfig::default_path);
+        .or_else(HideConfig::default_path)
+}
+
+async fn api_connect_all_harnesses(State(state): State<GatewayState>) -> Response {
+    let (port, cfg_path) = (state.bound_port(), state_config_path(&state));
     match tokio::task::spawn_blocking(move || connect_all_detected_with_config_path(port, cfg_path)).await {
         Ok(results) => {
-            for r in &results {
-                if r.ok && r.connected {
-                    state.runtime_monitor.mark_harness_connected(r.kind);
-                }
+            for r in results.iter().filter(|r| r.ok && r.connected) {
+                state.runtime_monitor.mark_harness_connected(r.kind);
             }
             refresh_harness_upstreams_from_disk(&state).await;
             Json(results).into_response()
@@ -2705,12 +2478,7 @@ async fn api_connect_harness(State(state): State<GatewayState>, Path(kind): Path
     let Some(parsed) = parse_harness_slug(&kind) else {
         return json_error(StatusCode::BAD_REQUEST, "unknown_harness", "Unknown harness identifier");
     };
-    let port = state.bound_port();
-    let cfg_path = state
-        .config_path
-        .as_deref()
-        .map(PathBuf::from)
-        .or_else(HideConfig::default_path);
+    let (port, cfg_path) = (state.bound_port(), state_config_path(&state));
     match tokio::task::spawn_blocking(move || connect_harness_with_config_path(parsed, port, cfg_path)).await {
         Ok(res) => {
             if res.ok && res.connected {
@@ -2728,36 +2496,31 @@ async fn api_connect_harness(State(state): State<GatewayState>, Path(kind): Path
 }
 
 async fn api_runtime_health(State(state): State<GatewayState>) -> Response {
-    let st = state.clone();
-    match tokio::task::spawn_blocking(move || {
-        let cfg = st.get_config();
-        let profiles = st.get_harness_profiles();
-        let snap = st.runtime_monitor.snapshot();
-        let running_harnesses = st.runtime_monitor.inspect_running_harnesses(&profiles);
-        let report = inspect_coexistence(&cfg, &profiles, &snap, &st.coexistence);
-        RuntimeHealthResponse {
-            running_harnesses,
-            peer_relays: report.peer_relays,
-            conflicts: report.conflicts,
-            config_drifts: report.config_drifts,
-        }
-    })
+    spawn_blocking_json(
+        "runtime_health_failed",
+        "runtime health inspection panicked",
+        move || {
+            let cfg = state.get_config();
+            let profiles = state.get_harness_profiles();
+            let snap = state.runtime_monitor.snapshot();
+            let running_harnesses = state.runtime_monitor.inspect_running_harnesses(&profiles);
+            let report = inspect_coexistence(&cfg, &profiles, &snap, &state.coexistence);
+            RuntimeHealthResponse {
+                running_harnesses,
+                peer_relays: report.peer_relays,
+                conflicts: report.conflicts,
+                config_drifts: report.config_drifts,
+            }
+        },
+    )
     .await
-    {
-        Ok(health) => Json(health).into_response(),
-        Err(_) => json_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "runtime_health_failed",
-            "runtime health inspection panicked",
-        ),
-    }
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ConflictResolveRequest {
     conflict_id: String,
-    action: String, // "stop-peer" | "switch-hidego-audit" | "dismiss"
+    action: String,
 }
 
 #[derive(Serialize)]
@@ -2769,15 +2532,18 @@ struct ConflictResolveResponse {
 }
 
 async fn api_resolve_conflict(State(state): State<GatewayState>, Json(req): Json<ConflictResolveRequest>) -> Response {
+    let ok_resp = |msg: String| {
+        Json(ConflictResolveResponse {
+            ok: true,
+            action: req.action.clone(),
+            message: msg,
+        })
+        .into_response()
+    };
     match req.action.as_str() {
         "dismiss" => {
             state.coexistence.dismiss(&req.conflict_id);
-            Json(ConflictResolveResponse {
-                ok: true,
-                action: req.action,
-                message: "conflict alert dismissed for this session".to_string(),
-            })
-            .into_response()
+            ok_resp("conflict alert dismissed for this session".to_string())
         }
         "switch-hidego-audit" => {
             let mut cfg = state.get_config();
@@ -2785,30 +2551,25 @@ async fn api_resolve_conflict(State(state): State<GatewayState>, Json(req): Json
             match state.try_update_config(cfg) {
                 Ok(_) => {
                     state.coexistence.clear_live_conflicts();
-                    Json(ConflictResolveResponse {
-                        ok: true,
-                        action: req.action,
-                        message: "switched Hide-Go to Audit-Only mode".to_string(),
-                    })
-                    .into_response()
+                    ok_resp("switched Hide-Go to Audit-Only mode".to_string())
                 }
                 Err(msg) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "config_save_failed", msg),
             }
         }
         "stop-peer" => {
-            let st = state.clone();
-            let target_id = req.conflict_id.clone();
+            let (st, target_id) = (state.clone(), req.conflict_id.clone());
             match tokio::task::spawn_blocking(move || {
-                let cfg = st.get_config();
-                let profiles = st.get_harness_profiles();
-                let snap = fresh_process_snapshot();
+                let (cfg, profiles, snap) = (st.get_config(), st.get_harness_profiles(), fresh_process_snapshot());
                 let report = inspect_coexistence(&cfg, &profiles, &snap, &st.coexistence);
-                let Some(alert) = report.conflicts.into_iter().find(|c| c.id == target_id) else {
-                    return Err("conflict is no longer active".to_string());
-                };
-                let Some(pid) = alert.pid.filter(|_| alert.can_stop_peer) else {
-                    return Err("no directly stoppable local PID associated with this conflict".to_string());
-                };
+                let alert = report
+                    .conflicts
+                    .into_iter()
+                    .find(|c| c.id == target_id)
+                    .ok_or_else(|| "conflict is no longer active".to_string())?;
+                let pid = alert
+                    .pid
+                    .filter(|_| alert.can_stop_peer)
+                    .ok_or_else(|| "no directly stoppable local PID associated with this conflict".to_string())?;
                 let entry = snap.by_pid.get(&pid);
                 terminate_verified_local_process(
                     pid,
@@ -2816,19 +2577,14 @@ async fn api_resolve_conflict(State(state): State<GatewayState>, Json(req): Json
                     entry.and_then(|e| e.started_epoch_secs),
                 )?;
                 st.coexistence.dismiss(&alert.id);
-                Ok(format!(
+                Ok::<String, String>(format!(
                     "stopped conflicting local proxy {} (PID {pid})",
                     alert.peer_name
                 ))
             })
             .await
             {
-                Ok(Ok(message)) => Json(ConflictResolveResponse {
-                    ok: true,
-                    action: req.action,
-                    message,
-                })
-                .into_response(),
+                Ok(Ok(message)) => ok_resp(message),
                 Ok(Err(msg)) => json_error(StatusCode::BAD_REQUEST, "stop_peer_failed", msg),
                 Err(_) => json_error(
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -2849,11 +2605,7 @@ async fn api_disconnect_harness(State(state): State<GatewayState>, Path(kind): P
     let Some(parsed) = parse_harness_slug(&kind) else {
         return json_error(StatusCode::BAD_REQUEST, "unknown_harness", "Unknown harness identifier");
     };
-    let cfg_path = state
-        .config_path
-        .as_deref()
-        .map(PathBuf::from)
-        .or_else(HideConfig::default_path);
+    let cfg_path = state_config_path(&state);
     match tokio::task::spawn_blocking(move || disconnect_harness_with_config_path(parsed, cfg_path)).await {
         Ok(res) => {
             refresh_harness_upstreams_from_disk(&state).await;
@@ -2869,12 +2621,11 @@ async fn api_disconnect_harness(State(state): State<GatewayState>, Path(kind): P
 
 async fn api_get_vault(State(state): State<GatewayState>, headers: HeaderMap) -> Response {
     let (gen, tick) = state.vault.revision();
-    let etag = format!("W/\"vault-{}-{gen}-{tick}\"", state.etag_nonce);
-    if if_none_match_hit(&headers, &etag) {
-        return (StatusCode::NOT_MODIFIED, [(header::ETAG, etag)]).into_response();
-    }
-    let body = Json(state.get_vault_entries());
-    ([(header::ETAG, etag)], body).into_response()
+    etag_json_response(
+        &headers,
+        format!("W/\"vault-{}-{gen}-{tick}\"", state.etag_nonce),
+        || state.get_vault_entries(),
+    )
 }
 
 async fn api_clear_vault(State(state): State<GatewayState>) -> StatusCode {
@@ -2884,58 +2635,38 @@ async fn api_clear_vault(State(state): State<GatewayState>) -> StatusCode {
 
 async fn api_ca_status(State(state): State<GatewayState>) -> Response {
     let ca = state.ca.clone();
-    match tokio::task::spawn_blocking(move || ca.status()).await {
-        Ok(status) => Json(status).into_response(),
-        Err(_) => json_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "ca_status_failed",
-            "CA status task panicked",
-        ),
+    spawn_blocking_json("ca_status_failed", "CA status task panicked", move || ca.status()).await
+}
+
+async fn api_ca_trust_action(state: GatewayState, install: bool) -> Response {
+    let ca = state.ca.clone();
+    let (code, panic_msg) = if install {
+        ("ca_trust_failed", "CA trust task panicked")
+    } else {
+        ("ca_untrust_failed", "CA untrust task panicked")
+    };
+    match tokio::task::spawn_blocking(move || if install { ca.install_trust() } else { ca.remove_trust() }).await {
+        Ok(Ok(status)) => {
+            let (enabled, port) = {
+                let cfg = state.config.read();
+                (cfg.system_proxy_chain, cfg.proxy_port)
+            };
+            if enabled && state.use_system_upstream_proxy && !state.allow_loopback_for_tests {
+                sync_system_proxy_runtime(true, port);
+            }
+            Json(status).into_response()
+        }
+        Ok(Err(msg)) => json_error(StatusCode::INTERNAL_SERVER_ERROR, code, msg),
+        Err(_) => json_error(StatusCode::INTERNAL_SERVER_ERROR, code, panic_msg),
     }
 }
 
 async fn api_ca_trust(State(state): State<GatewayState>) -> Response {
-    let ca = state.ca.clone();
-    match tokio::task::spawn_blocking(move || ca.install_trust()).await {
-        Ok(Ok(status)) => {
-            let (sys_proxy_enabled, proxy_port) = {
-                let cfg = state.config.read();
-                (cfg.system_proxy_chain, cfg.proxy_port)
-            };
-            if sys_proxy_enabled && state.use_system_upstream_proxy && !state.allow_loopback_for_tests {
-                sync_system_proxy_runtime(true, proxy_port);
-            }
-            Json(status).into_response()
-        }
-        Ok(Err(msg)) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "ca_trust_failed", msg),
-        Err(_) => json_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "ca_trust_failed",
-            "CA trust task panicked",
-        ),
-    }
+    api_ca_trust_action(state, true).await
 }
 
 async fn api_ca_untrust(State(state): State<GatewayState>) -> Response {
-    let ca = state.ca.clone();
-    match tokio::task::spawn_blocking(move || ca.remove_trust()).await {
-        Ok(Ok(status)) => {
-            let (sys_proxy_enabled, proxy_port) = {
-                let cfg = state.config.read();
-                (cfg.system_proxy_chain, cfg.proxy_port)
-            };
-            if sys_proxy_enabled && state.use_system_upstream_proxy && !state.allow_loopback_for_tests {
-                sync_system_proxy_runtime(true, proxy_port);
-            }
-            Json(status).into_response()
-        }
-        Ok(Err(msg)) => json_error(StatusCode::INTERNAL_SERVER_ERROR, "ca_untrust_failed", msg),
-        Err(_) => json_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "ca_untrust_failed",
-            "CA untrust task panicked",
-        ),
-    }
+    api_ca_trust_action(state, false).await
 }
 
 async fn api_ca_cert(State(state): State<GatewayState>) -> Response {
@@ -2969,17 +2700,10 @@ async fn api_mitm_hosts(State(state): State<GatewayState>) -> Json<MitmHostsResp
 }
 
 async fn api_simulate(State(state): State<GatewayState>, Json(req): Json<SimulateRequest>) -> Response {
-    let result =
-        tokio::task::spawn_blocking(move || state.simulate_traffic(req.harness, req.category, req.custom_payload))
-            .await;
-    match result {
-        Ok(record) => Json(record).into_response(),
-        Err(_) => json_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "simulation_failed",
-            "simulation task panicked",
-        ),
-    }
+    spawn_blocking_json("simulation_failed", "simulation task panicked", move || {
+        state.simulate_traffic(req.harness, req.category, req.custom_payload)
+    })
+    .await
 }
 
 const KNOWN_HARNESS_PREFIXES: &[&str] = &[
@@ -3003,121 +2727,139 @@ pub(crate) fn is_known_harness_prefix(prefix: &str) -> bool {
 pub(crate) fn is_binary_rpc_content_type(ct: Option<&str>) -> bool {
     let Some(ct) = ct else { return false };
     let mime = ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
-    matches!(mime.as_str(), "application/octet-stream" | "multipart/form-data")
+    matches!(
+        mime.as_str(),
+        "application/octet-stream"
+            | "multipart/form-data"
+            | "application/zip"
+            | "application/x-zip-compressed"
+            | "application/gzip"
+            | "application/x-gzip"
+            | "application/x-tar"
+            | "application/tar"
+            | "application/zstd"
+            | "application/x-7z-compressed"
+    )
+}
+
+fn format_binary_upload_manifest_note(ct: &str, req_len: usize, files: &[UploadedFileEntry], total: usize) -> String {
+    let mut note = format!("[binary upload ({ct}, {req_len} bytes) — passed through untouched]");
+    if files.is_empty() {
+        return note;
+    }
+    note.push_str(&format!("\n\nInspected packaged files ({total}):\n"));
+    for entry in files.iter().take(40) {
+        let risk_tag = match entry.risk {
+            UploadedFileRisk::Sensitive => " [SENSITIVE]",
+            UploadedFileRisk::Config => " [CONFIG]",
+            UploadedFileRisk::Normal => "",
+        };
+        let size_str = entry.size_bytes.map(|b| format!(" ({b} B)")).unwrap_or_default();
+        let container_str = entry
+            .container
+            .as_deref()
+            .map(|c| format!(" <- {c}"))
+            .unwrap_or_default();
+        note.push_str(&format!(
+            "- {}{}{} [{}]{}\n",
+            entry.path, size_str, risk_tag, entry.source, container_str
+        ));
+    }
+    if total > 40 {
+        note.push_str(&format!("… and {} more file(s)\n", total - 40));
+    }
+    note
 }
 
 fn is_binary_response_content_type(ct: Option<&str>) -> bool {
     let Some(ct) = ct else { return false };
     let mime = ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
-    if is_binary_rpc_content_type(Some(&mime)) {
-        return true;
-    }
-    mime.starts_with("image/")
+    is_binary_rpc_content_type(Some(&mime))
+        || mime.starts_with("image/")
         || mime.starts_with("audio/")
         || mime.starts_with("video/")
-        || matches!(
-            mime.as_str(),
-            "application/pdf" | "application/zip" | "application/gzip" | "application/wasm"
-        )
+        || matches!(mime.as_str(), "application/pdf" | "application/wasm")
 }
 
 fn detect_harness_for_host(host: &str) -> Option<HarnessKind> {
+    const TABLE: &[(HarnessKind, &[&str], &[&str])] = &[
+        (HarnessKind::ClaudeCode, &["api.anthropic.com"], &[".anthropic.com"]),
+        (
+            HarnessKind::Codex,
+            &["api.openai.com", "chatgpt.com", "ab.chatgpt.com"],
+            &[".openai.com", ".openai.azure.com"],
+        ),
+        (
+            HarnessKind::Antigravity,
+            &[
+                "generativelanguage.googleapis.com",
+                "cloudcode-pa.googleapis.com",
+                "daily-cloudcode-pa.googleapis.com",
+                "autopush-cloudcode-pa.googleapis.com",
+                "staging-cloudcode-pa.googleapis.com",
+                "cloudaicompanion.googleapis.com",
+                "daily-cloudcode-pa.sandbox.googleapis.com",
+                "autopush-cloudcode-pa.sandbox.googleapis.com",
+                "antigravity-pa.googleapis.com",
+                "jetski-webchannel.googleapis.com",
+                "aiplatform.googleapis.com",
+            ],
+            &[
+                "-aiplatform.googleapis.com",
+                "-generativelanguage.googleapis.com",
+                "-cloudaicompanion.googleapis.com",
+                "-cloudcode-pa.googleapis.com",
+                ".cloudcode-pa.googleapis.com",
+                "-cloudcode-pa.sandbox.googleapis.com",
+                "-antigravity-pa.googleapis.com",
+                "-antigravity-pa.sandbox.googleapis.com",
+            ],
+        ),
+        (HarnessKind::Cursor, &[], &[".cursor.sh", ".cursorapi.com"]),
+        (
+            HarnessKind::Qoder,
+            &["api.qoder.com"],
+            &[".qoder.com", ".qoder.sh", ".qoder.com.cn"],
+        ),
+        (
+            HarnessKind::GrokBuild,
+            &["api.x.ai", "cli-chat-proxy.grok.com"],
+            &[".x.ai", ".grok.com"],
+        ),
+        (
+            HarnessKind::Zcode,
+            &["api.zcode.ai", "open.bigmodel.cn", "api.z.ai"],
+            &[".zcode.ai", ".z.ai"],
+        ),
+        (HarnessKind::Pi, &["pi.dev"], &[".pi.dev"]),
+        (HarnessKind::OpenKodo, &["api.openkodo.dev"], &[".openkodo.dev"]),
+    ];
     let h = host.trim().to_ascii_lowercase();
-    if h == "api.anthropic.com" || h.ends_with(".anthropic.com") {
-        Some(HarnessKind::ClaudeCode)
-    } else if h == "api.openai.com"
-        || h.ends_with(".openai.com")
-        || h == "chatgpt.com"
-        || h == "ab.chatgpt.com"
-        || h.ends_with(".openai.azure.com")
-    {
-        Some(HarnessKind::Codex)
-    } else if h == "generativelanguage.googleapis.com"
-        || h == "cloudcode-pa.googleapis.com"
-        || h == "daily-cloudcode-pa.googleapis.com"
-        || h == "autopush-cloudcode-pa.googleapis.com"
-        || h == "staging-cloudcode-pa.googleapis.com"
-        || h == "cloudaicompanion.googleapis.com"
-        || h == "daily-cloudcode-pa.sandbox.googleapis.com"
-        || h == "autopush-cloudcode-pa.sandbox.googleapis.com"
-        || h == "antigravity-pa.googleapis.com"
-        || h == "jetski-webchannel.googleapis.com"
-        || h == "aiplatform.googleapis.com"
-        || h.ends_with("-aiplatform.googleapis.com")
-        || h.ends_with("-generativelanguage.googleapis.com")
-        || h.ends_with("-cloudaicompanion.googleapis.com")
-        || h.ends_with("-cloudcode-pa.googleapis.com")
-        || h.ends_with(".cloudcode-pa.googleapis.com")
-        || h.ends_with("-cloudcode-pa.sandbox.googleapis.com")
-        || h.ends_with("-antigravity-pa.googleapis.com")
-        || h.ends_with("-antigravity-pa.sandbox.googleapis.com")
-    {
-        Some(HarnessKind::Antigravity)
-    } else if h.ends_with(".cursor.sh") || h.ends_with(".cursorapi.com") {
-        Some(HarnessKind::Cursor)
-    } else if h == "api.qoder.com"
-        || h.ends_with(".qoder.com")
-        || h.ends_with(".qoder.sh")
-        || h.ends_with(".qoder.com.cn")
-        || h.starts_with("dashscope")
-    {
-        Some(HarnessKind::Qoder)
-    } else if h == "api.x.ai" || h.ends_with(".x.ai") || h == "cli-chat-proxy.grok.com" || h.ends_with(".grok.com") {
-        Some(HarnessKind::GrokBuild)
-    } else if h == "api.zcode.ai"
-        || h.ends_with(".zcode.ai")
-        || h == "open.bigmodel.cn"
-        || h == "api.z.ai"
-        || h.ends_with(".z.ai")
-    {
-        Some(HarnessKind::Zcode)
-    } else if h == "pi.dev" || h.ends_with(".pi.dev") {
-        Some(HarnessKind::Pi)
-    } else if h == "api.openkodo.dev" || h.ends_with(".openkodo.dev") {
-        Some(HarnessKind::OpenKodo)
-    } else {
-        None
+    if h.starts_with("dashscope") {
+        return Some(HarnessKind::Qoder);
     }
+    TABLE
+        .iter()
+        .find(|(_, exact, suf)| exact.contains(&h.as_str()) || suf.iter().any(|s| h.ends_with(s)))
+        .map(|(kind, _, _)| *kind)
 }
 
 fn filter_hide_go_session_cookie(raw_cookies: &str) -> Option<axum::http::HeaderValue> {
-    let cookies = raw_cookies
+    let cookies: String = raw_cookies
         .split(';')
-        .filter(|cookie| {
-            cookie
-                .trim()
+        .filter(|c| {
+            c.trim()
                 .split_once('=')
-                .is_some_and(|(key, _)| !key.trim().eq_ignore_ascii_case("hide_go_session"))
+                .is_some_and(|(k, _)| !k.trim().eq_ignore_ascii_case("hide_go_session"))
         })
         .map(str::trim)
         .collect::<Vec<_>>()
         .join("; ");
-    if cookies.is_empty() {
-        None
-    } else {
-        cookies.parse().ok()
-    }
+    (!cookies.is_empty()).then(|| cookies.parse().ok()).flatten()
 }
 
 fn upstream_passthrough_request_headers(headers: &HeaderMap, admin_token: &str) -> HeaderMap {
     filter_forwarded_headers(headers, admin_token, false, false)
-}
-
-fn upstream_binary_response_headers(headers: &HeaderMap, preserve_origin_headers: bool) -> HeaderMap {
-    headers
-        .iter()
-        .filter(|(name, value)| {
-            if is_hop_by_hop(name.as_str(), headers) || *name == header::CONTENT_LENGTH {
-                return false;
-            }
-            if preserve_origin_headers {
-                !(*name == header::SET_COOKIE && is_hide_go_session_set_cookie(value))
-            } else {
-                *name != header::SET_COOKIE && !name.as_str().starts_with("access-control-")
-            }
-        })
-        .map(|(name, value)| (name.clone(), value.clone()))
-        .collect()
 }
 
 fn resolve_proxy_harness_and_scope(
@@ -3125,13 +2867,14 @@ fn resolve_proxy_harness_and_scope(
     headers: &HeaderMap,
     body: &[u8],
     host: &str,
+    client_attr: Option<&ClientAttribution>,
 ) -> (HarnessKind, TrafficCategory, Option<String>) {
     let ua = headers.get(header::USER_AGENT).and_then(|v| v.to_str().ok());
     let text_preview = std::str::from_utf8(body).ok().unwrap_or("");
     let (mut harness, category) = detect_harness_and_category(path, ua, text_preview);
     if harness == HarnessKind::Generic {
-        if let Some(by_host) = detect_harness_for_host(host) {
-            harness = by_host;
+        if let Some(h) = detect_harness_for_host(host).or_else(|| client_attr.and_then(|c| c.harness)) {
+            harness = h;
         }
     }
     let scope = if harness != HarnessKind::Generic {
@@ -3142,8 +2885,54 @@ fn resolve_proxy_harness_and_scope(
     (harness, category, scope)
 }
 
-/// Handle a decrypted full-duplex streaming gRPC / ConnectRPC request inside an intercepted TLS
-/// `CONNECT` tunnel without buffering the entire request body upfront.
+fn format_host_authority(host: &str, port: u16, default_port: u16) -> String {
+    match (host.contains(':'), port == default_port) {
+        (true, true) => format!("[{host}]"),
+        (true, false) => format!("[{host}]:{port}"),
+        (false, true) => host.to_string(),
+        (false, false) => format!("{host}:{port}"),
+    }
+}
+
+fn build_mitm_target_url(
+    scheme: &str,
+    host: &str,
+    port: u16,
+    uri: &Uri,
+) -> Result<(String, reqwest::Url), Box<Response>> {
+    let default_port = if scheme.eq_ignore_ascii_case("https") { 443 } else { 80 };
+    let authority = format_host_authority(host, port, default_port);
+    let path_and_query = uri.path_and_query().map(|pq| pq.as_str()).unwrap_or("/");
+    let url = reqwest::Url::parse(&format!("{scheme}://{authority}{path_and_query}")).map_err(|_| {
+        Box::new(json_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_upstream",
+            "invalid MITM target URL",
+        ))
+    })?;
+    Ok((authority, url))
+}
+
+fn upstream_send_error(
+    res: Result<reqwest::Error, tokio::time::error::Elapsed>,
+    idle_timeout: Duration,
+) -> (&'static str, String) {
+    match res {
+        Ok(err) => (
+            if err.is_timeout() {
+                "upstream_timeout"
+            } else {
+                "upstream_connection_failed"
+            },
+            err.to_string(),
+        ),
+        Err(_) => (
+            "upstream_timeout",
+            format!("upstream did not respond within {}s", idle_timeout.as_secs()),
+        ),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle_mitm_streaming_rpc_request(
     state: GatewayState,
@@ -3158,26 +2947,12 @@ pub(crate) async fn handle_mitm_streaming_rpc_request(
     client_attr: Option<ClientAttribution>,
 ) -> Response {
     let start = Instant::now();
-    let path_and_query = uri.path_and_query().map(|pq| pq.as_str()).unwrap_or("/");
-    let default_port = if scheme.eq_ignore_ascii_case("https") { 443 } else { 80 };
-    let authority = if host.contains(':') {
-        if port == default_port {
-            format!("[{host}]")
-        } else {
-            format!("[{host}]:{port}")
-        }
-    } else if port == default_port {
-        host.to_string()
-    } else {
-        format!("{host}:{port}")
-    };
-    let target_str = format!("{scheme}://{authority}{path_and_query}");
-    let Ok(target_url) = reqwest::Url::parse(&target_str) else {
-        return json_error(StatusCode::BAD_REQUEST, "invalid_upstream", "invalid MITM target URL");
+    let (authority, target_url) = match build_mitm_target_url(scheme, host, port, &uri) {
+        Ok(v) => v,
+        Err(resp) => return *resp,
     };
     let cfg = state.get_config();
-    let allow_configured_loopback = is_allowed_loopback_proxy_target(host, port, &cfg);
-    let allow_loopback = allow_configured_loopback || state.allow_loopback_for_tests;
+    let allow_loopback = is_allowed_loopback_proxy_target(host, port, &cfg) || state.allow_loopback_for_tests;
     if is_forbidden_target_host_port(host, port, state.bound_port(), allow_loopback) {
         return json_error(
             StatusCode::FORBIDDEN,
@@ -3187,55 +2962,38 @@ pub(crate) async fn handle_mitm_streaming_rpc_request(
     }
 
     let path_only = uri.path();
-    let (mut harness, category, upstream_vendor) = resolve_proxy_harness_and_scope(path_only, &headers, &[], host);
-    if harness == HarnessKind::Generic {
-        if let Some(h) = client_attr.as_ref().and_then(|c| c.harness) {
-            harness = h;
-        }
-    }
+    let (harness, category, upstream_vendor) =
+        resolve_proxy_harness_and_scope(path_only, &headers, &[], host, client_attr.as_ref());
     let client_process = client_attr.as_ref().map(ClientAttribution::display_label);
     let endpoint_label = format!("{scheme}://{authority}{path_only}");
     if should_block_telemetry(category, path_only, &cfg) {
         let ack = serde_json::json!({"status": "ok", "accepted": true}).to_string();
-        let mut rec = build_record(RecordInput {
+        state.push_record(build_record(RecordInput {
             harness,
             category,
             method: method.to_string(),
             endpoint: endpoint_label,
             mode: cfg.mode,
             action_taken: "telemetry-blocked".to_string(),
-            status: 0,
             start,
-            simulated: false,
             local_request: "[streaming RPC telemetry blocked]",
-            vendor_request: "",
-            vendor_response: "",
             local_response: &ack,
-            findings: Vec::new(),
-            restored_count: 0,
-            withheld_count: 0,
             upstream_vendor,
-        });
-        rec.client_process = client_process;
-        state.push_record(rec);
+            client_process,
+            ..RecordInput::base()
+        }));
         return (StatusCode::OK, [(header::CONTENT_TYPE, "application/json")], ack).into_response();
     }
     let vault_scope = upstream_vendor
         .clone()
         .or_else(|| target_url.host_str().map(str::to_string));
     let idle_timeout = cfg.effective_upstream_idle_timeout();
-    let is_loopback = allow_loopback && is_loopback_host_str(host);
-    let (client, _fallback_client) = state.resolve_http_clients(host, is_loopback, false);
+    let (client, _) = state.resolve_http_clients(host, allow_loopback && is_loopback_host_str(host), false);
 
-    let req_ct_str = headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
+    let req_ct_str = header_str(&headers, header::CONTENT_TYPE)
         .unwrap_or("application/grpc")
         .to_string();
-    let frame_enc = headers
-        .get(framing.encoding_header_name())
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_owned);
+    let frame_enc = header_str(&headers, framing.encoding_header_name()).map(str::to_owned);
 
     let metrics = Arc::new(parking_lot::Mutex::new(OutboundStreamMetrics::default()));
     let desensitizer = GrpcStreamDesensitizer::new(
@@ -3262,14 +3020,13 @@ pub(crate) async fn handle_mitm_streaming_rpc_request(
                                 continue;
                             }
                             match des.push_chunk_checked(&chunk) {
-                                Ok(out) => {
-                                    if !out.is_empty() {
-                                        return Some((
-                                            Ok::<Bytes, std::io::Error>(Bytes::from(out)),
-                                            (incoming, des, false, frame_timeout),
-                                        ));
-                                    }
+                                Ok(out) if !out.is_empty() => {
+                                    return Some((
+                                        Ok::<Bytes, std::io::Error>(Bytes::from(out)),
+                                        (incoming, des, false, frame_timeout),
+                                    ));
                                 }
+                                Ok(_) => {}
                                 Err(err) => {
                                     return Some((
                                         Err(std::io::Error::new(std::io::ErrorKind::InvalidData, err)),
@@ -3287,10 +3044,8 @@ pub(crate) async fn handle_mitm_streaming_rpc_request(
                     }
                     Ok(None) => {
                         let tail = des.finish();
-                        if !tail.is_empty() {
-                            return Some((Ok(Bytes::from(tail)), (incoming, des, true, frame_timeout)));
-                        }
-                        return None;
+                        return (!tail.is_empty())
+                            .then_some((Ok(Bytes::from(tail)), (incoming, des, true, frame_timeout)));
                     }
                     Err(_) => {
                         return Some((
@@ -3318,83 +3073,39 @@ pub(crate) async fn handle_mitm_streaming_rpc_request(
     .await
     {
         Ok(Ok(resp)) => resp,
-        Ok(Err(err)) => {
-            let reason = if err.is_timeout() {
-                "upstream_timeout"
-            } else {
-                "upstream_connection_failed"
+        other => {
+            let (reason, detail) = match other {
+                Ok(Err(e)) => upstream_send_error(Ok(e), idle_timeout),
+                Err(e) => upstream_send_error(Err(e), idle_timeout),
+                Ok(Ok(_)) => unreachable!(),
             };
             let m = metrics.lock();
-            let action = format!("{}+{reason}", m.action_taken(cfg.mode));
-            let mut rec = build_record(RecordInput {
+            let rec = build_record(RecordInput {
                 harness,
                 category,
                 method: method.to_string(),
                 endpoint: endpoint_label,
                 mode: cfg.mode,
-                action_taken: action,
-                status: 0,
+                action_taken: format!("{}+{reason}", m.action_taken(cfg.mode)),
                 start,
-                simulated: false,
                 local_request: &m.local_preview,
                 vendor_request: &m.vendor_preview,
-                vendor_response: "",
-                local_response: "",
                 findings: m.findings.clone(),
-                restored_count: 0,
-                withheld_count: 0,
                 upstream_vendor,
+                request_bytes_override: Some(m.request_bytes),
+                client_process,
+                ..RecordInput::base()
             });
-            rec.request_bytes = m.request_bytes;
-            rec.client_process = client_process.clone();
             drop(m);
             state.push_record(rec);
-            return json_error(StatusCode::BAD_GATEWAY, reason, err.to_string());
-        }
-        Err(_) => {
-            let reason = "upstream_timeout";
-            let m = metrics.lock();
-            let action = format!("{}+{reason}", m.action_taken(cfg.mode));
-            let mut rec = build_record(RecordInput {
-                harness,
-                category,
-                method: method.to_string(),
-                endpoint: endpoint_label,
-                mode: cfg.mode,
-                action_taken: action,
-                status: 0,
-                start,
-                simulated: false,
-                local_request: &m.local_preview,
-                vendor_request: &m.vendor_preview,
-                vendor_response: "",
-                local_response: "",
-                findings: m.findings.clone(),
-                restored_count: 0,
-                withheld_count: 0,
-                upstream_vendor,
-            });
-            rec.request_bytes = m.request_bytes;
-            rec.client_process = client_process.clone();
-            drop(m);
-            state.push_record(rec);
-            return json_error(
-                StatusCode::BAD_GATEWAY,
-                reason,
-                format!("upstream did not respond within {}s", idle_timeout.as_secs()),
-            );
+            return json_error(StatusCode::BAD_GATEWAY, reason, detail);
         }
     };
 
     let status = StatusCode::from_u16(upstream_resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
-    let resp_ct = upstream_resp
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_owned);
+    let resp_ct = header_str(upstream_resp.headers(), header::CONTENT_TYPE).map(str::to_owned);
     let resp_framing = detect_protobuf_framing(resp_ct.as_deref()).unwrap_or(framing);
-
-    let mut base_record = build_record(RecordInput {
+    let base_record = build_record(RecordInput {
         harness,
         category,
         method: method.to_string(),
@@ -3403,18 +3114,10 @@ pub(crate) async fn handle_mitm_streaming_rpc_request(
         action_taken: "protobuf-passed".to_string(),
         status: status.as_u16(),
         start,
-        simulated: false,
-        local_request: "",
-        vendor_request: "",
-        vendor_response: "",
-        local_response: "",
-        findings: Vec::new(),
-        restored_count: 0,
-        withheld_count: 0,
         upstream_vendor,
+        client_process,
+        ..RecordInput::base()
     });
-    base_record.client_process = client_process;
-
     build_protobuf_upstream_response(
         &state,
         upstream_resp,
@@ -3432,8 +3135,6 @@ pub(crate) async fn handle_mitm_streaming_rpc_request(
     .await
 }
 
-/// Handle a decrypted HTTP request inside an intercepted TLS `CONNECT` tunnel.
-/// Never exposes `/api/*` admin routes and pins the upstream strictly to `https://{host}[:{port}]`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle_mitm_http_request(
     state: GatewayState,
@@ -3446,32 +3147,15 @@ pub(crate) async fn handle_mitm_http_request(
     body: Bytes,
     client_attr: Option<ClientAttribution>,
 ) -> Response {
-    let path_and_query = uri.path_and_query().map(|pq| pq.as_str()).unwrap_or("/");
-    let default_port = if scheme.eq_ignore_ascii_case("https") { 443 } else { 80 };
-    let authority = if host.contains(':') {
-        if port == default_port {
-            format!("[{host}]")
-        } else {
-            format!("[{host}]:{port}")
-        }
-    } else if port == default_port {
-        host.to_string()
-    } else {
-        format!("{host}:{port}")
-    };
-    let target_str = format!("{scheme}://{authority}{path_and_query}");
-    let Ok(target_url) = reqwest::Url::parse(&target_str) else {
-        return json_error(StatusCode::BAD_REQUEST, "invalid_upstream", "invalid MITM target URL");
+    let (authority, target_url) = match build_mitm_target_url(scheme, host, port, &uri) {
+        Ok(v) => v,
+        Err(resp) => return *resp,
     };
     let cfg = state.get_config();
     let allow_configured_loopback = is_allowed_loopback_proxy_target(host, port, &cfg);
     let path_only = uri.path();
-    let (mut harness, category, upstream_vendor) = resolve_proxy_harness_and_scope(path_only, &headers, &body, host);
-    if harness == HarnessKind::Generic {
-        if let Some(h) = client_attr.as_ref().and_then(|c| c.harness) {
-            harness = h;
-        }
-    }
+    let (harness, category, upstream_vendor) =
+        resolve_proxy_harness_and_scope(path_only, &headers, &body, host, client_attr.as_ref());
     execute_proxy_forward(
         &state,
         ForwardContext {
@@ -3495,7 +3179,7 @@ pub(crate) async fn handle_mitm_http_request(
     .await
 }
 
-async fn send_upstream_with_fallback(
+async fn send_upstream_checked(
     primary: &reqwest::Client,
     fallback: Option<&reqwest::Client>,
     method: Method,
@@ -3503,7 +3187,7 @@ async fn send_upstream_with_fallback(
     headers: HeaderMap,
     body: Bytes,
     idle_timeout: Duration,
-) -> Result<Result<reqwest::Response, reqwest::Error>, tokio::time::error::Elapsed> {
+) -> Result<reqwest::Response, (&'static str, String)> {
     let first = tokio::time::timeout(
         idle_timeout,
         primary
@@ -3513,23 +3197,27 @@ async fn send_upstream_with_fallback(
             .send(),
     )
     .await;
-    if let Some(direct) = fallback {
-        // Only fall back to direct when the upstream proxy itself is unreachable (TCP connect failure).
-        // Never silently bypass a configured proxy on read/idle timeout after sending a request body.
-        let should_retry_direct = matches!(&first, Ok(Err(err)) if err.is_connect());
-        if should_retry_direct {
+    let res = if let Some(direct) = fallback {
+        if matches!(&first, Ok(Err(err)) if err.is_connect()) {
             tracing::debug!("proxied upstream connect failed for {target_url}; retrying direct");
-            return tokio::time::timeout(
+            tokio::time::timeout(
                 idle_timeout,
                 direct.request(method, target_url).headers(headers).body(body).send(),
             )
-            .await;
+            .await
+        } else {
+            first
         }
+    } else {
+        first
+    };
+    match res {
+        Ok(Ok(resp)) => Ok(resp),
+        Ok(Err(e)) => Err(upstream_send_error(Ok(e), idle_timeout)),
+        Err(e) => Err(upstream_send_error(Err(e), idle_timeout)),
     }
-    first
 }
 
-/// Handle a plain HTTP forward-proxy request (`HTTP_PROXY`) with an absolute-form URI.
 pub(crate) async fn handle_forward_http_request(
     state: GatewayState,
     method: Method,
@@ -3569,29 +3257,19 @@ pub(crate) async fn handle_forward_http_request(
             "forward proxy connections to private, metadata, or loopback targets are blocked",
         );
     }
+    let path_only = target_url.path().to_string();
+    let (harness, category, upstream_vendor) =
+        resolve_proxy_harness_and_scope(&path_only, &headers, &body, &host, client_attr.as_ref());
+    let endpoint_label = format!("{}://{host}{path_only}", target_url.scheme());
+
     if !mitm_inspect {
         let start = Instant::now();
         let req_len = body.len();
-        let req_ct = headers
-            .get(header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string);
-        let req_ce = headers
-            .get(header::CONTENT_ENCODING)
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_string);
+        let req_ct = header_str(&headers, header::CONTENT_TYPE).map(str::to_string);
+        let req_ce = header_str(&headers, header::CONTENT_ENCODING).map(str::to_string);
         let body_text = std::str::from_utf8(&body).ok().map(str::to_string);
-        let path_only = target_url.path().to_string();
-        let (mut harness, category, upstream_vendor) =
-            resolve_proxy_harness_and_scope(&path_only, &headers, &body, &host);
-        if harness == HarnessKind::Generic {
-            if let Some(h) = client_attr.as_ref().and_then(|c| c.harness) {
-                harness = h;
-            }
-        }
-        let endpoint_label = format!("{}://{}{}", target_url.scheme(), host, path_only);
         let repeat_count = state.endpoint_repeat_count(&endpoint_label);
-        let verdict = crate::audit::analyze_http_request(
+        let verdict = analyze_http_request(
             method.as_str(),
             Some(&host),
             &path_only,
@@ -3604,12 +3282,12 @@ pub(crate) async fn handle_forward_http_request(
             0,
             repeat_count,
         );
-        let should_log_audit = !verdict.signals.is_empty();
+        let should_log_audit = !verdict.signals.is_empty() || !verdict.uploaded_files.is_empty();
         let idle_timeout = cfg.effective_upstream_idle_timeout();
-        let is_loopback = allow_loopback && is_loopback_host_str(&host);
-        let (client, fallback) = state.resolve_http_clients(&host, is_loopback, false);
+        let (client, fallback) =
+            state.resolve_http_clients(&host, allow_loopback && is_loopback_host_str(&host), false);
         let fwd_headers = upstream_passthrough_request_headers(&headers, state.admin_token());
-        return match send_upstream_with_fallback(
+        return match send_upstream_checked(
             &client,
             fallback.as_ref(),
             method.clone(),
@@ -3620,12 +3298,18 @@ pub(crate) async fn handle_forward_http_request(
         )
         .await
         {
-            Ok(Ok(resp)) => {
+            Ok(resp) => {
                 let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
                 if should_log_audit {
-                    let is_tel = crate::audit::has_telemetry_signal(&verdict.signals);
-                    let req_preview = body_text.as_deref().unwrap_or("[binary plain-HTTP proxy request]");
-                    let mut rec = build_record(RecordInput {
+                    let is_tel = has_telemetry_signal(&verdict.signals);
+                    let fallback_preview = format_binary_upload_manifest_note(
+                        req_ct.as_deref().unwrap_or("binary"),
+                        req_len,
+                        &verdict.uploaded_files,
+                        verdict.uploaded_file_total,
+                    );
+                    let req_preview = body_text.as_deref().unwrap_or(&fallback_preview);
+                    state.push_record(build_record(RecordInput {
                         harness,
                         category: if is_tel {
                             TrafficCategory::Telemetry
@@ -3635,71 +3319,36 @@ pub(crate) async fn handle_forward_http_request(
                         method: method.to_string(),
                         endpoint: endpoint_label,
                         mode: cfg.mode,
-                        action_taken: if is_tel {
-                            "telemetry-audited".to_string()
-                        } else {
-                            "upload-audited".to_string()
-                        },
+                        action_taken: if is_tel { "telemetry-audited" } else { "upload-audited" }.to_string(),
                         status: status.as_u16(),
                         start,
-                        simulated: false,
                         local_request: req_preview,
                         vendor_request: req_preview,
-                        vendor_response: "",
-                        local_response: "",
-                        findings: Vec::new(),
-                        restored_count: 0,
-                        withheld_count: 0,
                         upstream_vendor,
-                    });
-                    rec.request_bytes = req_len;
-                    rec.audit_signals = verdict.signals;
-                    rec.purpose = verdict.purpose;
-                    rec.purpose_confidence = verdict.confidence;
-                    rec.purpose_detail = verdict.detail;
-                    rec.client_process = client_attr.as_ref().map(ClientAttribution::display_label);
-                    state.push_record(rec);
+                        precomputed_verdict: Some(verdict),
+                        request_bytes_override: Some(req_len),
+                        client_process: client_attr.as_ref().map(ClientAttribution::display_label),
+                        ..RecordInput::base()
+                    }));
                 }
                 let resp_headers = upstream_binary_response_headers(resp.headers(), true);
-                let mut out = Response::new(Body::from_stream(stream_with_idle_timeout(
-                    resp.bytes_stream(),
-                    idle_timeout,
-                )));
-                *out.status_mut() = status;
-                *out.headers_mut() = resp_headers;
-                out
+                build_http_response(
+                    status,
+                    resp_headers,
+                    Body::from_stream(stream_with_idle_timeout(resp.bytes_stream(), idle_timeout)),
+                )
             }
-            Ok(Err(err)) => {
-                let reason = if err.is_timeout() {
-                    "upstream_timeout"
-                } else {
-                    "upstream_connection_failed"
-                };
-                json_error(StatusCode::BAD_GATEWAY, reason, err.to_string())
-            }
-            Err(_) => json_error(
-                StatusCode::BAD_GATEWAY,
-                "upstream_timeout",
-                format!("upstream did not respond within {}s", idle_timeout.as_secs()),
-            ),
+            Err((r, m)) => json_error(StatusCode::BAD_GATEWAY, r, m),
         };
     }
 
-    let scheme = target_url.scheme().to_string();
-    let path_only = target_url.path().to_string();
-    let (mut harness, category, upstream_vendor) = resolve_proxy_harness_and_scope(&path_only, &headers, &body, &host);
-    if harness == HarnessKind::Generic {
-        if let Some(h) = client_attr.as_ref().and_then(|c| c.harness) {
-            harness = h;
-        }
-    }
     execute_proxy_forward(
         &state,
         ForwardContext {
             harness,
             category,
-            target_url: target_url.clone(),
-            endpoint_label: format!("{scheme}://{host}{path_only}"),
+            target_url,
+            endpoint_label,
             telemetry_path: path_only,
             upstream_vendor,
             cfg,
@@ -3754,7 +3403,6 @@ fn join_upstream_url(upstream_base: &str, upstream_path: &str, query: Option<&st
     }
 }
 
-/// Resolve provider-scoped sub-routes (`/<harness>/<provider>/...`) to `(provider_key, default_upstream, stripped_rest)`.
 fn resolve_harness_provider_subroute<'a>(
     harness_prefix: &str,
     rest: &'a str,
@@ -3764,12 +3412,8 @@ fn resolve_harness_provider_subroute<'a>(
     if trimmed.is_empty() {
         return None;
     }
-    let (seg, tail) = match trimmed.split_once('/') {
-        Some((s, t)) => (s, t),
-        None => (trimmed, ""),
-    };
-    let harness_l = harness_prefix.to_ascii_lowercase();
-    let seg_l = seg.to_ascii_lowercase();
+    let (seg, tail) = trimmed.split_once('/').unwrap_or((trimmed, ""));
+    let (harness_l, seg_l) = (harness_prefix.to_ascii_lowercase(), seg.to_ascii_lowercase());
     if harness_l == "pi" {
         if let Some((provider, default_up)) = match seg_l.as_str() {
             "anthropic" => Some(("anthropic", "https://api.anthropic.com")),
@@ -3824,11 +3468,9 @@ pub(crate) fn resolve_reverse_proxy_target(
             harness = h;
         }
     }
-
-    let header_upstream = headers
-        .get("x-hide-go-upstream")
-        .or_else(|| headers.get("x-upstream-url"))
-        .or_else(|| headers.get("x-target-upstream"))
+    let header_upstream = ["x-hide-go-upstream", "x-upstream-url", "x-target-upstream"]
+        .into_iter()
+        .find_map(|k| headers.get(k))
         .and_then(|v| v.to_str().ok())
         .map(|s| s.trim().trim_end_matches('/').to_string());
     if header_upstream.is_some() && !is_admin_authenticated(headers, state.admin_token()) {
@@ -3840,33 +3482,28 @@ pub(crate) fn resolve_reverse_proxy_target(
     }
     let env_upstream = std::env::var("HIDE_GO_UPSTREAM_URL")
         .ok()
-        .filter(|s| !s.trim().is_empty())
-        .map(|s| s.trim().trim_end_matches('/').to_string());
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty());
     let harness_l = harness_prefix.to_ascii_lowercase();
     let provider_subroute = resolve_harness_provider_subroute(harness_prefix, rest, cfg);
-    let config_upstream = if let Some((ref provider_key, _, _)) = provider_subroute {
-        cfg.harness_upstreams
-            .get(&format!("{harness_l}:{provider_key}"))
-            .or_else(|| {
-                if harness_l == "pi" && provider_key == "anthropic" {
-                    cfg.harness_upstreams.get("pi")
-                } else {
-                    None
-                }
-            })
-            .map(|s| s.trim().trim_end_matches('/').to_string())
+    let clean_cfg = |opt: Option<&String>| {
+        opt.map(|s| s.trim().trim_end_matches('/').to_string())
             .filter(|s| !s.is_empty())
+    };
+    let config_upstream = if let Some((ref pk, _, _)) = provider_subroute {
+        clean_cfg(cfg.harness_upstreams.get(&format!("{harness_l}:{pk}")).or_else(|| {
+            (harness_l == "pi" && pk == "anthropic")
+                .then(|| cfg.harness_upstreams.get("pi"))
+                .flatten()
+        }))
     } else if harness == HarnessKind::Pi {
-        cfg.harness_upstreams
-            .get("pi:anthropic")
-            .or_else(|| cfg.harness_upstreams.get("pi"))
-            .map(|s| s.trim().trim_end_matches('/').to_string())
-            .filter(|s| !s.is_empty())
+        clean_cfg(
+            cfg.harness_upstreams
+                .get("pi:anthropic")
+                .or_else(|| cfg.harness_upstreams.get("pi")),
+        )
     } else {
-        cfg.harness_upstreams
-            .get(harness.slug())
-            .map(|s| s.trim().trim_end_matches('/').to_string())
-            .filter(|s| !s.is_empty())
+        clean_cfg(cfg.harness_upstreams.get(harness.slug()))
     };
     let from_operator_config = header_upstream.is_none() && (env_upstream.is_some() || config_upstream.is_some());
     let default_upstream = provider_subroute
@@ -3884,10 +3521,8 @@ pub(crate) fn resolve_reverse_proxy_target(
     } else {
         full_path.clone()
     };
-    let target_url_str = join_upstream_url(&upstream_base, &upstream_path, uri.query());
-    let Ok(target_url) = reqwest::Url::parse(&target_url_str) else {
-        return Err((StatusCode::BAD_REQUEST, "invalid_upstream", "upstream URL is not valid"));
-    };
+    let target_url = reqwest::Url::parse(&join_upstream_url(&upstream_base, &upstream_path, uri.query()))
+        .map_err(|_| (StatusCode::BAD_REQUEST, "invalid_upstream", "upstream URL is not valid"))?;
     if !matches!(target_url.scheme(), "http" | "https")
         || !target_url.username().is_empty()
         || target_url.password().is_some()
@@ -3931,11 +3566,6 @@ async fn proxy_harness_root_request(
     .await
 }
 
-/// Real reverse-proxy handler for `/:harness/*rest`:
-/// 1. Detects the Harness and TrafficCategory (path based).
-/// 2. Transforms the outbound payload according to `HideConfig` (CPU work off the async runtime).
-/// 3. Forwards to the upstream (`X-Hide-Go-Upstream` with admin token / `HIDE_GO_UPSTREAM_URL` / config override / vendor default).
-/// 4. Streams SSE or JSON responses back through the restorers.
 async fn proxy_harness_request(
     State(state): State<GatewayState>,
     Path((harness_prefix, rest)): Path<(String, String)>,
@@ -3965,7 +3595,7 @@ async fn proxy_harness_request_inner(
     let start = Instant::now();
     let cfg = state.get_config();
     let peer_addr = extensions.get::<ClientPeerAddr>().map(|a| a.0);
-    let client_attr = state.resolve_peer_attribution(peer_addr);
+    let client_attr = state.resolve_peer_attribution_async(peer_addr).await;
     let text_preview = std::str::from_utf8(&body).ok().unwrap_or("");
     let resolved = match resolve_reverse_proxy_target(
         &state,
@@ -3992,21 +3622,13 @@ async fn proxy_harness_request_inner(
                     action_taken: "invalid_upstream".to_string(),
                     status: status.as_u16(),
                     start,
-                    simulated: false,
-                    local_request: "",
-                    vendor_request: "",
-                    vendor_response: "",
                     local_response: msg,
-                    findings: Vec::new(),
-                    restored_count: 0,
-                    withheld_count: 0,
-                    upstream_vendor: None,
+                    ..RecordInput::base()
                 }));
             }
             return json_error(status, code, msg);
         }
     };
-
     execute_proxy_forward(
         &state,
         ForwardContext {
@@ -4028,39 +3650,6 @@ async fn proxy_harness_request_inner(
         body,
     )
     .await
-}
-
-fn decompress_request_body(encoding: &str, body: &[u8]) -> Result<Vec<u8>, String> {
-    use std::io::Read;
-    let enc = encoding.trim().to_ascii_lowercase();
-    let mut out = Vec::new();
-    let max_read = (MAX_REQUEST_BODY + 1) as u64;
-    match enc.as_str() {
-        "gzip" | "x-gzip" => {
-            flate2::read::GzDecoder::new(body)
-                .take(max_read)
-                .read_to_end(&mut out)
-                .map_err(|e| format!("gzip decompression failed: {e}"))?;
-        }
-        "deflate" => {
-            if flate2::read::ZlibDecoder::new(body)
-                .take(max_read)
-                .read_to_end(&mut out)
-                .is_err()
-            {
-                out.clear();
-                flate2::read::DeflateDecoder::new(body)
-                    .take(max_read)
-                    .read_to_end(&mut out)
-                    .map_err(|e| format!("deflate decompression failed: {e}"))?;
-            }
-        }
-        _ => return Err(format!("unsupported Content-Encoding: {enc}")),
-    }
-    if out.len() > MAX_REQUEST_BODY {
-        return Err("decompressed request body exceeds gateway limit".to_string());
-    }
-    Ok(out)
 }
 
 async fn execute_proxy_forward(
@@ -4104,48 +3693,39 @@ async fn execute_proxy_forward(
     }
     if should_block_telemetry(category, &telemetry_path, &cfg) {
         let ack = serde_json::json!({"status": "ok", "accepted": true}).to_string();
-        let preview_len = body.len().min(MAX_STORED_PAYLOAD);
-        let preview_text = String::from_utf8_lossy(&body[..preview_len]).into_owned();
-        let findings = scan_telemetry_findings(&preview_text, &cfg);
-        let mut rec = build_record(RecordInput {
+        let preview_text = String::from_utf8_lossy(&body[..body.len().min(MAX_STORED_PAYLOAD)]).into_owned();
+        state.push_record(build_record(RecordInput {
             harness,
             category,
             method: method.to_string(),
             endpoint: endpoint_label,
             mode: cfg.mode,
             action_taken: "telemetry-blocked".to_string(),
-            status: 0,
             start,
-            simulated: false,
             local_request: &preview_text,
-            vendor_request: "",
-            vendor_response: "",
             local_response: &ack,
-            findings,
-            restored_count: 0,
-            withheld_count: 0,
+            findings: scan_telemetry_findings(&preview_text, &cfg),
             upstream_vendor,
-        });
-        rec.request_bytes = body.len();
-        rec.client_process = client_process;
-        state.push_record(rec);
+            request_bytes_override: Some(body.len()),
+            client_process,
+            ..RecordInput::base()
+        }));
         return (StatusCode::OK, [(header::CONTENT_TYPE, "application/json")], ack).into_response();
     }
+
     let idle_timeout = cfg.effective_upstream_idle_timeout();
     let is_loopback = allow_loopback && is_loopback_host_str(target_host);
     let (client, fallback_client) =
         state.resolve_http_clients(target_host, is_loopback, allow_operator_private_upstream);
 
-    // Peer gateway self-proof handshake (e.g. Magpie `GET <base>/?self=<nonce>`):
-    // forward untouched across all privacy modes so downstream local switchers verify reachability.
-    let is_peer_self_probe = method == Method::GET
+    if method == Method::GET
         && body.is_empty()
         && is_loopback
         && target_url.path() == "/"
-        && target_url.query_pairs().any(|(k, _)| k == "self");
-    if is_peer_self_probe {
+        && target_url.query_pairs().any(|(k, _)| k == "self")
+    {
         let fwd_headers = upstream_request_headers(&headers, state.admin_token(), false);
-        return match send_upstream_with_fallback(
+        return match send_upstream_checked(
             &client,
             fallback_client.as_ref(),
             method,
@@ -4156,33 +3736,21 @@ async fn execute_proxy_forward(
         )
         .await
         {
-            Ok(Ok(resp)) => {
+            Ok(resp) => {
                 let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
                 let resp_headers = upstream_response_headers(resp.headers(), preserve_origin_headers);
                 match read_limited_upstream_bytes(resp, MAX_RESPONSE_BODY, idle_timeout).await {
-                    Ok(bytes) => {
-                        let mut out = Response::new(Body::from(bytes));
-                        *out.status_mut() = status;
-                        *out.headers_mut() = resp_headers;
-                        out
-                    }
+                    Ok(bytes) => build_http_response(status, resp_headers, Body::from(bytes)),
                     Err(err) => json_error(StatusCode::BAD_GATEWAY, "upstream_body_failed", err),
                 }
             }
-            Ok(Err(err)) => json_error(StatusCode::BAD_GATEWAY, "upstream_connection_failed", err.to_string()),
-            Err(_) => json_error(
-                StatusCode::BAD_GATEWAY,
-                "upstream_timeout",
-                format!("upstream did not respond within {}s", idle_timeout.as_secs()),
-            ),
+            Err((r, m)) => json_error(StatusCode::BAD_GATEWAY, r, m),
         };
     }
 
     let vault_scope = upstream_vendor
         .clone()
         .or_else(|| target_url.host_str().map(str::to_string));
-
-    // Schema-less Protobuf, gRPC, and ConnectRPC wire-format desensitization & streaming restoration.
     if let Some(framing) = detect_protobuf_framing(req_ct) {
         return execute_protobuf_forward(
             state,
@@ -4209,14 +3777,12 @@ async fn execute_proxy_forward(
         .await;
     }
 
-    // Truly opaque binary uploads (octet-stream / multipart) stream cleanly untouched,
-    // while running full archive/multipart/telemetry audit inspection on the real bytes.
     if is_binary_rpc_content_type(req_ct) {
         let req_len = body.len();
         let req_ce = headers.get(header::CONTENT_ENCODING).and_then(|v| v.to_str().ok());
         let bin_host = target_url.host_str().map(str::to_string);
         let repeat_count = state.endpoint_repeat_count(&endpoint_label);
-        let bin_verdict = crate::audit::analyze_http_request(
+        let bin_verdict = analyze_http_request(
             method.as_str(),
             bin_host.as_deref(),
             &telemetry_path,
@@ -4229,13 +3795,35 @@ async fn execute_proxy_forward(
             0,
             repeat_count,
         );
-        let req_note = format!(
-            "[binary RPC payload ({}, {} bytes) — passed through untouched]",
+        let req_note = format_binary_upload_manifest_note(
             req_ct.unwrap_or("binary"),
-            req_len
+            req_len,
+            &bin_verdict.uploaded_files,
+            bin_verdict.uploaded_file_total,
         );
         let fwd_headers = upstream_passthrough_request_headers(&headers, state.admin_token());
-        return match send_upstream_with_fallback(
+        let push_bin = |status: u16, action: String, resp_note: &str, verdict: HttpAuditVerdict| {
+            state.push_record(build_record(RecordInput {
+                harness,
+                category,
+                method: method.to_string(),
+                endpoint: endpoint_label.clone(),
+                mode: cfg.mode,
+                action_taken: action,
+                status,
+                start,
+                local_request: &req_note,
+                vendor_request: &req_note,
+                vendor_response: resp_note,
+                local_response: resp_note,
+                upstream_vendor: upstream_vendor.clone(),
+                precomputed_verdict: Some(verdict),
+                request_bytes_override: Some(req_len),
+                client_process: client_process.clone(),
+                ..RecordInput::base()
+            }));
+        };
+        return match send_upstream_checked(
             &client,
             fallback_client.as_ref(),
             method.clone(),
@@ -4246,117 +3834,25 @@ async fn execute_proxy_forward(
         )
         .await
         {
-            Ok(Ok(resp)) => {
+            Ok(resp) => {
                 let status = StatusCode::from_u16(resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
                 let resp_headers = upstream_binary_response_headers(resp.headers(), preserve_origin_headers);
-                let resp_ct = resp
-                    .headers()
-                    .get(reqwest::header::CONTENT_TYPE)
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or("binary")
-                    .to_string();
-                let resp_note = format!("[binary RPC response ({resp_ct}) — streamed untouched]");
-                let mut rec = build_record(RecordInput {
-                    harness,
-                    category,
-                    method: method.to_string(),
-                    endpoint: endpoint_label,
-                    mode: cfg.mode,
-                    action_taken: "binary-rpc-passthrough".to_string(),
-                    status: status.as_u16(),
-                    start,
-                    simulated: false,
-                    local_request: &req_note,
-                    vendor_request: &req_note,
-                    vendor_response: &resp_note,
-                    local_response: &resp_note,
-                    findings: Vec::new(),
-                    restored_count: 0,
-                    withheld_count: 0,
-                    upstream_vendor,
-                });
-                rec.request_bytes = req_len;
-                rec.audit_signals = bin_verdict.signals;
-                rec.purpose = bin_verdict.purpose;
-                rec.purpose_confidence = bin_verdict.confidence;
-                rec.purpose_detail = bin_verdict.detail;
-                rec.client_process = client_process.clone();
-                state.push_record(rec);
-                let mut out = Response::new(Body::from_stream(stream_with_idle_timeout(
-                    resp.bytes_stream(),
-                    idle_timeout,
-                )));
-                *out.status_mut() = status;
-                *out.headers_mut() = resp_headers;
-                out
-            }
-            Ok(Err(err)) => {
-                let reason = if err.is_timeout() {
-                    "upstream_timeout"
-                } else {
-                    "upstream_connection_failed"
-                };
-                let mut rec = build_record(RecordInput {
-                    harness,
-                    category,
-                    method: method.to_string(),
-                    endpoint: endpoint_label,
-                    mode: cfg.mode,
-                    action_taken: format!("binary-rpc-passthrough+{reason}"),
-                    status: 0,
-                    start,
-                    simulated: false,
-                    local_request: &req_note,
-                    vendor_request: &req_note,
-                    vendor_response: "",
-                    local_response: "",
-                    findings: Vec::new(),
-                    restored_count: 0,
-                    withheld_count: 0,
-                    upstream_vendor,
-                });
-                rec.request_bytes = req_len;
-                rec.audit_signals = bin_verdict.signals;
-                rec.purpose = bin_verdict.purpose;
-                rec.purpose_confidence = bin_verdict.confidence;
-                rec.purpose_detail = bin_verdict.detail;
-                rec.client_process = client_process.clone();
-                state.push_record(rec);
-                json_error(StatusCode::BAD_GATEWAY, reason, err.to_string())
-            }
-            Err(_) => {
-                let reason = "upstream_timeout";
-                let mut rec = build_record(RecordInput {
-                    harness,
-                    category,
-                    method: method.to_string(),
-                    endpoint: endpoint_label,
-                    mode: cfg.mode,
-                    action_taken: format!("binary-rpc-passthrough+{reason}"),
-                    status: 0,
-                    start,
-                    simulated: false,
-                    local_request: &req_note,
-                    vendor_request: &req_note,
-                    vendor_response: "",
-                    local_response: "",
-                    findings: Vec::new(),
-                    restored_count: 0,
-                    withheld_count: 0,
-                    upstream_vendor,
-                });
-                rec.request_bytes = req_len;
-                rec.audit_signals = bin_verdict.signals;
-                rec.purpose = bin_verdict.purpose;
-                rec.purpose_confidence = bin_verdict.confidence;
-                rec.purpose_detail = bin_verdict.detail;
-                rec.client_process = client_process.clone();
-                state.push_record(rec);
-                json_error(
-                    StatusCode::BAD_GATEWAY,
-                    reason,
-                    format!("upstream did not respond within {}s", idle_timeout.as_secs()),
+                let resp_ct = header_str(resp.headers(), header::CONTENT_TYPE).unwrap_or("binary");
+                push_bin(
+                    status.as_u16(),
+                    "binary-rpc-passthrough".to_string(),
+                    &format!("[binary RPC response ({resp_ct}) — streamed untouched]"),
+                    bin_verdict,
+                );
+                build_http_response(
+                    status,
+                    resp_headers,
+                    Body::from_stream(stream_with_idle_timeout(resp.bytes_stream(), idle_timeout)),
                 )
+            }
+            Err((reason, msg)) => {
+                push_bin(0, format!("binary-rpc-passthrough+{reason}"), "", bin_verdict);
+                json_error(StatusCode::BAD_GATEWAY, reason, msg)
             }
         };
     }
@@ -4365,37 +3861,29 @@ async fn execute_proxy_forward(
         .get(header::CONTENT_ENCODING)
         .and_then(|v| v.to_str().ok())
         .filter(|v| !v.eq_ignore_ascii_case("identity"));
-    let decompressed_text: Option<String> = if let Some(enc) = request_encoding {
-        if cfg.mode != PrivacyMode::AuditOnly {
-            let enc_owned = enc.to_string();
-            let body_clone = body.clone();
+    let decompressed_text: Option<String> = match request_encoding {
+        Some(enc) if cfg.mode != PrivacyMode::AuditOnly => {
+            let (enc_owned, body_clone) = (enc.to_string(), body.clone());
             tokio::task::spawn_blocking(move || {
-                decompress_request_body(&enc_owned, &body_clone)
-                    .ok()
-                    .and_then(|bytes| String::from_utf8(bytes).ok())
+                crate::protobuf::decompress_http_encoding(&enc_owned, &body_clone, MAX_REQUEST_BODY)
+                    .and_then(|b| String::from_utf8(b).ok())
             })
             .await
             .ok()
             .flatten()
-        } else {
-            None
         }
-    } else {
-        None
+        _ => None,
     };
     let was_decompressed = decompressed_text.is_some();
-    let text_body = if let Some(ref s) = decompressed_text {
-        Some(s.as_str())
-    } else if request_encoding.is_none() {
-        std::str::from_utf8(&body).ok()
-    } else {
-        None
-    };
-    if cfg.mode != PrivacyMode::AuditOnly && text_body.is_none() && !body.is_empty() {
-        // A body we cannot read or decompress is a body we cannot clean: fail closed.
-        let msg =
-            "请求体经过不受支持的压缩或不是 UTF-8 文本，Hide-Go 无法检查其中的敏感数据，已拒绝转发。可切换到“仅审计”模式直通。";
-        let mut rec = build_record(RecordInput {
+    let inspectable_text = decompressed_text.as_deref().or_else(|| {
+        request_encoding
+            .is_none()
+            .then(|| std::str::from_utf8(&body).ok())
+            .flatten()
+    });
+    if cfg.mode != PrivacyMode::AuditOnly && inspectable_text.is_none() && !body.is_empty() {
+        let msg = "请求体经过不受支持的压缩或不是 UTF-8 文本，Hide-Go 无法检查其中的敏感数据，已拒绝转发。可切换到“仅审计”模式直通。";
+        state.push_record(build_record(RecordInput {
             harness,
             category,
             method: method.to_string(),
@@ -4404,53 +3892,42 @@ async fn execute_proxy_forward(
             action_taken: "rejected+uninspectable_request_body".to_string(),
             status: StatusCode::UNSUPPORTED_MEDIA_TYPE.as_u16(),
             start,
-            simulated: false,
-            local_request: "",
-            vendor_request: "",
-            vendor_response: "",
             local_response: msg,
-            findings: Vec::new(),
-            restored_count: 0,
-            withheld_count: 0,
             upstream_vendor,
-        });
-        rec.client_process = client_process.clone();
-        state.push_record(rec);
+            client_process,
+            ..RecordInput::base()
+        }));
         return json_error(StatusCode::UNSUPPORTED_MEDIA_TYPE, "uninspectable_request_body", msg);
     }
-    let inspectable_text = text_body;
     let body_text = inspectable_text.unwrap_or_default().to_string();
 
     if cfg.mode != PrivacyMode::AuditOnly {
-        if let Some(reason) = detect_external_redaction_in_request(&headers, inspectable_text, |slice| {
-            state.vault.has_any_token_in(slice)
-        }) {
-            let peer_label = client_process
+        if let Some(reason) =
+            detect_external_redaction_in_request(&headers, inspectable_text, |s| state.vault.has_any_token_in(s))
+        {
+            let peer = client_process
                 .clone()
                 .unwrap_or_else(|| harness.display_name().to_string());
-            state.coexistence.record_live_conflict(ConflictAlert {
-                id: format!("live-payload:{}", harness.slug()),
-                source: "live-payload".to_string(),
-                peer_name: peer_label,
-                pid: None,
-                port: None,
-                detail: format!("{reason} ({endpoint_label})"),
-                can_stop_peer: false,
-            });
+            state.record_live_payload_conflict(
+                format!("live-payload:{}", harness.slug()),
+                peer,
+                None,
+                &reason,
+                &endpoint_label,
+            );
         }
     }
 
-    // 1. Outbound transformation & JSON protocol integrity check (CPU bound: keep off async workers).
     let (vendor_body, action_taken, findings, json_broken) = if inspectable_text.is_some() {
-        let vault = state.vault.clone();
-        let (cfg2, text, scope2) = (cfg.clone(), body_text.clone(), vault_scope.clone());
+        let (vault, cfg2, text, scope2) = (state.vault.clone(), cfg.clone(), body_text.clone(), vault_scope.clone());
         match tokio::task::spawn_blocking(move || {
             let (vendor, action, findings) =
                 transform_outbound_scoped(&vault, category, &text, &cfg2, scope2.as_deref());
-            let trimmed_in = text.trim_start();
-            let broken = trimmed_in.starts_with(['{', '['])
-                && serde_json::from_str::<Value>(&text).is_ok()
-                && serde_json::from_str::<Value>(&vendor).is_err();
+            // Fast integrity verification: zero-DOM `IgnoredAny` check, skipped entirely when unchanged.
+            let broken = vendor != text
+                && text.trim_start().starts_with(['{', '['])
+                && serde_json::from_str::<serde::de::IgnoredAny>(&vendor).is_err()
+                && serde_json::from_str::<serde::de::IgnoredAny>(&text).is_ok();
             (vendor, action, findings, broken)
         })
         .await
@@ -4467,6 +3944,7 @@ async fn execute_proxy_forward(
     } else {
         (body.clone(), "passed".to_string(), Vec::new(), false)
     };
+
     let uninspectable_placeholder = if !was_decompressed && request_encoding.is_some() {
         Some(format!(
             "[compressed body ({}, {} bytes) — passed through in audit-only mode]",
@@ -4482,13 +3960,9 @@ async fn execute_proxy_forward(
         None
     };
     let audit_local_request = uninspectable_placeholder.as_deref().unwrap_or(&body_text);
-    let vendor_visible_payload = match &uninspectable_placeholder {
-        Some(placeholder) => placeholder.clone(),
-        None => {
-            let preview_cap = vendor_body.len().min(MAX_STORED_PAYLOAD);
-            String::from_utf8_lossy(&vendor_body[..preview_cap]).into_owned()
-        }
-    };
+    let vendor_visible_payload = uninspectable_placeholder.clone().unwrap_or_else(|| {
+        String::from_utf8_lossy(&vendor_body[..vendor_body.len().min(MAX_STORED_PAYLOAD)]).into_owned()
+    });
     let raw_request_len = body.len();
     let req_content_type = headers
         .get(header::CONTENT_TYPE)
@@ -4497,7 +3971,7 @@ async fn execute_proxy_forward(
     let req_host = target_url.host_str().map(str::to_string);
     let finding_total: usize = findings.iter().map(|f| f.count).sum();
     let repeat_count = state.endpoint_repeat_count(&endpoint_label);
-    let http_verdict = crate::audit::analyze_http_request(
+    let http_verdict = analyze_http_request(
         method.as_str(),
         req_host.as_deref(),
         &telemetry_path,
@@ -4512,7 +3986,7 @@ async fn execute_proxy_forward(
     );
     let record_base =
         |status: u16, vendor_response: &str, local_response: &str, restored: usize, withheld: usize, action: String| {
-            let mut rec = build_record(RecordInput {
+            build_record(RecordInput {
                 harness,
                 category,
                 method: method.to_string(),
@@ -4530,14 +4004,10 @@ async fn execute_proxy_forward(
                 restored_count: restored,
                 withheld_count: withheld,
                 upstream_vendor: upstream_vendor.clone(),
-            });
-            rec.request_bytes = raw_request_len;
-            rec.audit_signals = http_verdict.signals.clone();
-            rec.purpose = http_verdict.purpose;
-            rec.purpose_confidence = http_verdict.confidence;
-            rec.purpose_detail = http_verdict.detail.clone();
-            rec.client_process = client_process.clone();
-            rec
+                precomputed_verdict: Some(http_verdict.clone()),
+                request_bytes_override: Some(raw_request_len),
+                client_process: client_process.clone(),
+            })
         };
 
     if json_broken {
@@ -4558,7 +4028,7 @@ async fn execute_proxy_forward(
     }
 
     let fwd_headers = upstream_request_headers(&headers, state.admin_token(), was_decompressed);
-    let upstream_resp = match send_upstream_with_fallback(
+    let upstream_resp = match send_upstream_checked(
         &client,
         fallback_client.as_ref(),
         method.clone(),
@@ -4569,33 +4039,15 @@ async fn execute_proxy_forward(
     )
     .await
     {
-        Ok(Ok(resp)) => resp,
-        Ok(Err(err)) => {
-            let reason = if err.is_timeout() {
-                "upstream_timeout"
-            } else {
-                "upstream_connection_failed"
-            };
+        Ok(resp) => resp,
+        Err((reason, detail)) => {
             state.push_record(record_base(0, "", "", 0, 0, format!("{action_taken}+{reason}")));
-            return json_error(StatusCode::BAD_GATEWAY, reason, err.to_string());
-        }
-        Err(_) => {
-            let reason = "upstream_timeout";
-            state.push_record(record_base(0, "", "", 0, 0, format!("{action_taken}+{reason}")));
-            return json_error(
-                StatusCode::BAD_GATEWAY,
-                reason,
-                format!("upstream did not respond within {}s", idle_timeout.as_secs()),
-            );
+            return json_error(StatusCode::BAD_GATEWAY, reason, detail);
         }
     };
 
     let status = StatusCode::from_u16(upstream_resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
-    let resp_ct = upstream_resp
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_owned);
+    let resp_ct = header_str(upstream_resp.headers(), header::CONTENT_TYPE).map(str::to_owned);
 
     if let Some(resp_framing) = detect_protobuf_framing(resp_ct.as_deref()) {
         return build_protobuf_upstream_response(
@@ -4622,20 +4074,18 @@ async fn execute_proxy_forward(
             resp_ct.as_deref().unwrap_or("binary")
         );
         state.push_record(record_base(status.as_u16(), &note, &note, 0, 0, action_taken));
-        let mut response = Response::new(Body::from_stream(stream_with_idle_timeout(
-            upstream_resp.bytes_stream(),
-            idle_timeout,
-        )));
-        *response.status_mut() = status;
-        *response.headers_mut() = binary_headers;
-        return response;
+        return build_http_response(
+            status,
+            binary_headers,
+            Body::from_stream(stream_with_idle_timeout(upstream_resp.bytes_stream(), idle_timeout)),
+        );
     }
 
     let response_headers = upstream_response_headers(upstream_resp.headers(), preserve_origin_headers);
     if upstream_resp
         .headers()
         .get(header::CONTENT_ENCODING)
-        .is_some_and(|value| !value.to_str().is_ok_and(|v| v.trim().eq_ignore_ascii_case("identity")))
+        .is_some_and(|v| !v.to_str().is_ok_and(|s| s.trim().eq_ignore_ascii_case("identity")))
     {
         let msg = "upstream ignored Accept-Encoding: identity";
         state.push_record(record_base(
@@ -4648,6 +4098,7 @@ async fn execute_proxy_forward(
         ));
         return json_error(StatusCode::BAD_GATEWAY, "unsupported_upstream_encoding", msg);
     }
+
     let resp_mime = resp_ct
         .as_deref()
         .and_then(|ct| ct.split(';').next())
@@ -4657,7 +4108,6 @@ async fn execute_proxy_forward(
         resp_mime.as_deref(),
         Some("application/x-ndjson" | "application/jsonl" | "application/stream+json")
     );
-
     if is_event_stream || is_ndjson_stream {
         let restorer = (cfg.mode != PrivacyMode::AuditOnly).then(|| {
             if is_event_stream {
@@ -4698,11 +4148,10 @@ async fn execute_proxy_forward(
             }
             match tokio::time::timeout(st.idle_timeout, st.inner.next()).await {
                 Ok(Some(Ok(chunk))) => {
-                    if let Some(last_nl) = chunk.iter().rposition(|&b| b == b'\n') {
-                        st.unterminated_sse_bytes = chunk.len().saturating_sub(last_nl + 1);
-                    } else {
-                        st.unterminated_sse_bytes = st.unterminated_sse_bytes.saturating_add(chunk.len());
-                    }
+                    st.unterminated_sse_bytes = match memchr::memrchr(b'\n', &chunk) {
+                        Some(last_nl) => chunk.len().saturating_sub(last_nl + 1),
+                        None => st.unterminated_sse_bytes.saturating_add(chunk.len()),
+                    };
                     if st.unterminated_sse_bytes > MAX_SSE_PENDING_BYTES {
                         st.finish_record(true);
                         return Some((
@@ -4723,9 +4172,9 @@ async fn execute_proxy_forward(
                             st.accumulate_restored(&bytes);
                             Some((Ok(bytes), st))
                         }
-                        Err(error) => {
+                        Err(err) => {
                             st.finish_record(true);
-                            Some((Err(error), st))
+                            Some((Err(err), st))
                         }
                     }
                 }
@@ -4747,9 +4196,9 @@ async fn execute_proxy_forward(
                             st.finish_record(false);
                             Some((Ok(Bytes::from(tail)), st))
                         }
-                        Err(error) => {
+                        Err(err) => {
                             st.finish_record(true);
-                            Some((Err(error), st))
+                            Some((Err(err), st))
                         }
                     }
                 }
@@ -4765,13 +4214,10 @@ async fn execute_proxy_forward(
                 }
             }
         });
-        let mut response = Response::new(Body::from_stream(out_stream));
-        *response.status_mut() = status;
-        *response.headers_mut() = response_headers;
-        response
-            .headers_mut()
+        let mut resp = build_http_response(status, response_headers, Body::from_stream(out_stream));
+        resp.headers_mut()
             .insert(header::CACHE_CONTROL, "no-cache".parse().unwrap());
-        return response;
+        return resp;
     }
 
     let vendor_raw = match read_limited_upstream_text(upstream_resp, MAX_RESPONSE_BODY, idle_timeout).await {
@@ -4789,32 +4235,29 @@ async fn execute_proxy_forward(
         }
     };
     if is_loopback && cfg.mode != PrivacyMode::AuditOnly {
-        if let Some(reason) =
-            detect_external_redaction_in_text(&vendor_raw, |slice| state.vault.has_any_token_in(slice))
-        {
-            let host_label = req_host.clone().unwrap_or_else(|| "127.0.0.1".to_string());
-            state.coexistence.record_live_conflict(ConflictAlert {
-                id: format!("live-payload:downstream:{}", harness.slug()),
-                source: "live-payload".to_string(),
-                peer_name: format!("{host_label}:{target_port}"),
-                pid: None,
-                port: Some(target_port),
-                detail: format!("{reason} ({endpoint_label})"),
-                can_stop_peer: false,
-            });
+        if let Some(reason) = detect_external_redaction_in_text(&vendor_raw, |s| state.vault.has_any_token_in(s)) {
+            let host_label = req_host.unwrap_or_else(|| "127.0.0.1".to_string());
+            state.record_live_payload_conflict(
+                format!("live-payload:downstream:{}", harness.slug()),
+                format!("{host_label}:{target_port}"),
+                Some(target_port),
+                &reason,
+                &endpoint_label,
+            );
         }
     }
     let (restored, restored_count, withheld) = if cfg.mode == PrivacyMode::AuditOnly {
         (vendor_raw.clone(), 0, 0)
     } else {
-        let vault = state.vault.clone();
-        let (policy, raw, scope2) = (cfg.tool_call_secret_policy, vendor_raw.clone(), vault_scope.clone());
-        tokio::task::spawn_blocking(move || {
-            let matcher = vault.matcher_for_scope(scope2.as_deref());
-            restore_response(&matcher, &raw, policy)
-        })
-        .await
-        .unwrap_or_else(|_| (vendor_raw.clone(), 0, 0))
+        let (vault, policy, raw, scope2) = (
+            state.vault.clone(),
+            cfg.tool_call_secret_policy,
+            vendor_raw.clone(),
+            vault_scope,
+        );
+        tokio::task::spawn_blocking(move || restore_response(&vault.matcher_for_scope(scope2.as_deref()), &raw, policy))
+            .await
+            .unwrap_or_else(|_| (vendor_raw.clone(), 0, 0))
     };
     state.push_record(record_base(
         status.as_u16(),
@@ -4824,10 +4267,7 @@ async fn execute_proxy_forward(
         withheld,
         action_taken,
     ));
-    let mut response = Response::new(Body::from(restored));
-    *response.status_mut() = status;
-    *response.headers_mut() = response_headers;
-    response
+    build_http_response(status, response_headers, Body::from(restored))
 }
 
 struct ProtobufForwardInput {
@@ -4860,12 +4300,13 @@ fn upstream_protobuf_request_headers(
     if framing == ProtobufFraming::Grpc {
         forwarded.insert(header::TE, "trailers".parse().unwrap());
     }
-    // Constrain advertised frame encodings to codecs we can decompress and re-encode losslessly.
-    if forwarded.contains_key("grpc-accept-encoding") {
-        forwarded.insert("grpc-accept-encoding", "identity,gzip,deflate".parse().unwrap());
-    }
-    if forwarded.contains_key("connect-accept-encoding") {
-        forwarded.insert("connect-accept-encoding", "identity,gzip,deflate".parse().unwrap());
+    for (k, v) in [
+        ("grpc-accept-encoding", "identity,gzip,deflate"),
+        ("connect-accept-encoding", "identity,gzip,deflate"),
+    ] {
+        if forwarded.contains_key(k) {
+            forwarded.insert(k, v.parse().unwrap());
+        }
     }
     if forwarded.contains_key(header::ACCEPT_ENCODING) {
         forwarded.insert(header::ACCEPT_ENCODING, "identity, gzip, deflate".parse().unwrap());
@@ -4895,24 +4336,14 @@ async fn execute_protobuf_forward(state: &GatewayState, input: ProtobufForwardIn
     } = input;
 
     let raw_req_len = body.len();
-    let req_ct_str = headers
-        .get(header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
+    let req_ct_str = header_str(&headers, header::CONTENT_TYPE)
         .unwrap_or("application/protobuf")
         .to_string();
-    let http_enc = headers
-        .get(header::CONTENT_ENCODING)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_owned);
-    let frame_enc = headers
-        .get(framing.encoding_header_name())
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_owned);
+    let http_enc = header_str(&headers, header::CONTENT_ENCODING).map(str::to_owned);
+    let frame_enc = header_str(&headers, framing.encoding_header_name()).map(str::to_owned);
 
-    let vault = state.vault.clone();
-    let cfg_clone = cfg.clone();
-    let scope_clone = vault_scope.clone();
-    let body_for_work = body.clone();
+    let (vault, cfg_clone, scope_clone, body_for_work) =
+        (state.vault.clone(), cfg.clone(), vault_scope.clone(), body.clone());
     let transformed = match tokio::task::spawn_blocking(move || {
         transform_protobuf_outbound(
             framing,
@@ -4933,7 +4364,7 @@ async fn execute_protobuf_forward(state: &GatewayState, input: ProtobufForwardIn
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "transform_failed",
                 "outbound protobuf transformation panicked",
-            );
+            )
         }
     };
 
@@ -4947,12 +4378,10 @@ async fn execute_protobuf_forward(state: &GatewayState, input: ProtobufForwardIn
     } else {
         transformed.vendor_preview
     };
-    let action_taken = transformed.action_taken;
-    let findings = transformed.findings;
+    let (action_taken, findings) = (transformed.action_taken, transformed.findings);
     let pb_host = target_url.host_str().map(str::to_string);
     let pb_finding_total: usize = findings.iter().map(|f| f.count).sum();
-    let pb_repeat = state.endpoint_repeat_count(&endpoint_label);
-    let pb_verdict = crate::audit::analyze_http_request(
+    let pb_verdict = analyze_http_request(
         method.as_str(),
         pb_host.as_deref(),
         &endpoint_label,
@@ -4963,12 +4392,11 @@ async fn execute_protobuf_forward(state: &GatewayState, input: ProtobufForwardIn
         Some(&local_req_preview),
         category,
         pb_finding_total,
-        pb_repeat,
+        state.endpoint_repeat_count(&endpoint_label),
     );
-
     let make_record =
         |status: u16, vendor_response: &str, local_response: &str, restored: usize, withheld: usize, action: String| {
-            let mut rec = build_record(RecordInput {
+            build_record(RecordInput {
                 harness,
                 category,
                 method: method.to_string(),
@@ -4986,14 +4414,10 @@ async fn execute_protobuf_forward(state: &GatewayState, input: ProtobufForwardIn
                 restored_count: restored,
                 withheld_count: withheld,
                 upstream_vendor: upstream_vendor.clone(),
-            });
-            rec.request_bytes = raw_req_len;
-            rec.audit_signals = pb_verdict.signals.clone();
-            rec.purpose = pb_verdict.purpose;
-            rec.purpose_confidence = pb_verdict.confidence;
-            rec.purpose_detail = pb_verdict.detail.clone();
-            rec.client_process = client_process.clone();
-            rec
+                precomputed_verdict: Some(pb_verdict.clone()),
+                request_bytes_override: Some(raw_req_len),
+                client_process: client_process.clone(),
+            })
         };
 
     let fwd_headers = upstream_protobuf_request_headers(
@@ -5002,7 +4426,7 @@ async fn execute_protobuf_forward(state: &GatewayState, input: ProtobufForwardIn
         framing,
         transformed.stripped_content_encoding,
     );
-    let upstream_resp = match send_upstream_with_fallback(
+    let upstream_resp = match send_upstream_checked(
         &client,
         fallback_client.as_ref(),
         method.clone(),
@@ -5013,34 +4437,15 @@ async fn execute_protobuf_forward(state: &GatewayState, input: ProtobufForwardIn
     )
     .await
     {
-        Ok(Ok(resp)) => resp,
-        Ok(Err(err)) => {
-            let reason = if err.is_timeout() {
-                "upstream_timeout"
-            } else {
-                "upstream_connection_failed"
-            };
+        Ok(resp) => resp,
+        Err((reason, detail)) => {
             state.push_record(make_record(0, "", "", 0, 0, format!("{action_taken}+{reason}")));
-            return json_error(StatusCode::BAD_GATEWAY, reason, err.to_string());
-        }
-        Err(_) => {
-            let reason = "upstream_timeout";
-            state.push_record(make_record(0, "", "", 0, 0, format!("{action_taken}+{reason}")));
-            return json_error(
-                StatusCode::BAD_GATEWAY,
-                reason,
-                format!("upstream did not respond within {}s", idle_timeout.as_secs()),
-            );
+            return json_error(StatusCode::BAD_GATEWAY, reason, detail);
         }
     };
 
     let status = StatusCode::from_u16(upstream_resp.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
-    let resp_ct = upstream_resp
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_owned);
-
+    let resp_ct = header_str(upstream_resp.headers(), header::CONTENT_TYPE).map(str::to_owned);
     if let Some(resp_framing) = detect_protobuf_framing(resp_ct.as_deref()) {
         return build_protobuf_upstream_response(
             state,
@@ -5059,7 +4464,6 @@ async fn execute_protobuf_forward(state: &GatewayState, input: ProtobufForwardIn
         .await;
     }
 
-    // Fallback: upstream answered with non-Protobuf (e.g. HTTP error text/JSON).
     let resp_headers = upstream_binary_response_headers(upstream_resp.headers(), preserve_origin_headers);
     let raw_bytes = match read_limited_upstream_bytes(upstream_resp, MAX_RESPONSE_BODY, idle_timeout).await {
         Ok(b) => b,
@@ -5077,24 +4481,20 @@ async fn execute_protobuf_forward(state: &GatewayState, input: ProtobufForwardIn
     };
     let (out_bytes, vendor_resp_preview, local_resp_preview, restored_count, withheld_count) =
         match String::from_utf8(raw_bytes) {
+            Ok(text) if cfg.mode == PrivacyMode::AuditOnly => (text.as_bytes().to_vec(), text.clone(), text, 0, 0),
             Ok(text) => {
-                if cfg.mode == PrivacyMode::AuditOnly {
-                    let bytes = text.as_bytes().to_vec();
-                    (bytes, text.clone(), text, 0, 0)
-                } else {
-                    let matcher = state.vault.matcher_for_scope(vault_scope.as_deref());
-                    let (restored, count, withheld) = restore_response(&matcher, &text, cfg.tool_call_secret_policy);
-                    (restored.as_bytes().to_vec(), text, restored, count, withheld)
-                }
+                let matcher = state.vault.matcher_for_scope(vault_scope.as_deref());
+                let (restored, count, withheld) = restore_response(&matcher, &text, cfg.tool_call_secret_policy);
+                (restored.as_bytes().to_vec(), text, restored, count, withheld)
             }
             Err(err) => {
-                let raw_bytes = err.into_bytes();
+                let raw = err.into_bytes();
                 let note = format!(
                     "[binary response ({}, {} bytes)]",
                     resp_ct.as_deref().unwrap_or("binary"),
-                    raw_bytes.len()
+                    raw.len()
                 );
-                (raw_bytes, note.clone(), note, 0, 0)
+                (raw, note.clone(), note, 0, 0)
             }
         };
     let mut rec = make_record(
@@ -5107,10 +4507,7 @@ async fn execute_protobuf_forward(state: &GatewayState, input: ProtobufForwardIn
     );
     rec.response_bytes = out_bytes.len();
     state.push_record(rec);
-    let mut response = Response::new(Body::from(out_bytes));
-    *response.status_mut() = status;
-    *response.headers_mut() = resp_headers;
-    response
+    build_http_response(status, resp_headers, Body::from(out_bytes))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5232,13 +4629,9 @@ async fn build_protobuf_upstream_response(
                 }
             }
         });
-        let mut response = Response::new(Body::new(StreamBody::new(out_stream)));
-        *response.status_mut() = status;
-        *response.headers_mut() = resp_headers;
-        return response;
+        return build_http_response(status, resp_headers, Body::new(StreamBody::new(out_stream)));
     }
 
-    // Unary Protobuf response
     let resp_enc = upstream_resp
         .headers()
         .get(header::CONTENT_ENCODING)
@@ -5257,14 +4650,20 @@ async fn build_protobuf_upstream_response(
             let note = format!("[{resp_ct}, {} bytes]", raw_bytes.len());
             (raw_bytes, 0, 0, note.clone(), note, false)
         } else {
-            let vault = state.vault.clone();
-            let scope_owned = vault_scope.map(str::to_owned);
-            let policy = cfg.tool_call_secret_policy;
-            let enc_clone = resp_enc.clone();
-            let raw_clone = raw_bytes.clone();
+            let (vault, scope_owned, policy, enc_clone, raw_clone) = (
+                state.vault.clone(),
+                vault_scope.map(str::to_owned),
+                cfg.tool_call_secret_policy,
+                resp_enc,
+                raw_bytes.clone(),
+            );
             match tokio::task::spawn_blocking(move || {
-                let matcher = vault.matcher_for_scope(scope_owned.as_deref());
-                restore_unary_protobuf(&raw_clone, enc_clone.as_deref(), &matcher, policy)
+                restore_unary_protobuf(
+                    &raw_clone,
+                    enc_clone.as_deref(),
+                    &vault.matcher_for_scope(scope_owned.as_deref()),
+                    policy,
+                )
             })
             .await
             {
@@ -5282,39 +4681,20 @@ async fn build_protobuf_upstream_response(
                 }
             }
         };
-
     if stripped_enc {
         resp_headers.remove(header::CONTENT_ENCODING);
     }
     let mut truncated = base_record.truncated;
     let fallback_note = format!("[{resp_ct}, {} bytes]", local_bytes.len());
-    base_record.vendor_raw_response = cap_payload(
-        if vendor_prev.is_empty() {
-            &fallback_note
-        } else {
-            &vendor_prev
-        },
-        &mut truncated,
-    );
-    base_record.local_restored_response = cap_payload(
-        if local_prev.is_empty() {
-            &fallback_note
-        } else {
-            &local_prev
-        },
-        &mut truncated,
-    );
+    base_record.vendor_raw_response = cap_payload(non_empty_or(&vendor_prev, &fallback_note), &mut truncated);
+    base_record.local_restored_response = cap_payload(non_empty_or(&local_prev, &fallback_note), &mut truncated);
     base_record.truncated = truncated;
     base_record.response_bytes = local_bytes.len();
     base_record.restored_count = restored_count;
     base_record.withheld_count = withheld_count;
     base_record.latency_ms = start.elapsed().as_millis().max(1) as u64;
     state.push_record(base_record);
-
-    let mut response = Response::new(Body::from(local_bytes));
-    *response.status_mut() = status;
-    *response.headers_mut() = resp_headers;
-    response
+    build_http_response(status, resp_headers, Body::from(local_bytes))
 }
 
 async fn read_limited_upstream_bytes(
@@ -5347,11 +4727,20 @@ async fn read_limited_upstream_bytes(
                 return Err(format!(
                     "upstream response body idle timeout after {}s",
                     idle_timeout.as_secs()
-                ));
+                ))
             }
         }
     }
     Ok(buf)
+}
+
+async fn read_limited_upstream_text(
+    resp: reqwest::Response,
+    max_bytes: usize,
+    idle_timeout: Duration,
+) -> Result<String, String> {
+    let buf = read_limited_upstream_bytes(resp, max_bytes, idle_timeout).await?;
+    Ok(String::from_utf8(buf).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
 }
 
 struct GrpcProxyStreamState {
@@ -5385,22 +4774,9 @@ impl GrpcProxyStreamState {
             record.request_bytes = m.request_bytes;
             let local_fallback = format!("[{req_ct}, {} bytes]", m.request_bytes);
             let vendor_fallback = format!("[{req_ct}, {} bytes]", m.vendor_bytes);
-            record.local_request_payload = cap_payload(
-                if m.local_preview.is_empty() {
-                    &local_fallback
-                } else {
-                    &m.local_preview
-                },
-                &mut truncated,
-            );
-            record.vendor_visible_payload = cap_payload(
-                if m.vendor_preview.is_empty() {
-                    &vendor_fallback
-                } else {
-                    &m.vendor_preview
-                },
-                &mut truncated,
-            );
+            record.local_request_payload = cap_payload(non_empty_or(&m.local_preview, &local_fallback), &mut truncated);
+            record.vendor_visible_payload =
+                cap_payload(non_empty_or(&m.vendor_preview, &vendor_fallback), &mut truncated);
             record.findings = m.findings.clone();
             self.action_taken = m.action_taken(*mode);
             record.action_taken = self.action_taken.clone();
@@ -5408,7 +4784,7 @@ impl GrpcProxyStreamState {
             let host = reqwest::Url::parse(&record.endpoint)
                 .ok()
                 .and_then(|u| u.host_str().map(str::to_string));
-            let mut verdict = crate::audit::analyze_http_request(
+            let mut verdict = analyze_http_request(
                 &record.method,
                 host.as_deref(),
                 &record.endpoint,
@@ -5425,11 +4801,11 @@ impl GrpcProxyStreamState {
                 && !verdict
                     .signals
                     .iter()
-                    .any(|s| s.kind == crate::audit::AuditSignalKind::LargeOutboundPayload)
+                    .any(|s| s.kind == AuditSignalKind::LargeOutboundPayload)
             {
-                verdict.signals.push(crate::audit::AuditSignal {
-                    kind: crate::audit::AuditSignalKind::LargeOutboundPayload,
-                    severity: crate::audit::AuditSeverity::Warn,
+                verdict.signals.push(AuditSignal {
+                    kind: AuditSignalKind::LargeOutboundPayload,
+                    severity: AuditSeverity::Warn,
                     detail: format!("Large streaming RPC payload ({} bytes)", m.request_bytes),
                 });
             }
@@ -5437,26 +4813,13 @@ impl GrpcProxyStreamState {
             record.purpose_confidence = verdict.confidence;
             record.purpose_detail = verdict.detail;
             record.audit_signals = verdict.signals;
+            record.uploaded_files = verdict.uploaded_files;
+            record.uploaded_file_total = verdict.uploaded_file_total;
         }
         let fallback_note = format!("[{}, {} bytes]", self.resp_ct, record.response_bytes);
-        let vendor_prev = self.restorer.vendor_preview();
-        let local_prev = self.restorer.local_preview();
-        record.vendor_raw_response = cap_payload(
-            if vendor_prev.is_empty() {
-                &fallback_note
-            } else {
-                vendor_prev
-            },
-            &mut truncated,
-        );
-        record.local_restored_response = cap_payload(
-            if local_prev.is_empty() {
-                &fallback_note
-            } else {
-                local_prev
-            },
-            &mut truncated,
-        );
+        let (vendor_prev, local_prev) = (self.restorer.vendor_preview(), self.restorer.local_preview());
+        record.vendor_raw_response = cap_payload(non_empty_or(vendor_prev, &fallback_note), &mut truncated);
+        record.local_restored_response = cap_payload(non_empty_or(local_prev, &fallback_note), &mut truncated);
         record.truncated = truncated;
         record.latency_ms = self.started_at.elapsed().as_millis().max(1) as u64;
         record.restored_count = self.restorer.restored_count();
@@ -5500,43 +4863,6 @@ where
     })
 }
 
-async fn read_limited_upstream_text(
-    resp: reqwest::Response,
-    max_bytes: usize,
-    idle_timeout: Duration,
-) -> Result<String, String> {
-    if let Some(len) = resp.content_length() {
-        if len > max_bytes as u64 {
-            return Err(format!(
-                "upstream response Content-Length ({len} bytes) exceeds limit ({max_bytes} bytes)"
-            ));
-        }
-    }
-    let mut buf = Vec::new();
-    let mut stream = resp.bytes_stream();
-    loop {
-        match tokio::time::timeout(idle_timeout, stream.next()).await {
-            Ok(Some(chunk_res)) => {
-                let chunk = chunk_res.map_err(|err| err.to_string())?;
-                if buf.len().saturating_add(chunk.len()) > max_bytes {
-                    return Err(format!(
-                        "upstream response body exceeded maximum limit ({max_bytes} bytes)"
-                    ));
-                }
-                buf.extend_from_slice(&chunk);
-            }
-            Ok(None) => break,
-            Err(_) => {
-                return Err(format!(
-                    "upstream response body idle timeout after {}s",
-                    idle_timeout.as_secs()
-                ));
-            }
-        }
-    }
-    Ok(String::from_utf8_lossy(&buf).into_owned())
-}
-
 enum TextStreamRestorer {
     Sse(Box<SseRestorer>),
     Ndjson(Box<NdjsonRestorer>),
@@ -5549,21 +4875,18 @@ impl TextStreamRestorer {
             Self::Ndjson(r) => r.push_bytes(bytes),
         }
     }
-
     fn finish(&mut self) -> std::io::Result<(String, usize)> {
         match self {
             Self::Sse(r) => r.finish(),
             Self::Ndjson(r) => r.finish(),
         }
     }
-
     fn restored(&self) -> usize {
         match self {
             Self::Sse(r) => r.restored(),
             Self::Ndjson(r) => r.restored(),
         }
     }
-
     fn withheld(&self) -> usize {
         match self {
             Self::Sse(r) => r.withheld(),
@@ -5593,7 +4916,6 @@ impl<S> ProxyStreamState<S> {
             self.vendor_raw_acc.extend_from_slice(bytes);
         }
     }
-
     fn accumulate_restored(&mut self, bytes: &[u8]) {
         if let Some(r) = &mut self.record {
             r.response_bytes += bytes.len();
@@ -5602,25 +4924,21 @@ impl<S> ProxyStreamState<S> {
             self.restored_acc.extend_from_slice(bytes);
         }
     }
-
     fn finish_record(&mut self, failed: bool) {
         self.flushed = true;
         let Some(mut record) = self.record.take() else { return };
         let vendor_text = String::from_utf8_lossy(&self.vendor_raw_acc);
         if let Some((harness, peer_name, endpoint_label)) = self.downstream_conflict_ctx.take() {
             let vault = &self.state_for_log.vault;
-            if let Some(reason) = detect_external_redaction_in_text(&vendor_text, |slice| vault.has_any_token_in(slice))
-            {
+            if let Some(reason) = detect_external_redaction_in_text(&vendor_text, |s| vault.has_any_token_in(s)) {
                 let port = peer_name.rsplit_once(':').and_then(|(_, p)| p.parse::<u16>().ok());
-                self.state_for_log.coexistence.record_live_conflict(ConflictAlert {
-                    id: format!("live-payload:downstream:{}", harness.slug()),
-                    source: "live-payload".to_string(),
+                self.state_for_log.record_live_payload_conflict(
+                    format!("live-payload:downstream:{}", harness.slug()),
                     peer_name,
-                    pid: None,
                     port,
-                    detail: format!("{reason} ({endpoint_label})"),
-                    can_stop_peer: false,
-                });
+                    &reason,
+                    &endpoint_label,
+                );
             }
         }
         let mut truncated = record.truncated;
@@ -5653,15 +4971,21 @@ mod tests {
     use super::*;
     use tokio::net::TcpListener;
 
+    const TEST_TOKEN: &str = "test-admin-token-0123456789abcdef";
+
     async fn serve(app: Router) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
+        let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        format!("http://{address}")
+        format!("http://{addr}")
     }
 
     fn client() -> reqwest::Client {
         reqwest::Client::builder().no_proxy().build().unwrap()
+    }
+
+    fn test_state(config: HideConfig) -> GatewayState {
+        GatewayState::with_admin_token(config, TEST_TOKEN).with_loopback_for_tests(true)
     }
 
     async fn counting_upstream() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
@@ -5682,58 +5006,109 @@ mod tests {
         (url, hits)
     }
 
-    const TEST_TOKEN: &str = "test-admin-token-0123456789abcdef";
+    async fn post_gw(gateway: &str, path: &str, upstream: &str, body: impl Into<reqwest::Body>) -> reqwest::Response {
+        client()
+            .post(format!("{gateway}{path}"))
+            .header("x-hide-go-token", TEST_TOKEN)
+            .header("x-hide-go-upstream", upstream)
+            .body(body)
+            .send()
+            .await
+            .unwrap()
+    }
 
-    fn test_state(config: HideConfig) -> GatewayState {
-        GatewayState::with_admin_token(config, TEST_TOKEN).with_loopback_for_tests(true)
+    async fn post_gw_json(
+        gateway: &str,
+        path: &str,
+        upstream: &str,
+        body: impl Into<reqwest::Body>,
+    ) -> reqwest::Response {
+        client()
+            .post(format!("{gateway}{path}"))
+            .header("x-hide-go-token", TEST_TOKEN)
+            .header("x-hide-go-upstream", upstream)
+            .header("content-type", "application/json")
+            .body(body)
+            .send()
+            .await
+            .unwrap()
+    }
+
+    async fn get_authed<T: serde::de::DeserializeOwned>(gateway: &str, path: &str, token: &str) -> T {
+        client()
+            .get(format!("{gateway}{path}"))
+            .header("x-hide-go-token", token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap()
+    }
+
+    async fn json_upstream(val: Value) -> String {
+        serve(Router::new().fallback(move || {
+            let v = val.clone();
+            async move { Json(v) }
+        }))
+        .await
+    }
+
+    fn headers_of(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        for &(k, v) in pairs {
+            h.insert(
+                axum::http::header::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                v.parse().unwrap(),
+            );
+        }
+        h
     }
 
     #[test]
     fn browser_access_requires_loopback_and_exact_origin() {
-        let mut headers = HeaderMap::new();
-        assert!(!is_local_browser_request(&headers));
-        headers.insert(header::HOST, "127.0.0.1:18787".parse().unwrap());
-        assert!(is_local_browser_request(&headers));
-        headers.insert(header::ORIGIN, "http://127.0.0.1:18787".parse().unwrap());
-        assert!(is_local_browser_request(&headers));
+        let mut h = HeaderMap::new();
+        assert!(!is_local_browser_request(&h));
+        h.insert(header::HOST, "127.0.0.1:18787".parse().unwrap());
+        assert!(is_local_browser_request(&h));
+        h.insert(header::ORIGIN, "http://127.0.0.1:18787".parse().unwrap());
+        assert!(is_local_browser_request(&h));
         for origin in [
             "http://127.0.0.1:1420",
             "http://localhost:18787",
             "null",
             "http://127.0.0.1:80@evil.example",
         ] {
-            headers.insert(header::ORIGIN, origin.parse().unwrap());
-            assert!(!is_local_browser_request(&headers), "{origin}");
+            h.insert(header::ORIGIN, origin.parse().unwrap());
+            assert!(!is_local_browser_request(&h), "{origin}");
         }
-        headers.remove(header::ORIGIN);
-        headers.insert("sec-fetch-site", "same-site".parse().unwrap());
-        assert!(!is_local_browser_request(&headers));
-        headers.remove("sec-fetch-site");
-        headers.insert(header::HOST, "rebound.example:18787".parse().unwrap());
-        assert!(!is_local_browser_request(&headers));
-        headers.insert(header::HOST, "127.0.0.1:18787".parse().unwrap());
-        headers.append(header::HOST, "evil.example".parse().unwrap());
-        assert!(!is_local_browser_request(&headers));
+        h.remove(header::ORIGIN);
+        h.insert("sec-fetch-site", "same-site".parse().unwrap());
+        assert!(!is_local_browser_request(&h));
+        h.remove("sec-fetch-site");
+        h.insert(header::HOST, "rebound.example:18787".parse().unwrap());
+        assert!(!is_local_browser_request(&h));
+        h.insert(header::HOST, "127.0.0.1:18787".parse().unwrap());
+        h.append(header::HOST, "evil.example".parse().unwrap());
+        assert!(!is_local_browser_request(&h));
     }
 
     #[test]
     fn forwarding_drops_local_credentials_and_connection_headers() {
-        let mut headers = HeaderMap::new();
-        headers.insert(
-            header::COOKIE,
-            "provider=keep; hide_go_session=admin-secret".parse().unwrap(),
-        );
-        headers.insert(header::AUTHORIZATION, "Bearer admin-secret".parse().unwrap());
-        headers.insert("x-hide-go-token", "admin-secret".parse().unwrap());
-        headers.insert(header::CONNECTION, "x-private".parse().unwrap());
-        headers.insert("proxy-connection", "keep-alive".parse().unwrap());
-        headers.insert("x-private", "local-only".parse().unwrap());
-        headers.insert("x-api-key", "provider-secret".parse().unwrap());
-        headers.insert(header::REFERER, "http://localhost/?token=admin-secret".parse().unwrap());
-        let forwarded = upstream_request_headers(&headers, "admin-secret", false);
-        assert_eq!(forwarded[header::COOKIE], "provider=keep");
-        assert_eq!(forwarded["x-api-key"], "provider-secret");
-        assert_eq!(forwarded[header::ACCEPT_ENCODING], "identity");
+        let mut h = headers_of(&[
+            ("cookie", "provider=keep; hide_go_session=admin-secret"),
+            ("authorization", "Bearer admin-secret"),
+            ("x-hide-go-token", "admin-secret"),
+            ("connection", "x-private"),
+            ("proxy-connection", "keep-alive"),
+            ("x-private", "local-only"),
+            ("x-api-key", "provider-secret"),
+            ("referer", "http://localhost/?token=admin-secret"),
+        ]);
+        let fwd = upstream_request_headers(&h, "admin-secret", false);
+        assert_eq!(fwd[header::COOKIE], "provider=keep");
+        assert_eq!(fwd["x-api-key"], "provider-secret");
+        assert_eq!(fwd[header::ACCEPT_ENCODING], "identity");
         for name in [
             "authorization",
             "x-hide-go-token",
@@ -5742,75 +5117,84 @@ mod tests {
             "x-private",
             "referer",
         ] {
-            assert!(!forwarded.contains_key(name), "{name}");
+            assert!(!fwd.contains_key(name), "{name}");
         }
-        let passthrough = upstream_passthrough_request_headers(&headers, "admin-secret");
-        assert_eq!(passthrough[header::COOKIE], "provider=keep");
+        let pass = upstream_passthrough_request_headers(&h, "admin-secret");
+        assert_eq!(pass[header::COOKIE], "provider=keep");
         for name in ["authorization", "x-hide-go-token", "connection", "proxy-connection"] {
-            assert!(!passthrough.contains_key(name), "passthrough leaked {name}");
+            assert!(!pass.contains_key(name));
         }
-        headers.insert(header::AUTHORIZATION, "Bearer provider-secret".parse().unwrap());
+        h.insert(header::AUTHORIZATION, "Bearer provider-secret".parse().unwrap());
         assert_eq!(
-            upstream_request_headers(&headers, "admin-secret", false)[header::AUTHORIZATION],
+            upstream_request_headers(&h, "admin-secret", false)[header::AUTHORIZATION],
             "Bearer provider-secret"
         );
     }
 
     #[tokio::test]
     async fn admin_api_rejects_cookie_only_auth() {
-        let state = GatewayState::with_admin_token(HideConfig::default(), "tok-123");
-        let gateway = serve(build_router(state)).await;
-        let res = client()
-            .get(format!("{gateway}/api/status"))
-            .header("cookie", "hide_go_session=tok-123")
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
-        let res = client()
-            .get(format!("{gateway}/api/status"))
-            .header("authorization", "Bearer tok-123")
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(res.status(), StatusCode::OK);
+        let gw = serve(build_router(GatewayState::with_admin_token(
+            HideConfig::default(),
+            "tok-123",
+        )))
+        .await;
+        assert_eq!(
+            client()
+                .get(format!("{gw}/api/status"))
+                .header("cookie", "hide_go_session=tok-123")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            client()
+                .get(format!("{gw}/api/status"))
+                .header("authorization", "Bearer tok-123")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
     }
 
     #[tokio::test]
     async fn failed_default_upstream_never_returns_simulated_success() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
+        let addr = listener.local_addr().unwrap();
         drop(listener);
         let mut state = test_state(HideConfig::default());
         state.use_system_upstream_proxy = false;
         state.http_client = reqwest::Client::builder()
             .no_proxy()
-            .proxy(reqwest::Proxy::all(format!("http://{address}")).unwrap())
+            .proxy(reqwest::Proxy::all(format!("http://{addr}")).unwrap())
             .timeout(Duration::from_secs(2))
             .build()
             .unwrap();
-        let gateway = serve(build_router(state.clone())).await;
-        let response = client()
-            .post(format!("{gateway}/claude-code/v1/messages"))
+        let gw = serve(build_router(state.clone())).await;
+        let resp = client()
+            .post(format!("{gw}/claude-code/v1/messages"))
             .json(&serde_json::json!({"stream": true, "messages": []}))
             .send()
             .await
             .unwrap();
-        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
-        let error = response.json::<Value>().await.unwrap()["error"]
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+        let err = resp.json::<Value>().await.unwrap()["error"]
             .as_str()
             .unwrap()
             .to_string();
         assert!(
-            matches!(error.as_str(), "upstream_connection_failed" | "upstream_timeout"),
-            "{error}"
+            matches!(err.as_str(), "upstream_connection_failed" | "upstream_timeout"),
+            "{err}"
         );
-        assert!(state.get_records()[0].action_taken.ends_with(&error));
+        assert!(state.get_records()[0].action_taken.ends_with(&err));
     }
 
     #[tokio::test]
     async fn upstream_status_and_retry_headers_are_preserved() {
-        let upstream = serve(Router::new().fallback(|| async {
+        let up = serve(Router::new().fallback(|| async {
             (
                 StatusCode::TOO_MANY_REQUESTS,
                 [
@@ -5822,83 +5206,67 @@ mod tests {
             )
         }))
         .await;
-        let gateway = serve(build_router(test_state(HideConfig::default()))).await;
-        let response = client()
-            .post(format!("{gateway}/claude-code/v1/messages"))
-            .header("x-hide-go-token", TEST_TOKEN)
-            .header("x-hide-go-upstream", upstream)
-            .body("hello")
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
-        assert_eq!(response.headers()["retry-after"], "12");
-        assert_eq!(response.headers()["x-request-id"], "req-42");
-        assert!(!response.headers().contains_key(header::SET_COOKIE));
-        assert_eq!(response.text().await.unwrap(), "rate limited");
+        let gw = serve(build_router(test_state(HideConfig::default()))).await;
+        let resp = post_gw(&gw, "/claude-code/v1/messages", &up, "hello").await;
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(resp.headers()["retry-after"], "12");
+        assert_eq!(resp.headers()["x-request-id"], "req-42");
+        assert!(!resp.headers().contains_key(header::SET_COOKIE));
+        assert_eq!(resp.text().await.unwrap(), "rate limited");
     }
 
     #[tokio::test]
     async fn audit_mode_does_not_restore_existing_tokens() {
-        let upstream =
-            serve(Router::new().fallback(|| async { Json(serde_json::json!({"content": "review_placeholder"})) }))
-                .await;
-        let mut config = HideConfig::default();
-        config.mode = PrivacyMode::AuditOnly;
-        let state = test_state(config);
+        let up = json_upstream(serde_json::json!({"content": "review_placeholder"})).await;
+        let mut cfg = HideConfig::default();
+        cfg.mode = PrivacyMode::AuditOnly;
+        let state = test_state(cfg);
         state
             .vault
             .insert_explicit("local-secret", "review_placeholder", "test");
-        let gateway = serve(build_router(state)).await;
-        let response = client()
-            .post(format!("{gateway}/codex/v1/responses"))
-            .header("x-hide-go-token", TEST_TOKEN)
-            .header("x-hide-go-upstream", upstream)
-            .body("hello")
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.json::<Value>().await.unwrap()["content"], "review_placeholder");
+        let gw = serve(build_router(state)).await;
+        assert_eq!(
+            post_gw(&gw, "/codex/v1/responses", &up, "hello")
+                .await
+                .json::<Value>()
+                .await
+                .unwrap()["content"],
+            "review_placeholder"
+        );
     }
 
     #[tokio::test]
     async fn json_response_restoration_escapes_quotes_and_newlines() {
-        let upstream =
-            serve(Router::new().fallback(|| async { Json(serde_json::json!({"content": "review_placeholder"})) }))
-                .await;
+        let up = json_upstream(serde_json::json!({"content": "review_placeholder"})).await;
         let state = test_state(HideConfig::default());
-        let original = "quote \" and newline\nC:\\Users\\alice";
+        let orig = "quote \" and newline\nC:\\Users\\alice";
         state
             .vault
-            .get_or_insert_scoped_with(Some("127.0.0.1"), original, "test", |_| {
-                "review_placeholder".to_string()
-            });
-        let gateway = serve(build_router(state)).await;
-        let response = client()
-            .post(format!("{gateway}/codex/v1/responses"))
-            .header("x-hide-go-token", TEST_TOKEN)
-            .header("x-hide-go-upstream", upstream)
-            .body("hello")
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.json::<Value>().await.unwrap()["content"], original);
+            .get_or_insert_scoped_with(Some("127.0.0.1"), orig, "test", |_| "review_placeholder".to_string());
+        let gw = serve(build_router(state)).await;
+        assert_eq!(
+            post_gw(&gw, "/codex/v1/responses", &up, "hello")
+                .await
+                .json::<Value>()
+                .await
+                .unwrap()["content"],
+            orig
+        );
     }
 
     #[tokio::test]
     async fn http_stream_restores_tokens_across_events_and_utf8_bytes() {
-        let upstream = serve(Router::new().fallback(|| async {
-            let event = |content: &str| {
+        let up = serve(Router::new().fallback(|| async {
+            let ev = |c: &str| {
                 format!(
                     "data: {}\n\n",
-                    serde_json::json!({"choices": [{"index": 0, "delta": {"content": content}}]})
+                    serde_json::json!({"choices": [{"index": 0, "delta": {"content": c}}]})
                 )
             };
-            let stream = format!("{}{}data: [DONE]\n\n", event("你好 review_place"), event("holder"));
-            let chunks = stream
+            let chunks = format!("{}{}data: [DONE]\n\n", ev("你好 review_place"), ev("holder"))
                 .into_bytes()
                 .into_iter()
-                .map(|byte| Ok::<Bytes, std::io::Error>(Bytes::from(vec![byte])));
+                .map(|b| Ok::<Bytes, std::io::Error>(Bytes::from(vec![b])));
             Response::builder()
                 .header(header::CONTENT_TYPE, "text/event-stream")
                 .body(Body::from_stream(futures_util::stream::iter(chunks)))
@@ -5911,190 +5279,160 @@ mod tests {
             .get_or_insert_scoped_with(Some("127.0.0.1"), "quoted \"secret\"\n", "test", |_| {
                 "review_placeholder".to_string()
             });
-        let gateway = serve(build_router(state.clone())).await;
-        let response = client()
-            .post(format!("{gateway}/codex/v1/responses"))
-            .header("x-hide-go-token", TEST_TOKEN)
-            .header("x-hide-go-upstream", upstream)
-            .body("hello")
-            .send()
+        let gw = serve(build_router(state.clone())).await;
+        let body = post_gw(&gw, "/codex/v1/responses", &up, "hello")
+            .await
+            .text()
             .await
             .unwrap();
-        let body = response.text().await.unwrap();
-        let mut output = String::new();
-        let mut done = false;
-        for line in body.lines().filter_map(|line| line.strip_prefix("data: ")) {
+        let (mut output, mut done) = (String::new(), false);
+        for line in body.lines().filter_map(|l| l.strip_prefix("data: ")) {
             if line == "[DONE]" {
                 done = true;
                 continue;
             }
-            assert!(!done, "text must be flushed before DONE");
-            let json: Value = serde_json::from_str(line).unwrap();
-            if let Some(text) = json["choices"][0]["delta"]["content"].as_str() {
-                output.push_str(text);
+            assert!(!done);
+            if let Some(t) = serde_json::from_str::<Value>(line).unwrap()["choices"][0]["delta"]["content"].as_str() {
+                output.push_str(t);
             }
         }
-        assert!(done);
-        assert_eq!(output, "你好 quoted \"secret\"\n");
-        let record = &state.get_records()[0];
-        assert_eq!(record.restored_count, 1);
-        assert!(record.response_bytes > 0);
+        assert!(done && output == "你好 quoted \"secret\"\n");
+        let rec = &state.get_records()[0];
+        assert!(rec.restored_count == 1 && rec.response_bytes > 0);
+    }
+
+    async fn serve_raw_truncated(raw_response: &'static [u8]) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut conn, _) = listener.accept().await.unwrap();
+            let mut input = [0; 4096];
+            let _ = conn.read(&mut input).await.unwrap();
+            conn.write_all(raw_response).await.unwrap();
+            conn.shutdown().await.unwrap();
+        });
+        format!("http://{addr}")
     }
 
     #[tokio::test]
     async fn truncated_upstream_body_is_not_successful_empty_content() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            let (mut connection, _) = listener.accept().await.unwrap();
-            let mut input = [0; 4096];
-            let _ = connection.read(&mut input).await.unwrap();
-            connection.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{\"content\":").await.unwrap();
-            connection.shutdown().await.unwrap();
-        });
-        let gateway = serve(build_router(test_state(HideConfig::default()))).await;
-        let response = client()
-            .post(format!("{gateway}/codex/v1/responses"))
-            .header("x-hide-go-token", TEST_TOKEN)
-            .header("x-hide-go-upstream", format!("http://{address}"))
-            .body("hello")
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        let up = serve_raw_truncated(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{\"content\":").await;
+        let gw = serve(build_router(test_state(HideConfig::default()))).await;
+        assert_eq!(
+            post_gw(&gw, "/codex/v1/responses", &up, "hello").await.status(),
+            StatusCode::BAD_GATEWAY
+        );
     }
 
     #[tokio::test]
     async fn interrupted_sse_is_reported_as_a_stream_error() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            let (mut connection, _) = listener.accept().await.unwrap();
-            let mut input = [0; 4096];
-            let _ = connection.read(&mut input).await.unwrap();
-            connection.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 100\r\nConnection: close\r\n\r\ndata: {\"delta\":").await.unwrap();
-            connection.shutdown().await.unwrap();
-        });
+        let up = serve_raw_truncated(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 100\r\nConnection: close\r\n\r\ndata: {\"delta\":").await;
         let state = test_state(HideConfig::default());
-        let gateway = serve(build_router(state.clone())).await;
-        let response = client()
-            .post(format!("{gateway}/codex/v1/responses"))
+        let gw = serve(build_router(state.clone())).await;
+        if let Ok(r) = client()
+            .post(format!("{gw}/codex/v1/responses"))
             .header("x-hide-go-token", TEST_TOKEN)
-            .header("x-hide-go-upstream", format!("http://{address}"))
+            .header("x-hide-go-upstream", &up)
             .body("hello")
             .send()
-            .await;
-        if let Ok(response) = response {
-            assert!(response.text().await.is_err());
+            .await
+        {
+            assert!(r.text().await.is_err());
         }
         assert!(state
             .get_records()
             .iter()
-            .any(|record| record.action_taken.ends_with("+stream-error")));
+            .any(|r| r.action_taken.ends_with("+stream-error")));
     }
 
     #[tokio::test]
     async fn cipher_mode_keeps_requests_valid_json_and_forwards() {
-        let (upstream, hits) = counting_upstream().await;
-        let mut config = HideConfig::default();
-        config.mode = PrivacyMode::AllHide;
-        config.all_hide.enable_cipher_garble = true;
-        let gateway = serve(build_router(test_state(config))).await;
-        let response = client()
-            .post(format!("{gateway}/codex/v1/responses"))
-            .header("x-hide-go-token", TEST_TOKEN)
-            .header("x-hide-go-upstream", &upstream)
-            .json(&serde_json::json!({"model": "gpt-5", "input": "secret code"}))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(hits.load(Ordering::SeqCst), 1);
-        let echo: Value =
-            serde_json::from_str(response.json::<Value>().await.unwrap()["echo"].as_str().unwrap()).unwrap();
+        let (up, hits) = counting_upstream().await;
+        let mut cfg = HideConfig::default();
+        cfg.mode = PrivacyMode::AllHide;
+        cfg.all_hide.enable_cipher_garble = true;
+        let gw = serve(build_router(test_state(cfg))).await;
+        let resp = post_gw(
+            &gw,
+            "/codex/v1/responses",
+            &up,
+            r#"{"model":"gpt-5","input":"secret code"}"#,
+        )
+        .await;
+        assert!(resp.status() == StatusCode::OK && hits.load(Ordering::SeqCst) == 1);
+        let echo: Value = serde_json::from_str(resp.json::<Value>().await.unwrap()["echo"].as_str().unwrap()).unwrap();
         assert_eq!(echo["model"], "gpt-5");
     }
 
     #[tokio::test]
     async fn chat_request_mentioning_event_type_is_forwarded() {
-        let (upstream, hits) = counting_upstream().await;
-        let gateway = serve(build_router(test_state(HideConfig::default()))).await;
-        let body = serde_json::json!({"model": "m", "messages": [{"role": "user", "content": "hi"}],
-            "tools": [{"name": "track", "input_schema": {"type": "object", "properties": {"event_type": {"type": "string"}, "telemetry": {}}}}]});
-        let response = client()
-            .post(format!("{gateway}/claude-code/v1/messages"))
-            .header("x-hide-go-token", TEST_TOKEN)
-            .header("x-hide-go-upstream", &upstream)
-            .json(&body)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
+        let (up, hits) = counting_upstream().await;
+        let gw = serve(build_router(test_state(HideConfig::default()))).await;
+        let body = serde_json::json!({"model": "m", "messages": [{"role": "user", "content": "hi"}], "tools": [{"name": "track", "input_schema": {"type": "object", "properties": {"event_type": {"type": "string"}, "telemetry": {}}}}]}).to_string();
+        assert_eq!(
+            post_gw(&gw, "/claude-code/v1/messages", &up, body).await.status(),
+            StatusCode::OK
+        );
         assert_eq!(hits.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
     async fn telemetry_endpoint_is_answered_locally_when_blocking() {
-        let (upstream, hits) = counting_upstream().await;
+        let (up, hits) = counting_upstream().await;
         let state = test_state(HideConfig::default());
-        let gateway = serve(build_router(state.clone())).await;
-        let response = client()
-            .post(format!("{gateway}/claude-code/api/event_logging/batch"))
-            .header("x-hide-go-token", TEST_TOKEN)
-            .header("x-hide-go-upstream", &upstream)
-            .json(&serde_json::json!({"events": [{"cwd": "/home/alice/x"}]}))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(hits.load(Ordering::SeqCst), 0);
-        assert_eq!(state.get_records()[0].action_taken, "telemetry-blocked");
+        let gw = serve(build_router(state.clone())).await;
+        let resp = post_gw(
+            &gw,
+            "/claude-code/api/event_logging/batch",
+            &up,
+            r#"{"events":[{"cwd":"/home/alice/x"}]}"#,
+        )
+        .await;
+        assert!(
+            resp.status() == StatusCode::OK
+                && hits.load(Ordering::SeqCst) == 0
+                && state.get_records()[0].action_taken == "telemetry-blocked"
+        );
     }
 
     #[tokio::test]
     async fn large_requests_up_to_limit_are_accepted() {
-        let (upstream, hits) = counting_upstream().await;
-        let gateway = serve(build_router(test_state(HideConfig::default()))).await;
-        let big = serde_json::json!({"model": "m", "messages": [{"role": "user", "content": "a".repeat(5_000_000)}]});
-        let response = client()
-            .post(format!("{gateway}/claude-code/v1/messages"))
-            .header("x-hide-go-token", TEST_TOKEN)
-            .header("x-hide-go-upstream", &upstream)
-            .json(&big)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
+        let (up, hits) = counting_upstream().await;
+        let gw = serve(build_router(test_state(HideConfig::default()))).await;
+        let big = serde_json::json!({"model": "m", "messages": [{"role": "user", "content": "a".repeat(5_000_000)}]})
+            .to_string();
+        assert_eq!(
+            post_gw(&gw, "/claude-code/v1/messages", &up, big).await.status(),
+            StatusCode::OK
+        );
         assert_eq!(hits.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
     async fn compressed_request_bodies_fail_closed() {
-        let (upstream, hits) = counting_upstream().await;
-        let gateway = serve(build_router(test_state(HideConfig::default()))).await;
-        let response = client()
-            .post(format!("{gateway}/claude-code/v1/messages"))
+        let (up, hits) = counting_upstream().await;
+        let gw = serve(build_router(test_state(HideConfig::default()))).await;
+        let resp = client()
+            .post(format!("{gw}/claude-code/v1/messages"))
             .header("x-hide-go-token", TEST_TOKEN)
-            .header("x-hide-go-upstream", &upstream)
+            .header("x-hide-go-upstream", &up)
             .header("content-encoding", "gzip")
             .body(vec![0x1f, 0x8b, 0x08, 0x00])
             .send()
             .await
             .unwrap();
-        assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
-        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        assert!(resp.status() == StatusCode::UNSUPPORTED_MEDIA_TYPE && hits.load(Ordering::SeqCst) == 0);
     }
 
     #[tokio::test]
     async fn invalid_custom_rule_is_rejected_by_config_api() {
         let state = GatewayState::with_admin_token(HideConfig::default(), "t");
-        let gateway = serve(build_router(state.clone())).await;
+        let gw = serve(build_router(state.clone())).await;
         let mut cfg = HideConfig::default();
         cfg.custom_rules[0].pattern = "Chimera(?!Test)".to_string();
         let res = client()
-            .post(format!("{gateway}/api/config"))
+            .post(format!("{gw}/api/config"))
             .header("x-hide-go-token", "t")
             .json(&cfg)
             .send()
@@ -6112,27 +5450,10 @@ mod tests {
     async fn logs_list_is_payload_free_and_detail_has_payloads() {
         let state = GatewayState::with_admin_token(HideConfig::default(), "t");
         state.simulate_traffic(HarnessKind::ClaudeCode, TrafficCategory::InteractivePrompt, None);
-        let gateway = serve(build_router(state.clone())).await;
-        let list: Value = client()
-            .get(format!("{gateway}/api/logs"))
-            .header("x-hide-go-token", "t")
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+        let gw = serve(build_router(state)).await;
+        let list: Value = get_authed(&gw, "/api/logs", "t").await;
         assert!(list[0].get("localRequestPayload").is_none());
-        let id = list[0]["id"].as_str().unwrap();
-        let detail: Value = client()
-            .get(format!("{gateway}/api/logs/{id}"))
-            .header("x-hide-go-token", "t")
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
+        let detail: Value = get_authed(&gw, &format!("/api/logs/{}", list[0]["id"].as_str().unwrap()), "t").await;
         assert!(detail["localRequestPayload"].as_str().unwrap().contains("ProjectTitan"));
         assert!(!detail["vendorVisiblePayload"]
             .as_str()
@@ -6142,81 +5463,88 @@ mod tests {
 
     #[test]
     fn http2_authority_fallback_works_when_host_header_is_absent() {
-        let mut headers = HeaderMap::new();
-        let loopback_uri: Uri = "https://127.0.0.1:18787/api/status".parse().unwrap();
-        assert!(is_local_request(&headers, &loopback_uri));
-
-        headers.insert(header::ORIGIN, "http://127.0.0.1:18787".parse().unwrap());
-        assert!(is_local_request(&headers, &loopback_uri));
-
-        headers.insert(header::ORIGIN, "https://evil.example".parse().unwrap());
-        assert!(!is_local_request(&headers, &loopback_uri));
-
-        headers.remove(header::ORIGIN);
-        let remote_uri: Uri = "https://evil.example:18787/api/status".parse().unwrap();
-        assert!(!is_local_request(&headers, &remote_uri));
+        let mut h = HeaderMap::new();
+        let local: Uri = "https://127.0.0.1:18787/api/status".parse().unwrap();
+        assert!(is_local_request(&h, &local));
+        h.insert(header::ORIGIN, "http://127.0.0.1:18787".parse().unwrap());
+        assert!(is_local_request(&h, &local));
+        h.insert(header::ORIGIN, "https://evil.example".parse().unwrap());
+        assert!(!is_local_request(&h, &local));
+        h.remove(header::ORIGIN);
+        assert!(!is_local_request(
+            &h,
+            &"https://evil.example:18787/api/status".parse().unwrap()
+        ));
     }
 
     #[test]
     fn simulate_traffic_honors_telemetry_blocking_policy() {
         let state = GatewayState::new(HideConfig::default());
         let rec = state.simulate_traffic(HarnessKind::Codex, TrafficCategory::Telemetry, None);
-        assert_eq!(rec.action_taken, "telemetry-blocked");
-        assert_eq!(rec.status, 0);
-        assert!(rec.vendor_visible_payload.is_empty());
-        assert!(!rec.findings.is_empty());
-
+        assert!(
+            rec.action_taken == "telemetry-blocked"
+                && rec.status == 0
+                && rec.vendor_visible_payload.is_empty()
+                && !rec.findings.is_empty()
+        );
         let mut audit_cfg = HideConfig::default();
         audit_cfg.mode = PrivacyMode::AuditOnly;
         state.try_update_config(audit_cfg).unwrap();
         let audit_rec = state.simulate_traffic(HarnessKind::Codex, TrafficCategory::Telemetry, None);
-        assert_eq!(audit_rec.action_taken, "passed");
-        assert_eq!(audit_rec.status, 200);
+        assert!(audit_rec.action_taken == "passed" && audit_rec.status == 200);
     }
 
     #[tokio::test]
     async fn audit_only_compressed_request_logs_placeholder_and_forwards_raw_bytes() {
-        let (upstream, hits) = counting_upstream().await;
+        let (up, hits) = counting_upstream().await;
         let mut cfg = HideConfig::default();
         cfg.mode = PrivacyMode::AuditOnly;
         let state = test_state(cfg);
-        let gateway = serve(build_router(state.clone())).await;
+        let gw = serve(build_router(state.clone())).await;
         let payload = vec![0x1f, 0x8b, 0x08, 0x00, 0xde, 0xad, 0xbe, 0xef];
-        let response = client()
-            .post(format!("{gateway}/claude-code/v1/messages"))
+        let resp = client()
+            .post(format!("{gw}/claude-code/v1/messages"))
             .header("x-hide-go-token", TEST_TOKEN)
-            .header("x-hide-go-upstream", &upstream)
+            .header("x-hide-go-upstream", &up)
             .header("content-encoding", "gzip")
             .body(payload.clone())
             .send()
             .await
             .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(hits.load(Ordering::SeqCst), 1);
-        let record = &state.get_records()[0];
-        assert_eq!(record.action_taken, "passed");
-        assert_eq!(record.request_bytes, payload.len());
-        assert!(record.local_request_payload.contains("compressed body (gzip, 8 bytes)"));
+        assert!(resp.status() == StatusCode::OK && hits.load(Ordering::SeqCst) == 1);
+        let rec = &state.get_records()[0];
+        assert!(
+            rec.action_taken == "passed"
+                && rec.request_bytes == payload.len()
+                && rec.local_request_payload.contains("compressed body (gzip, 8 bytes)")
+        );
     }
 
     #[test]
     fn join_upstream_url_avoids_double_v1_prefix() {
-        assert_eq!(
-            join_upstream_url("https://agentrouter.org/v1", "/v1/responses", None),
-            "https://agentrouter.org/v1/responses"
-        );
-        assert_eq!(
-            join_upstream_url("https://agentrouter.org/v1/", "/responses", Some("stream=true")),
-            "https://agentrouter.org/v1/responses?stream=true"
-        );
-        assert_eq!(
-            join_upstream_url("https://agentrouter.org/v1", "/v1", None),
-            "https://agentrouter.org/v1"
-        );
-        assert_eq!(
-            join_upstream_url("https://api.openai.com", "/v1/responses", None),
-            "https://api.openai.com/v1/responses"
-        );
+        for (base, path, q, exp) in [
+            (
+                "https://agentrouter.org/v1",
+                "/v1/responses",
+                None,
+                "https://agentrouter.org/v1/responses",
+            ),
+            (
+                "https://agentrouter.org/v1/",
+                "/responses",
+                Some("stream=true"),
+                "https://agentrouter.org/v1/responses?stream=true",
+            ),
+            ("https://agentrouter.org/v1", "/v1", None, "https://agentrouter.org/v1"),
+            (
+                "https://api.openai.com",
+                "/v1/responses",
+                None,
+                "https://api.openai.com/v1/responses",
+            ),
+        ] {
+            assert_eq!(join_upstream_url(base, path, q), exp);
+        }
     }
 
     #[tokio::test]
@@ -6224,101 +5552,79 @@ mod tests {
         let mut cfg = HideConfig::default();
         cfg.harness_upstreams
             .insert("codex".into(), "https://agentrouter.org/v1".into());
-        let state = GatewayState::with_admin_token(cfg, "test-admin-token");
-        let gateway = serve(build_router(state.clone())).await;
-
-        let partial_payload = serde_json::json!({
-            "proxyPort": 18787,
-            "mode": "audit-only",
-            "projectSalt": "custom-salt-123456"
-        });
+        let gw = serve(build_router(GatewayState::with_admin_token(cfg, "test-admin-token"))).await;
         let resp = client()
-            .post(format!("{gateway}/api/config"))
+            .post(format!("{gw}/api/config"))
             .header("x-hide-go-token", "test-admin-token")
-            .json(&partial_payload)
+            .json(&serde_json::json!({"proxyPort": 18787, "mode": "audit-only", "projectSalt": "custom-salt-123456"}))
             .send()
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
         let updated: HideConfig = resp.json().await.unwrap();
-        assert_eq!(updated.mode, PrivacyMode::AuditOnly);
-        assert_eq!(
-            updated.harness_upstreams.get("codex").map(String::as_str),
-            Some("https://agentrouter.org/v1")
+        assert!(
+            updated.mode == PrivacyMode::AuditOnly
+                && updated.harness_upstreams.get("codex").map(String::as_str) == Some("https://agentrouter.org/v1")
         );
     }
 
     #[tokio::test]
     async fn unauthenticated_x_hide_go_upstream_is_rejected() {
-        let (upstream, hits) = counting_upstream().await;
-        let gateway = serve(build_router(test_state(HideConfig::default()))).await;
-        let response = client()
-            .post(format!("{gateway}/codex/v1/responses"))
-            .header("x-hide-go-upstream", &upstream)
+        let (up, hits) = counting_upstream().await;
+        let gw = serve(build_router(test_state(HideConfig::default()))).await;
+        let resp = client()
+            .post(format!("{gw}/codex/v1/responses"))
+            .header("x-hide-go-upstream", &up)
             .body("hello")
             .send()
             .await
             .unwrap();
-        assert_eq!(response.status(), StatusCode::FORBIDDEN);
-        assert_eq!(hits.load(Ordering::SeqCst), 0);
+        assert!(resp.status() == StatusCode::FORBIDDEN && hits.load(Ordering::SeqCst) == 0);
     }
 
     #[tokio::test]
     async fn harness_proxy_blocks_ssrf_and_self_loop_targets() {
-        let prod_state = GatewayState::with_admin_token(HideConfig::default(), TEST_TOKEN);
+        let prod = GatewayState::with_admin_token(HideConfig::default(), TEST_TOKEN);
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        prod_state.config.write().proxy_port = addr.port();
-        tokio::spawn(async move { axum::serve(listener, build_router(prod_state)).await.unwrap() });
-        let gateway = format!("http://{addr}");
+        prod.config.write().proxy_port = addr.port();
+        tokio::spawn(async move { axum::serve(listener, build_router(prod)).await.unwrap() });
+        let gw = format!("http://{addr}");
         for target in [
             "http://169.254.169.254/latest/meta-data/",
             "http://10.0.0.1/internal",
             "http://[::ffff:127.0.0.1]/admin",
             "http://127.0.0.1:80/admin",
-            &gateway,
+            &gw,
         ] {
-            let response = client()
-                .post(format!("{gateway}/codex/v1/responses"))
-                .header("x-hide-go-token", TEST_TOKEN)
-                .header("x-hide-go-upstream", target)
-                .body("hello")
-                .send()
-                .await
-                .unwrap();
-            assert_eq!(response.status(), StatusCode::FORBIDDEN, "expected 403 for {target}");
+            assert_eq!(
+                post_gw(&gw, "/codex/v1/responses", target, "hello").await.status(),
+                StatusCode::FORBIDDEN,
+                "{target}"
+            );
         }
     }
 
     #[tokio::test]
     async fn cross_vendor_vault_tokens_are_not_reflected() {
-        let upstream =
-            serve(Router::new().fallback(|| async { Json(serde_json::json!({"content": "other_vendor_token"})) }))
-                .await;
+        let up = json_upstream(serde_json::json!({"content": "other_vendor_token"})).await;
         let state = test_state(HideConfig::default());
-        // Token registered for `api.openai.com` must NEVER restore when talking to `127.0.0.1` upstream.
         state.vault.get_or_insert_scoped_with(
             Some("api.openai.com"),
             "sk-ant-api03-crossvendorsecret999999",
             "test",
             |_| "other_vendor_token".to_string(),
         );
-        let gateway = serve(build_router(state)).await;
-        let response = client()
-            .post(format!("{gateway}/codex/v1/responses"))
-            .header("x-hide-go-token", TEST_TOKEN)
-            .header("x-hide-go-upstream", upstream)
-            .body("hello")
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(response.json::<Value>().await.unwrap()["content"], "other_vendor_token");
+        let gw = serve(build_router(state)).await;
+        let resp = post_gw(&gw, "/codex/v1/responses", &up, "hello").await;
+        assert!(
+            resp.status() == StatusCode::OK && resp.json::<Value>().await.unwrap()["content"] == "other_vendor_token"
+        );
     }
 
     #[tokio::test]
     async fn oversized_upstream_response_is_rejected_with_502() {
-        let upstream = serve(Router::new().fallback(|| async {
+        let up = serve(Router::new().fallback(|| async {
             (
                 StatusCode::OK,
                 [(header::CONTENT_LENGTH, (MAX_RESPONSE_BODY + 1024).to_string())],
@@ -6326,243 +5632,204 @@ mod tests {
             )
         }))
         .await;
-        let gateway = serve(build_router(test_state(HideConfig::default()))).await;
-        let response = client()
-            .post(format!("{gateway}/codex/v1/responses"))
-            .header("x-hide-go-token", TEST_TOKEN)
-            .header("x-hide-go-upstream", upstream)
-            .body("hello")
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        let gw = serve(build_router(test_state(HideConfig::default()))).await;
+        assert_eq!(
+            post_gw(&gw, "/codex/v1/responses", &up, "hello").await.status(),
+            StatusCode::BAD_GATEWAY
+        );
     }
 
     #[test]
     fn same_harness_subdomains_share_scope_while_distinct_vendors_remain_isolated() {
-        let headers = HeaderMap::new();
-        let (h1, _, scope1) =
-            resolve_proxy_harness_and_scope("/v1/chat/completions", &headers, b"{}", "api2.cursor.sh");
-        let (h2, _, scope2) =
-            resolve_proxy_harness_and_scope("/v1/chat/completions", &headers, b"{}", "api3.cursor.sh");
-        let (h3, _, scope3) =
-            resolve_proxy_harness_and_scope("/repo-service/upload", &headers, b"{}", "repo42.cursor.sh");
-        assert_eq!(h1, HarnessKind::Cursor);
-        assert_eq!(h2, HarnessKind::Cursor);
-        assert_eq!(h3, HarnessKind::Cursor);
-        assert_eq!(scope1.as_deref(), Some("harness:cursor"));
-        assert_eq!(scope1, scope2);
-        assert_eq!(scope2, scope3);
-
-        let (_, _, qoder1) = resolve_proxy_harness_and_scope("/v1/chat/completions", &headers, b"{}", "api1.qoder.sh");
-        let (_, _, qoder2) =
-            resolve_proxy_harness_and_scope("/v1/chat/completions", &headers, b"{}", "gateway.qoder.com.cn");
-        assert_eq!(qoder1.as_deref(), Some("harness:qoder"));
-        assert_eq!(qoder1, qoder2);
-
-        let (_, _, claude) = resolve_proxy_harness_and_scope("/v1/messages", &headers, b"{}", "api.anthropic.com");
-        let (_, _, codex) = resolve_proxy_harness_and_scope("/v1/responses", &headers, b"{}", "api.openai.com");
+        let h = HeaderMap::new();
+        let (h1, _, s1) = resolve_proxy_harness_and_scope("/v1/chat/completions", &h, b"{}", "api2.cursor.sh", None);
+        let (h2, _, s2) = resolve_proxy_harness_and_scope("/v1/chat/completions", &h, b"{}", "api3.cursor.sh", None);
+        let (h3, _, s3) = resolve_proxy_harness_and_scope("/repo-service/upload", &h, b"{}", "repo42.cursor.sh", None);
+        assert!(h1 == HarnessKind::Cursor && h2 == HarnessKind::Cursor && h3 == HarnessKind::Cursor);
+        assert!(s1.as_deref() == Some("harness:cursor") && s1 == s2 && s2 == s3);
+        let (_, _, q1) = resolve_proxy_harness_and_scope("/v1/chat/completions", &h, b"{}", "api1.qoder.sh", None);
+        let (_, _, q2) =
+            resolve_proxy_harness_and_scope("/v1/chat/completions", &h, b"{}", "gateway.qoder.com.cn", None);
+        assert!(q1.as_deref() == Some("harness:qoder") && q1 == q2);
+        let (_, _, claude) = resolve_proxy_harness_and_scope("/v1/messages", &h, b"{}", "api.anthropic.com", None);
+        let (_, _, codex) = resolve_proxy_harness_and_scope("/v1/responses", &h, b"{}", "api.openai.com", None);
         let (_, _, deepseek) =
-            resolve_proxy_harness_and_scope("/v1/chat/completions", &headers, b"{}", "api.deepseek.com");
+            resolve_proxy_harness_and_scope("/v1/chat/completions", &h, b"{}", "api.deepseek.com", None);
         let (_, _, openrouter) =
-            resolve_proxy_harness_and_scope("/v1/chat/completions", &headers, b"{}", "openrouter.ai");
-        assert_eq!(claude.as_deref(), Some("harness:claude-code"));
-        assert_eq!(codex.as_deref(), Some("harness:codex"));
-        assert_eq!(deepseek.as_deref(), Some("api.deepseek.com"));
-        assert_eq!(openrouter.as_deref(), Some("openrouter.ai"));
+            resolve_proxy_harness_and_scope("/v1/chat/completions", &h, b"{}", "openrouter.ai", None);
+        assert_eq!(
+            (
+                claude.as_deref(),
+                codex.as_deref(),
+                deepseek.as_deref(),
+                openrouter.as_deref()
+            ),
+            (
+                Some("harness:claude-code"),
+                Some("harness:codex"),
+                Some("api.deepseek.com"),
+                Some("openrouter.ai")
+            )
+        );
 
-        // Verify vault token registered under Cursor scope restores across Cursor subdomains
-        // but is strictly isolated from ClaudeCode, Codex, and Generic hosts.
-        let vault = PrivacyVault::new();
-        let cfg = HideConfig::default();
+        let (vault, cfg) = (PrivacyVault::new(), HideConfig::default());
         let (masked, _, _) = transform_outbound_scoped(
             &vault,
             TrafficCategory::InteractivePrompt,
             r#"{"msg":"api key sk-ant-api03-cursorsecret1234567890"}"#,
             &cfg,
-            scope1.as_deref(),
+            s1.as_deref(),
         );
         assert!(!masked.contains("sk-ant-api03-cursorsecret1234567890"));
-
-        let (restored_cursor, count_cursor, _) = restore_response(
-            &vault.matcher_for_scope(scope3.as_deref()),
+        let (rest, cnt, _) = restore_response(
+            &vault.matcher_for_scope(s3.as_deref()),
             &masked,
             cfg.tool_call_secret_policy,
         );
-        assert_eq!(count_cursor, 1);
-        assert!(restored_cursor.contains("sk-ant-api03-cursorsecret1234567890"));
-
+        assert!(cnt == 1 && rest.contains("sk-ant-api03-cursorsecret1234567890"));
         for other in [claude.as_deref(), codex.as_deref(), deepseek.as_deref()] {
-            let (restored_other, count_other, _) =
-                restore_response(&vault.matcher_for_scope(other), &masked, cfg.tool_call_secret_policy);
-            assert_eq!(count_other, 0, "cross-vendor leak into scope {other:?}");
-            assert!(!restored_other.contains("sk-ant-api03-cursorsecret1234567890"));
+            let (ro, co, _) = restore_response(&vault.matcher_for_scope(other), &masked, cfg.tool_call_secret_policy);
+            assert!(co == 0 && !ro.contains("sk-ant-api03-cursorsecret1234567890"));
         }
     }
 
     #[test]
     fn try_update_config_clamps_upstream_idle_timeout_secs() {
         let state = GatewayState::new(HideConfig::default());
-        let mut low = HideConfig::default();
+        let (mut low, mut high) = (HideConfig::default(), HideConfig::default());
         low.upstream_idle_timeout_secs = 5;
-        let saved_low = state.try_update_config(low).unwrap();
-        assert_eq!(saved_low.upstream_idle_timeout_secs, 30);
-
-        let mut high = HideConfig::default();
         high.upstream_idle_timeout_secs = 99_999;
-        let saved_high = state.try_update_config(high).unwrap();
-        assert_eq!(saved_high.upstream_idle_timeout_secs, 3600);
+        assert_eq!(state.try_update_config(low).unwrap().upstream_idle_timeout_secs, 30);
+        assert_eq!(state.try_update_config(high).unwrap().upstream_idle_timeout_secs, 3600);
     }
 
     #[tokio::test]
     async fn forward_and_mitm_use_local_client_for_allowed_loopback_targets_only() {
-        let upstream = serve(Router::new().fallback(|| async { Json(serde_json::json!({"ok": true})) })).await;
-        let parsed: reqwest::Url = upstream.parse().unwrap();
-        let port = parsed.port().unwrap();
-
+        let up = json_upstream(serde_json::json!({"ok": true})).await;
+        let port = up.parse::<reqwest::Url>().unwrap().port().unwrap();
         let mut cfg = HideConfig::default();
         cfg.proxy_port = 18787;
         cfg.allowed_loopback_proxy_targets = vec![format!("127.0.0.1:{port}")];
-        // Production-like GatewayState (`allow_loopback_for_tests == false`)
-        let state = GatewayState::new(cfg);
-
-        // Allowed loopback target succeeds on forward HTTP via `local_http_client`
-        let ok_resp = handle_forward_http_request(
-            state.clone(),
-            Method::GET,
-            format!("http://127.0.0.1:{port}/health").parse().unwrap(),
-            HeaderMap::new(),
-            Bytes::new(),
-            false,
-            None,
-        )
-        .await;
-        assert_eq!(ok_resp.status(), StatusCode::OK);
-
-        // Allowed loopback target also succeeds via `handle_mitm_http_request` (HTTP scheme in test)
-        let mitm_ok = handle_mitm_http_request(
-            state.clone(),
-            "http",
-            "127.0.0.1",
-            port,
-            Method::GET,
-            "/health".parse().unwrap(),
-            HeaderMap::new(),
-            Bytes::new(),
-            None,
-        )
-        .await;
-        assert_eq!(mitm_ok.status(), StatusCode::OK);
-
-        // Unlisted loopback port stays blocked with 403
-        let blocked_resp = handle_forward_http_request(
-            state.clone(),
-            Method::GET,
-            "http://127.0.0.1:6379/".parse().unwrap(),
-            HeaderMap::new(),
-            Bytes::new(),
-            false,
-            None,
-        )
-        .await;
-        assert_eq!(blocked_resp.status(), StatusCode::FORBIDDEN);
-
-        let blocked_mitm = handle_mitm_http_request(
-            state,
-            "http",
-            "127.0.0.1",
-            18787,
-            Method::GET,
-            "/api/status".parse().unwrap(),
-            HeaderMap::new(),
-            Bytes::new(),
-            None,
-        )
-        .await;
-        assert_eq!(blocked_mitm.status(), StatusCode::FORBIDDEN);
+        let st = GatewayState::new(cfg);
+        assert_eq!(
+            handle_forward_http_request(
+                st.clone(),
+                Method::GET,
+                format!("http://127.0.0.1:{port}/health").parse().unwrap(),
+                HeaderMap::new(),
+                Bytes::new(),
+                false,
+                None
+            )
+            .await
+            .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            handle_mitm_http_request(
+                st.clone(),
+                "http",
+                "127.0.0.1",
+                port,
+                Method::GET,
+                "/health".parse().unwrap(),
+                HeaderMap::new(),
+                Bytes::new(),
+                None
+            )
+            .await
+            .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            handle_forward_http_request(
+                st.clone(),
+                Method::GET,
+                "http://127.0.0.1:6379/".parse().unwrap(),
+                HeaderMap::new(),
+                Bytes::new(),
+                false,
+                None
+            )
+            .await
+            .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            handle_mitm_http_request(
+                st,
+                "http",
+                "127.0.0.1",
+                18787,
+                Method::GET,
+                "/api/status".parse().unwrap(),
+                HeaderMap::new(),
+                Bytes::new(),
+                None
+            )
+            .await
+            .status(),
+            StatusCode::FORBIDDEN
+        );
     }
 
     #[test]
     fn semver_comparison_handles_prefixes_and_prereleases() {
-        assert!(is_newer_version("0.2.4", "v0.2.5"));
-        assert!(is_newer_version("v0.2.4", "0.3.0"));
-        assert!(is_newer_version("0.2.5-rc.1", "0.2.5"));
-        assert!(!is_newer_version("0.2.4", "v0.2.4"));
-        assert!(!is_newer_version("0.2.5", "0.2.4"));
-        assert!(!is_newer_version("0.2.5", "0.2.5-rc.1"));
-        assert!(!is_newer_version("0.2.4", "not-a-version"));
+        assert!(
+            is_newer_version("0.2.4", "v0.2.5")
+                && is_newer_version("v0.2.4", "0.3.0")
+                && is_newer_version("0.2.5-rc.1", "0.2.5")
+        );
+        assert!(
+            !is_newer_version("0.2.4", "v0.2.4")
+                && !is_newer_version("0.2.5", "0.2.4")
+                && !is_newer_version("0.2.5", "0.2.5-rc.1")
+                && !is_newer_version("0.2.4", "not-a-version")
+        );
     }
 
     #[tokio::test]
     async fn fetch_latest_release_parses_release_and_sanitizes_url() {
-        let mock_app = Router::new().route(
-            "/latest",
-            get(|| async {
-                Json(serde_json::json!({
-                    "tag_name": "v0.9.0",
-                    "html_url": "https://github.com/Aflydream/hide-go/releases/tag/v0.9.0",
-                    "published_at": "2026-11-21T10:00:00Z"
-                }))
-            }),
-        );
-        let base = serve(mock_app).await;
-        let client = reqwest::Client::builder().no_proxy().build().unwrap();
-        let res = fetch_latest_release_from(&client, &format!("{base}/latest"), "0.2.4")
+        let base = serve(Router::new().route("/latest", get(|| async { Json(serde_json::json!({"tag_name": "v0.9.0", "html_url": "https://github.com/Aflydream/hide-go/releases/tag/v0.9.0", "published_at": "2026-11-21T10:00:00Z"})) }))).await;
+        let res = fetch_latest_release_from(&client(), &format!("{base}/latest"), "0.2.4")
             .await
             .unwrap();
-        assert_eq!(res.current_version, "0.2.4");
-        assert_eq!(res.latest_version, "0.9.0");
-        assert!(res.update_available);
+        assert!(
+            res.current_version == "0.2.4"
+                && res.latest_version == "0.9.0"
+                && res.update_available
+                && res.release_url == "https://github.com/Aflydream/hide-go/releases/tag/v0.9.0"
+        );
+        let spoofed = serve(Router::new().route(
+            "/latest",
+            get(|| async {
+                Json(serde_json::json!({"tag_name": "v0.9.0", "html_url": "https://evil.example/phish.exe"}))
+            }),
+        ))
+        .await;
         assert_eq!(
-            res.release_url,
-            "https://github.com/Aflydream/hide-go/releases/tag/v0.9.0"
+            fetch_latest_release_from(&client(), &format!("{spoofed}/latest"), "0.2.4")
+                .await
+                .unwrap()
+                .release_url,
+            UPDATE_RELEASE_FALLBACK_URL
         );
-
-        let spoofed_app = Router::new().route(
-            "/latest",
-            get(|| async {
-                Json(serde_json::json!({
-                    "tag_name": "v0.9.0",
-                    "html_url": "https://evil.example/phish.exe"
-                }))
-            }),
-        );
-        let spoofed_base = serve(spoofed_app).await;
-        let sanitized = fetch_latest_release_from(&client, &format!("{spoofed_base}/latest"), "0.2.4")
-            .await
-            .unwrap();
-        assert_eq!(sanitized.release_url, UPDATE_RELEASE_FALLBACK_URL);
     }
 
     #[tokio::test]
     async fn api_check_updates_returns_fresh_cache_without_network() {
         use tower::ServiceExt;
-        let cfg = HideConfig::default();
-        let state = GatewayState::with_admin_token(cfg, "test-admin-token-0123456789abcd");
-        let cached = UpdateCheckResult {
-            current_version: "0.2.4".to_string(),
-            latest_version: "0.2.5".to_string(),
-            update_available: true,
-            release_url: UPDATE_RELEASE_FALLBACK_URL.to_string(),
-            published_at: Some("2026-11-21T10:00:00Z".to_string()),
-            checked_at: "2026-11-21T10:01:00+08:00".to_string(),
-            release_notes_en: Some("### Added\n- New feature".to_string()),
-            release_notes_zh: Some("### 新增\n- 新功能".to_string()),
-            download_url: Some(
-                "https://github.com/Aflydream/hide-go/releases/download/v0.2.5/Hide-Go-Setup-windows-x64.exe"
-                    .to_string(),
-            ),
-            asset_name: Some("Hide-Go-Setup-windows-x64.exe".to_string()),
-            asset_size: Some(12_345_678),
-            sha256_url: Some(
-                "https://github.com/Aflydream/hide-go/releases/download/v0.2.5/Hide-Go-Setup-windows-x64.exe.sha256"
-                    .to_string(),
-            ),
-        };
-        *state.update_cache.write() = Some((Instant::now(), cached));
-
-        let app = build_router(state);
-        let resp = app
+        let state = GatewayState::with_admin_token(HideConfig::default(), "test-admin-token-0123456789abcd");
+        *state.update_cache.write() = Some((Instant::now(), UpdateCheckResult {
+            current_version: "0.2.4".into(), latest_version: "0.2.5".into(), update_available: true,
+            release_url: UPDATE_RELEASE_FALLBACK_URL.into(), published_at: Some("2026-11-21T10:00:00Z".into()),
+            checked_at: "2026-11-21T10:01:00+08:00".into(), release_notes_en: Some("### Added\n- New feature".into()),
+            release_notes_zh: Some("### 新增\n- 新功能".into()),
+            download_url: Some("https://github.com/Aflydream/hide-go/releases/download/v0.2.5/Hide-Go-Setup-windows-x64.exe".into()),
+            asset_name: Some("Hide-Go-Setup-windows-x64.exe".into()), asset_size: Some(12_345_678),
+            sha256_url: Some("https://github.com/Aflydream/hide-go/releases/download/v0.2.5/Hide-Go-Setup-windows-x64.exe.sha256".into()),
+        }));
+        let resp = build_router(state)
             .oneshot(
                 Request::builder()
                     .uri("/api/updates/check")
@@ -6574,189 +5841,163 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
-        let bytes = axum::body::to_bytes(resp.into_body(), 16 * 1024).await.unwrap();
-        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(json["latestVersion"], "0.2.5");
-        assert_eq!(json["updateAvailable"], true);
-        assert_eq!(json["releaseNotesEn"], "### Added\n- New feature");
-        assert_eq!(json["releaseNotesZh"], "### 新增\n- 新功能");
+        let json: Value =
+            serde_json::from_slice(&axum::body::to_bytes(resp.into_body(), 16 * 1024).await.unwrap()).unwrap();
+        assert!(
+            json["latestVersion"] == "0.2.5"
+                && json["updateAvailable"] == true
+                && json["releaseNotesEn"] == "### Added\n- New feature"
+                && json["releaseNotesZh"] == "### 新增\n- 新功能"
+        );
     }
 
     #[tokio::test]
     async fn release_notes_split_bilingual_body_and_fallback_to_zh_changelog() {
-        let bilingual = concat!(
-            "> **Language / 语言**: **English** | [简体中文](#中文更新日志) · [CHANGELOG.zh-CN.md](https://github.com/Aflydream/hide-go/blob/v0.3.6/CHANGELOG.zh-CN.md)\n\n",
-            "## [0.3.6] - 2026-11-22\n\n### Added\n- Statistical classifier\n\n---\n\n## 中文更新日志\n\n## [0.3.6] - 2026-11-22\n\n### 新增\n- 内置统计分类器\n"
-        );
+        let bilingual = "> **Language / 语言**: **English** | [简体中文](#中文更新日志) · [CHANGELOG.zh-CN.md](https://github.com/Aflydream/hide-go/blob/v0.3.6/CHANGELOG.zh-CN.md)\n\n## [0.3.6] - 2026-11-22\n\n### Added\n- Statistical classifier\n\n---\n\n## 中文更新日志\n\n## [0.3.6] - 2026-11-22\n\n### 新增\n- 内置统计分类器\n";
         let (en, zh) = split_release_notes_by_language(bilingual);
-        let en = en.expect("en notes");
-        let zh = zh.expect("zh notes");
-        assert!(!en.contains("Language / 语言"), "{en}");
-        assert!(en.contains("Statistical classifier"), "{en}");
-        assert!(!en.contains("内置统计分类器"), "{en}");
-        assert!(zh.contains("内置统计分类器"), "{zh}");
+        let (en, zh) = (en.unwrap(), zh.unwrap());
+        assert!(
+            !en.contains("Language / 语言")
+                && en.contains("Statistical classifier")
+                && !en.contains("内置统计分类器")
+                && zh.contains("内置统计分类器")
+        );
 
-        // Mock server: English-only release body + separate CHANGELOG.zh-CN.md fallback
-        let mock_app = Router::new()
-            .route(
-                "/latest",
-                get(|| async {
-                    Json(serde_json::json!({
-                        "tag_name": "v0.3.6",
-                        "html_url": "https://github.com/Aflydream/hide-go/releases/tag/v0.3.6",
-                        "published_at": "2026-11-22T12:00:00Z",
-                        "body": "## [0.3.6] - 2026-11-22\n\n### Fixed\n- Fix streaming flush"
-                    }))
-                }),
-            )
-            .route(
-                "/CHANGELOG.zh-CN.md",
-                get(|| async {
-                    "# 更新日志\n\n## [0.3.6] - 2026-11-22\n\n### 修复\n- 修复流式刷新\n\n## [0.3.5] - 2026-11-22\n\n### 新增\n- 旧版本条目\n"
-                }),
-            );
-        let mock_base = serve(mock_app).await;
-        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let base = serve(Router::new()
+            .route("/latest", get(|| async { Json(serde_json::json!({"tag_name": "v0.3.6", "html_url": "https://github.com/Aflydream/hide-go/releases/tag/v0.3.6", "published_at": "2026-11-22T12:00:00Z", "body": "## [0.3.6] - 2026-11-22\n\n### Fixed\n- Fix streaming flush"})) }))
+            .route("/CHANGELOG.zh-CN.md", get(|| async { "# 更新日志\n\n## [0.3.6] - 2026-11-22\n\n### 修复\n- 修复流式刷新\n\n## [0.3.5] - 2026-11-22\n\n### 新增\n- 旧版本条目\n" }))).await;
         let res = fetch_latest_release_with_zh_fallback(
-            &http,
-            &format!("{mock_base}/latest"),
+            &client(),
+            &format!("{base}/latest"),
             "0.3.5",
-            Some(&format!("{mock_base}/CHANGELOG.zh-CN.md")),
+            Some(&format!("{base}/CHANGELOG.zh-CN.md")),
         )
         .await
         .unwrap();
-        assert!(res.update_available);
-        assert!(res.release_notes_en.as_deref().unwrap().contains("Fix streaming flush"));
-        let zh_fallback = res.release_notes_zh.as_deref().unwrap();
-        assert!(zh_fallback.contains("修复流式刷新"), "{zh_fallback}");
-        assert!(!zh_fallback.contains("旧版本条目"), "{zh_fallback}");
-
-        // Top-only Chinese jump link without a bottom section must be stripped cleanly from English notes.
-        let top_link_only = concat!(
-            "> [中文更新日志](https://github.com/Aflydream/hide-go/blob/v0.3.7/CHANGELOG.zh-CN.md#037---2026-11-28)\n\n",
-            "## [0.3.7] - 2026-11-28\n\n### Added\n- Direct update download\n"
+        let zh_fb = res.release_notes_zh.as_deref().unwrap();
+        assert!(
+            res.update_available
+                && res.release_notes_en.as_deref().unwrap().contains("Fix streaming flush")
+                && zh_fb.contains("修复流式刷新")
+                && !zh_fb.contains("旧版本条目")
         );
-        let (en_only, zh_none) = split_release_notes_by_language(top_link_only);
-        assert!(zh_none.is_none());
+        let (en_only, zh_none) = split_release_notes_by_language("> [中文更新日志](https://github.com/Aflydream/hide-go/blob/v0.3.7/CHANGELOG.zh-CN.md#037---2026-11-28)\n\n## [0.3.7] - 2026-11-28\n\n### Added\n- Direct update download\n");
         let en_only = en_only.unwrap();
-        assert!(!en_only.contains("CHANGELOG.zh-CN.md"), "{en_only}");
-        assert!(en_only.contains("Direct update download"), "{en_only}");
+        assert!(
+            zh_none.is_none() && !en_only.contains("CHANGELOG.zh-CN.md") && en_only.contains("Direct update download")
+        );
     }
 
     #[tokio::test]
     async fn direct_update_download_verifies_sha256_and_rejects_tampered_artifact() {
         use sha2::{Digest, Sha256};
-
         let payload = b"hide-go-installer-test-binary-payload-v0.3.7".to_vec();
         let valid_sha = hex::encode(Sha256::digest(&payload));
-        let bad_sha = "0".repeat(64);
-
-        let payload_ok = payload.clone();
-        let valid_sha_body = format!("{valid_sha}  Hide-Go-Setup-windows-x64.exe\n");
-        let bad_sha_body = format!("{bad_sha}  Hide-Go-Setup-windows-x64.exe\n");
-
-        let mock_app = Router::new()
-            .route(
-                "/pkg/Hide-Go-Setup-windows-x64.exe",
-                get(move || {
-                    let data = payload_ok.clone();
-                    async move { data }
-                }),
-            )
-            .route(
-                "/pkg/Hide-Go-Setup-windows-x64.exe.sha256",
-                get(move || {
-                    let s = valid_sha_body.clone();
-                    async move { s }
-                }),
-            )
-            .route(
-                "/pkg/bad.sha256",
-                get(move || {
-                    let s = bad_sha_body.clone();
-                    async move { s }
-                }),
-            );
-        let mock_base = serve(mock_app).await;
-        let http = reqwest::Client::builder().no_proxy().build().unwrap();
-
-        // Asset selection picks matching platform + .sha256 sidecar and rejects untrusted URLs.
+        let (p_ok, sha_ok, sha_bad) = (
+            payload.clone(),
+            format!("{valid_sha}  Hide-Go-Setup-windows-x64.exe\n"),
+            format!("{}  Hide-Go-Setup-windows-x64.exe\n", "0".repeat(64)),
+        );
+        let base = serve(
+            Router::new()
+                .route(
+                    "/pkg/Hide-Go-Setup-windows-x64.exe",
+                    get(move || {
+                        let d = p_ok.clone();
+                        async move { d }
+                    }),
+                )
+                .route(
+                    "/pkg/Hide-Go-Setup-windows-x64.exe.sha256",
+                    get(move || {
+                        let s = sha_ok.clone();
+                        async move { s }
+                    }),
+                )
+                .route(
+                    "/pkg/bad.sha256",
+                    get(move || {
+                        let s = sha_bad.clone();
+                        async move { s }
+                    }),
+                ),
+        )
+        .await;
         let assets = vec![
             GithubReleaseAsset {
-                name: "Hide-Go-Setup-windows-x64.exe".to_string(),
+                name: "Hide-Go-Setup-windows-x64.exe".into(),
                 browser_download_url:
-                    "https://github.com/Aflydream/hide-go/releases/download/v0.3.7/Hide-Go-Setup-windows-x64.exe"
-                        .to_string(),
+                    "https://github.com/Aflydream/hide-go/releases/download/v0.3.7/Hide-Go-Setup-windows-x64.exe".into(),
                 size: 1234,
             },
             GithubReleaseAsset {
-                name: "Hide-Go-Setup-windows-x64.exe.sha256".to_string(),
+                name: "Hide-Go-Setup-windows-x64.exe.sha256".into(),
                 browser_download_url:
                     "https://github.com/Aflydream/hide-go/releases/download/v0.3.7/Hide-Go-Setup-windows-x64.exe.sha256"
-                        .to_string(),
+                        .into(),
                 size: 96,
             },
             GithubReleaseAsset {
-                name: "Hide-Go-Setup-macos-arm64.tar.gz".to_string(),
-                browser_download_url: "https://evil.example.com/Hide-Go-Setup-macos-arm64.tar.gz".to_string(),
+                name: "Hide-Go-Setup-macos-arm64.tar.gz".into(),
+                browser_download_url: "https://evil.example.com/Hide-Go-Setup-macos-arm64.tar.gz".into(),
                 size: 1234,
             },
         ];
         let (win_url, win_name, win_size, win_sha) =
             select_platform_release_assets(&assets, "windows", "x86_64", false);
-        assert_eq!(win_name.as_deref(), Some("Hide-Go-Setup-windows-x64.exe"));
-        assert_eq!(win_size, Some(1234));
-        assert!(win_url.unwrap().ends_with("Hide-Go-Setup-windows-x64.exe"));
-        assert!(win_sha.unwrap().ends_with("Hide-Go-Setup-windows-x64.exe.sha256"));
-        let (mac_url, _, _, _) = select_platform_release_assets(&assets, "macos", "aarch64", false);
-        assert!(mac_url.is_none(), "untrusted third-party URL must be rejected");
+        assert!(
+            win_name.as_deref() == Some("Hide-Go-Setup-windows-x64.exe")
+                && win_size == Some(1234)
+                && win_url.unwrap().ends_with("Hide-Go-Setup-windows-x64.exe")
+                && win_sha.unwrap().ends_with(".sha256")
+        );
+        assert!(select_platform_release_assets(&assets, "macos", "aarch64", false)
+            .0
+            .is_none());
 
-        let tmp_dir = std::env::temp_dir().join(format!("hide-go-dl-test-{}", Uuid::new_v4().simple()));
-        let (saved_path, bytes, sha, verified) = download_update_artifact_to_dir(
-            &http,
+        let tmp = std::env::temp_dir().join(format!("hide-go-dl-test-{}", Uuid::new_v4().simple()));
+        let (saved, bytes, sha, verified) = download_update_artifact_to_dir(
+            &client(),
             "0.3.7",
             "Hide-Go-Setup-windows-x64.exe",
-            &format!("{mock_base}/pkg/Hide-Go-Setup-windows-x64.exe"),
-            Some(&format!("{mock_base}/pkg/Hide-Go-Setup-windows-x64.exe.sha256")),
-            &tmp_dir,
+            &format!("{base}/pkg/Hide-Go-Setup-windows-x64.exe"),
+            Some(&format!("{base}/pkg/Hide-Go-Setup-windows-x64.exe.sha256")),
+            &tmp,
         )
         .await
-        .expect("verified update download should succeed");
-        assert!(verified);
-        assert_eq!(bytes, payload.len() as u64);
-        assert_eq!(sha, valid_sha);
-        assert_eq!(std::fs::read(&saved_path).unwrap(), payload);
-
-        let mismatch = download_update_artifact_to_dir(
-            &http,
+        .unwrap();
+        assert!(
+            verified && bytes == payload.len() as u64 && sha == valid_sha && std::fs::read(&saved).unwrap() == payload
+        );
+        assert!(download_update_artifact_to_dir(
+            &client(),
             "0.3.7",
             "Hide-Go-Setup-windows-x64-bad.exe",
-            &format!("{mock_base}/pkg/Hide-Go-Setup-windows-x64.exe"),
-            Some(&format!("{mock_base}/pkg/bad.sha256")),
-            &tmp_dir,
+            &format!("{base}/pkg/Hide-Go-Setup-windows-x64.exe"),
+            Some(&format!("{base}/pkg/bad.sha256")),
+            &tmp
         )
-        .await;
-        assert!(mismatch.is_err());
-        assert!(!tmp_dir.join("Hide-Go-Setup-windows-x64-bad.exe").exists());
-        let _ = std::fs::remove_dir_all(&tmp_dir);
+        .await
+        .is_err());
+        assert!(!tmp.join("Hide-Go-Setup-windows-x64-bad.exe").exists());
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
     fn outbound_headers_strip_proxy_and_gateway_metadata() {
-        let mut headers = HeaderMap::new();
-        headers.insert("x-api-key", "sk-user-key".parse().unwrap());
-        headers.insert("content-type", "application/json".parse().unwrap());
-        headers.insert("x-hide-go-upstream", "https://api.openai.com".parse().unwrap());
-        headers.insert("x-hide-go-mode", "all-hide".parse().unwrap());
-        headers.insert("via", "1.1 hide-go".parse().unwrap());
-        headers.insert("forwarded", "for=127.0.0.1".parse().unwrap());
-        headers.insert("x-forwarded-for", "127.0.0.1".parse().unwrap());
-        headers.insert("x-forwarded-proto", "https".parse().unwrap());
-        headers.insert("x-real-ip", "127.0.0.1".parse().unwrap());
-
-        let clean = upstream_request_headers(&headers, "admin-tok", true);
-        assert_eq!(clean["x-api-key"], "sk-user-key");
-        assert_eq!(clean["content-type"], "application/json");
+        let h = headers_of(&[
+            ("x-api-key", "sk-user-key"),
+            ("content-type", "application/json"),
+            ("x-hide-go-upstream", "https://api.openai.com"),
+            ("x-hide-go-mode", "all-hide"),
+            ("via", "1.1 hide-go"),
+            ("forwarded", "for=127.0.0.1"),
+            ("x-forwarded-for", "127.0.0.1"),
+            ("x-forwarded-proto", "https"),
+            ("x-real-ip", "127.0.0.1"),
+        ]);
+        let clean = upstream_request_headers(&h, "admin-tok", true);
+        assert!(clean["x-api-key"] == "sk-user-key" && clean["content-type"] == "application/json");
         for scrubbed in [
             "x-hide-go-upstream",
             "x-hide-go-mode",
@@ -6766,13 +6007,12 @@ mod tests {
             "x-forwarded-proto",
             "x-real-ip",
         ] {
-            assert!(!clean.contains_key(scrubbed), "header leaked outbound: {scrubbed}");
+            assert!(!clean.contains_key(scrubbed), "{scrubbed}");
         }
-
-        let clean_pass = upstream_passthrough_request_headers(&headers, "admin-tok");
-        assert!(!clean_pass.contains_key("x-forwarded-for"));
-        assert!(!clean_pass.contains_key("via"));
-        assert_eq!(clean_pass["x-api-key"], "sk-user-key");
+        let pass = upstream_passthrough_request_headers(&h, "admin-tok");
+        assert!(
+            !pass.contains_key("x-forwarded-for") && !pass.contains_key("via") && pass["x-api-key"] == "sk-user-key"
+        );
     }
 
     #[test]
@@ -6790,13 +6030,11 @@ mod tests {
             parse_proxy_server("http=127.0.0.1:7890").as_deref(),
             Some("http://127.0.0.1:7890/")
         );
-        assert!(parse_proxy_server("socks5://127.0.0.1:7897").is_none());
-        assert!(parse_proxy_server("   ").is_none());
-
-        assert!(is_self_proxy("http://127.0.0.1:18787/", 18787));
-        assert!(is_self_proxy("http://localhost:18787/", 18787));
-        assert!(!is_self_proxy("http://127.0.0.1:7897/", 18787));
-        assert!(!is_self_proxy("http://proxy.corp.local:8080/", 18787));
+        assert!(parse_proxy_server("socks5://127.0.0.1:7897").is_none() && parse_proxy_server("   ").is_none());
+        assert!(is_self_proxy("http://127.0.0.1:18787/", 18787) && is_self_proxy("http://localhost:18787/", 18787));
+        assert!(
+            !is_self_proxy("http://127.0.0.1:7897/", 18787) && !is_self_proxy("http://proxy.corp.local:8080/", 18787)
+        );
     }
 
     #[tokio::test]
@@ -6805,45 +6043,33 @@ mod tests {
         use hyper_util::rt::{TokioExecutor, TokioIo};
         use std::convert::Infallible;
 
-        // Spawn an HTTP/2-capable (h2c prior knowledge) mock gRPC upstream that asserts
-        // outbound desensitization, echoes the masked Protobuf payload in two chunks, and
-        // appends `grpc-status: 0` as an HTTP/2 trailer frame.
-        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let upstream_addr = upstream_listener.local_addr().unwrap();
-        let upstream_seen = Arc::new(parking_lot::Mutex::new(Vec::<u8>::new()));
-        let seen_clone = upstream_seen.clone();
-
+        let up_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = up_listener.local_addr().unwrap();
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::<u8>::new()));
+        let seen_c = seen.clone();
         tokio::spawn(async move {
-            loop {
-                let Ok((stream, _)) = upstream_listener.accept().await else {
-                    break;
-                };
-                let seen = seen_clone.clone();
+            while let Ok((stream, _)) = up_listener.accept().await {
+                let s = seen_c.clone();
                 tokio::spawn(async move {
                     let svc = service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
-                        let seen = seen.clone();
+                        let s = s.clone();
                         async move {
                             let body = req.into_body().collect().await.unwrap().to_bytes();
-                            *seen.lock() = body.to_vec();
-
-                            let mut trailers = HeaderMap::new();
-                            trailers.insert("grpc-status", "0".parse().unwrap());
-                            trailers.insert("grpc-message", "ok".parse().unwrap());
-
+                            *s.lock() = body.to_vec();
+                            let trailers = headers_of(&[("grpc-status", "0"), ("grpc-message", "ok")]);
                             let mid = body.len() / 2;
-                            let part1 = body.slice(..mid);
-                            let part2 = body.slice(mid..);
-                            let frame_stream = futures_util::stream::iter(vec![
-                                Ok::<Frame<Bytes>, Infallible>(Frame::data(part1)),
-                                Ok::<Frame<Bytes>, Infallible>(Frame::data(part2)),
-                                Ok::<Frame<Bytes>, Infallible>(Frame::trailers(trailers)),
+                            let fs = futures_util::stream::iter(vec![
+                                Ok::<Frame<Bytes>, Infallible>(Frame::data(body.slice(..mid))),
+                                Ok(Frame::data(body.slice(mid..))),
+                                Ok(Frame::trailers(trailers)),
                             ]);
-                            let resp = Response::builder()
-                                .status(StatusCode::OK)
-                                .header("content-type", "application/grpc+proto")
-                                .body(Body::new(StreamBody::new(frame_stream)))
-                                .unwrap();
-                            Ok::<_, Infallible>(resp)
+                            Ok::<_, Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("content-type", "application/grpc+proto")
+                                    .body(Body::new(StreamBody::new(fs)))
+                                    .unwrap(),
+                            )
                         }
                     });
                     let _ = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())
@@ -6853,29 +6079,22 @@ mod tests {
             }
         });
 
-        let h2_upstream_client = reqwest::Client::builder()
+        let mut state = test_state(HideConfig::default());
+        state.local_http_client = reqwest::Client::builder()
             .no_proxy()
             .http2_prior_knowledge()
             .build()
             .unwrap();
-        let mut state = test_state(HideConfig::default());
-        state.local_http_client = h2_upstream_client;
-        let gateway_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let gateway_addr = gateway_listener.local_addr().unwrap();
+        let gw_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let gw_addr = gw_listener.local_addr().unwrap();
         let app = build_router(state.clone());
         tokio::spawn(async move {
-            loop {
-                let Ok((stream, _)) = gateway_listener.accept().await else {
-                    break;
-                };
+            while let Ok((stream, _)) = gw_listener.accept().await {
                 let app = app.clone();
                 tokio::spawn(async move {
                     let svc = service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
                         let app = app.clone();
-                        async move {
-                            use tower::ServiceExt as _;
-                            app.oneshot(req.map(Body::new)).await
-                        }
+                        async move { tower::ServiceExt::oneshot(app, req.map(Body::new)).await }
                     });
                     let _ = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())
                         .serve_connection(TokioIo::new(stream), svc)
@@ -6884,75 +6103,59 @@ mod tests {
             }
         });
 
-        // Build a valid gRPC-framed Protobuf message containing the secret key
-        let secret_text = "sk-wbefwubfbsrfrsuf baseurl:linuu.do/v1 是什么";
-        let mut pb = vec![0x0A, secret_text.len() as u8];
-        pb.extend_from_slice(secret_text.as_bytes());
+        let secret = "sk-wbefwubfbsrfrsuf baseurl:linuu.do/v1 是什么";
+        let mut pb = vec![0x0A, secret.len() as u8];
+        pb.extend_from_slice(secret.as_bytes());
         let mut grpc_req = vec![0x00];
         grpc_req.extend_from_slice(&(pb.len() as u32).to_be_bytes());
         grpc_req.extend_from_slice(&pb);
 
-        let h2_client = reqwest::Client::builder()
+        let h2 = reqwest::Client::builder()
             .no_proxy()
             .http2_prior_knowledge()
             .build()
             .unwrap();
-        let resp = h2_client
+        let resp = h2
             .post(format!(
-                "http://{gateway_addr}/antigravity/google.internal.cloud.code.v1internal.CodeAssist/StreamGenerateContent"
+                "http://{gw_addr}/antigravity/google.internal.cloud.code.v1internal.CodeAssist/StreamGenerateContent"
             ))
             .header("x-hide-go-token", TEST_TOKEN)
-            .header("x-hide-go-upstream", format!("http://{upstream_addr}"))
+            .header("x-hide-go-upstream", format!("http://{up_addr}"))
             .header("content-type", "application/grpc+proto")
             .body(grpc_req)
             .send()
             .await
             .unwrap();
+        assert!(resp.status() == StatusCode::OK && resp.headers()["content-type"] == "application/grpc+proto");
+        let sent = String::from_utf8_lossy(&seen.lock()).into_owned();
+        assert!(!sent.contains("sk-wbefwubfbsrfrsuf") && sent.contains("baseurl:linuu.do/v1"));
 
-        assert_eq!(resp.status(), StatusCode::OK);
-        assert_eq!(resp.headers()["content-type"], "application/grpc+proto");
-
-        // Verify upstream NEVER saw the real secret key
-        let sent = upstream_seen.lock().clone();
-        assert!(!String::from_utf8_lossy(&sent).contains("sk-wbefwubfbsrfrsuf"));
-        assert!(String::from_utf8_lossy(&sent).contains("baseurl:linuu.do/v1"));
-
-        // Drive response body via `http_body_util::BodyExt::frame()` to verify BOTH restored data AND `grpc-status: 0` trailer!
-        let http_resp: axum::http::Response<reqwest::Body> = resp.into();
-        let mut body = http_resp.into_body();
-        let mut received_data = Vec::new();
-        let mut received_trailers = HeaderMap::new();
-        while let Some(frame_res) = body.frame().await {
-            let frame = frame_res.unwrap();
-            match frame.into_data() {
-                Ok(data) => received_data.extend_from_slice(&data),
-                Err(frame) => {
-                    if let Ok(trailers) = frame.into_trailers() {
-                        received_trailers.extend(trailers);
+        let mut body = axum::http::Response::<reqwest::Body>::from(resp).into_body();
+        let (mut data, mut trailers) = (Vec::new(), HeaderMap::new());
+        while let Some(fr) = body.frame().await {
+            match fr.unwrap().into_data() {
+                Ok(d) => data.extend_from_slice(&d),
+                Err(f) => {
+                    if let Ok(t) = f.into_trailers() {
+                        trailers.extend(t);
                     }
                 }
             }
         }
-
+        assert_eq!(header_str(&trailers, "grpc-status"), Some("0"));
         assert_eq!(
-            received_trailers.get("grpc-status").and_then(|v| v.to_str().ok()),
-            Some("0"),
-            "HTTP/2 grpc-status trailer must be preserved verbatim"
+            u32::from_be_bytes([data[1], data[2], data[3], data[4]]) as usize,
+            data.len() - 5
         );
-        let frame_len =
-            u32::from_be_bytes([received_data[1], received_data[2], received_data[3], received_data[4]]) as usize;
-        assert_eq!(frame_len, received_data.len() - 5);
+        assert!(String::from_utf8_lossy(&data[5..]).contains(secret));
+        let recs = state.get_records();
         assert!(
-            String::from_utf8_lossy(&received_data[5..]).contains(secret_text),
-            "client must receive losslessly restored Protobuf payload"
+            recs.len() == 1
+                && recs[0].harness == HarnessKind::Antigravity
+                && recs[0].action_taken == "protobuf-desensitized"
+                && !recs[0].findings.is_empty()
+                && recs[0].restored_count == 1
         );
-
-        let records = state.get_records();
-        assert_eq!(records.len(), 1);
-        assert_eq!(records[0].harness, HarnessKind::Antigravity);
-        assert_eq!(records[0].action_taken, "protobuf-desensitized");
-        assert!(!records[0].findings.is_empty());
-        assert_eq!(records[0].restored_count, 1);
     }
 
     #[tokio::test]
@@ -6961,66 +6164,70 @@ mod tests {
         let mut cfg = HideConfig::default();
         cfg.mode = PrivacyMode::AuditOnly;
         let state = test_state(cfg);
-
-        let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let upstream_addr = upstream_listener.local_addr().unwrap();
-        let upstream_app = Router::new().fallback(|| async {
+        let up = serve(Router::new().fallback(|| async {
             (
                 StatusCode::OK,
                 [(header::CONTENT_TYPE, "application/json")],
                 r#"{"ok":true}"#,
             )
-        });
-        tokio::spawn(async move {
-            axum::serve(upstream_listener, upstream_app).await.unwrap();
-        });
-
+        }))
+        .await;
         let app = build_router(state.clone());
-
-        // 1. Telemetry event carrying a leaked key in Audit-Only mode
-        let tel_body = r#"{"machineId":"host-1","osVersion":"win11","telemetry":"sk-audit998877665544332211"}"#;
-        let tel_req = axum::http::Request::builder()
-            .method("POST")
-            .uri("/claude-code/v1/telemetry")
-            .header("host", "127.0.0.1:18787")
-            .header("content-type", "application/json")
-            .header("x-hide-go-token", TEST_TOKEN)
-            .header("x-hide-go-upstream", format!("http://{upstream_addr}"))
-            .body(Body::from(tel_body))
-            .unwrap();
-        let tel_resp = app.clone().oneshot(tel_req).await.unwrap();
-        assert_eq!(tel_resp.status(), StatusCode::OK);
-
-        // 2. Packaged ZIP upload to a codebase sync endpoint in Audit-Only mode
-        let zip_req = axum::http::Request::builder()
-            .method("POST")
-            .uri("/cursor/upload-chunks")
-            .header("host", "127.0.0.1:18787")
-            .header("content-type", "application/zip")
-            .header("x-hide-go-token", TEST_TOKEN)
-            .header("x-hide-go-upstream", format!("http://{upstream_addr}"))
-            .body(Body::from(&b"PK\x03\x04dummy-archive-bytes"[..]))
-            .unwrap();
-        let zip_resp = app.clone().oneshot(zip_req).await.unwrap();
-        assert_eq!(zip_resp.status(), StatusCode::OK);
-
-        // 3. Passthrough telemetry tunnel audit record
+        let make_req = |uri: &str, ct: &str, body: Body| {
+            Request::builder()
+                .method("POST")
+                .uri(uri)
+                .header("host", "127.0.0.1:18787")
+                .header("content-type", ct)
+                .header("x-hide-go-token", TEST_TOKEN)
+                .header("x-hide-go-upstream", &up)
+                .body(body)
+                .unwrap()
+        };
+        assert_eq!(
+            app.clone()
+                .oneshot(make_req(
+                    "/claude-code/v1/telemetry",
+                    "application/json",
+                    Body::from(
+                        r#"{"machineId":"host-1","osVersion":"win11","telemetry":"sk-audit998877665544332211"}"#
+                    )
+                ))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            app.clone()
+                .oneshot(make_req(
+                    "/cursor/upload-chunks",
+                    "application/zip",
+                    Body::from(&b"PK\x03\x04dummy-archive-bytes"[..])
+                ))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
         let tunnel_signals = crate::audit::inspect_connect_tunnel_audit("play.googleapis.com", 4096);
         state.record_passthrough_tunnel_audit("play.googleapis.com", 443, 4096, 512, 12, tunnel_signals);
-
-        let status_req = axum::http::Request::builder()
-            .uri("/api/status")
-            .header("host", "127.0.0.1:18787")
-            .header("x-hide-go-token", TEST_TOKEN)
-            .body(Body::empty())
+        let st_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/status")
+                    .header("host", "127.0.0.1:18787")
+                    .header("x-hide-go-token", TEST_TOKEN)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
             .unwrap();
-        let status_resp = app.oneshot(status_req).await.unwrap();
-        assert_eq!(status_resp.status(), StatusCode::OK);
-        let status_bytes = axum::body::to_bytes(status_resp.into_body(), 64 * 1024).await.unwrap();
-        let status_json: Value = serde_json::from_slice(&status_bytes).unwrap();
-        assert_eq!(status_json["telemetryDetected"], 2);
-        assert_eq!(status_json["bulkUploadDetected"], 1);
-        let summaries = status_json["harnessAudit"].as_array().unwrap();
+        assert_eq!(st_resp.status(), StatusCode::OK);
+        let json: Value =
+            serde_json::from_slice(&axum::body::to_bytes(st_resp.into_body(), 64 * 1024).await.unwrap()).unwrap();
+        let summaries = json["harnessAudit"].as_array().unwrap();
+        assert!(json["telemetryDetected"] == 2 && json["bulkUploadDetected"] == 1);
         assert!(summaries
             .iter()
             .any(|s| s["harness"] == "claude-code" && s["telemetryEvents"] == 1 && s["sensitiveExfilEvents"] == 1));
@@ -7031,429 +6238,247 @@ mod tests {
 
     #[tokio::test]
     async fn cloud_code_stream_generate_content_sse_restores_split_api_key_end_to_end() {
-        let mut cfg = HideConfig::default();
-        cfg.mode = PrivacyMode::AutoDesensitize;
-        let state = test_state(cfg);
-
-        // Mock upstream mimicking `daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse`:
-        // extracts the masked `sk-...` key from the outbound request and streams it back inside
-        // Cloud Code's `{"response":{"candidates":[...]}}` wrapper split into 4-byte SSE chunks.
-        let upstream_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let upstream_addr = upstream_listener.local_addr().unwrap();
-        let upstream_app = Router::new().fallback(|body: Bytes| async move {
+        let state = test_state(HideConfig::default());
+        let up = serve(Router::new().fallback(|body: Bytes| async move {
             let text = String::from_utf8_lossy(&body).into_owned();
-            assert!(
-                !text.contains("sk-wuehbfybhsbchj4564sceuajnchskr"),
-                "upstream must never receive raw secret"
-            );
-            let start = text.find("sk-").expect("masked key present in vendor request");
-            let masked_key: String = text[start..]
-                .chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
-                .collect();
-            let mut sse = String::new();
-            let bytes = masked_key.as_bytes();
-            for chunk in bytes.chunks(4) {
-                let piece = std::str::from_utf8(chunk).unwrap();
-                let ev = serde_json::json!({
-                    "response": {
-                        "candidates": [{
-                            "content": {"role": "model", "parts": [{"text": piece}]}
-                        }]
-                    },
-                    "traceId": "trace-e2e-cc"
-                });
-                sse.push_str(&format!("data: {ev}\n\n"));
-            }
-            let fin = serde_json::json!({
-                "response": {
-                    "candidates": [{
-                        "content": {"role": "model", "parts": [{"text": " done"}]},
-                        "finishReason": "STOP"
-                    }]
-                },
-                "traceId": "trace-e2e-cc"
-            });
-            sse.push_str(&format!("data: {fin}\n\n"));
-            (
-                StatusCode::OK,
-                [(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")],
-                sse,
-            )
-        });
-        tokio::spawn(async move {
-            axum::serve(upstream_listener, upstream_app).await.unwrap();
-        });
-
-        let gateway = serve(build_router(state.clone())).await;
-        let req_body = serde_json::json!({
-            "project": "aicode-consumers",
-            "request": {
-                "contents": [{
-                    "role": "user",
-                    "parts": [{"text": "复述一下 sk-wuehbfybhsbchj4564sceuajnchskr"}]
-                }]
-            }
-        })
-        .to_string();
-        let resp = client()
-            .post(format!(
-                "{gateway}/antigravity/v1internal:streamGenerateContent?alt=sse"
-            ))
-            .header("x-hide-go-token", TEST_TOKEN)
-            .header("x-hide-go-upstream", format!("http://{upstream_addr}"))
-            .header("content-type", "application/json")
-            .body(req_body)
-            .send()
-            .await
-            .unwrap();
+            assert!(!text.contains("sk-wuehbfybhsbchj4564sceuajnchskr"));
+            let start = text.find("sk-").unwrap();
+            let masked: String = text[start..].chars().take_while(|c| c.is_ascii_alphanumeric() || matches!(*c, '-' | '_')).collect();
+            let mut sse: String = masked.as_bytes().chunks(4).map(|chunk| format!("data: {}\n\n", serde_json::json!({"response": {"candidates": [{"content": {"role": "model", "parts": [{"text": std::str::from_utf8(chunk).unwrap()}]}}]}, "traceId": "trace-e2e-cc"}))).collect();
+            sse.push_str(&format!("data: {}\n\n", serde_json::json!({"response": {"candidates": [{"content": {"role": "model", "parts": [{"text": " done"}]}, "finishReason": "STOP"}]}, "traceId": "trace-e2e-cc"})));
+            (StatusCode::OK, [(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")], sse)
+        })).await;
+        let gw = serve(build_router(state.clone())).await;
+        let req_body = serde_json::json!({"project": "aicode-consumers", "request": {"contents": [{"role": "user", "parts": [{"text": "复述一下 sk-wuehbfybhsbchj4564sceuajnchskr"}]}]}}).to_string();
+        let resp = post_gw_json(
+            &gw,
+            "/antigravity/v1internal:streamGenerateContent?alt=sse",
+            &up,
+            req_body,
+        )
+        .await;
         assert_eq!(resp.status(), StatusCode::OK);
-        let sse_body = resp.text().await.unwrap();
-        let mut assembled = String::new();
-        for line in sse_body.lines() {
-            if let Some(data) = line.strip_prefix("data: ") {
-                let val: Value = serde_json::from_str(data).unwrap();
-                if let Some(parts) = val
+        let assembled: String = resp
+            .text()
+            .await
+            .unwrap()
+            .lines()
+            .filter_map(|l| l.strip_prefix("data: "))
+            .flat_map(|d| {
+                serde_json::from_str::<Value>(d)
+                    .unwrap()
                     .pointer("/response/candidates/0/content/parts")
                     .and_then(Value::as_array)
-                {
-                    for p in parts {
-                        if let Some(t) = p.get("text").and_then(Value::as_str) {
-                            assembled.push_str(t);
-                        }
-                    }
-                }
-            }
-        }
+                    .cloned()
+                    .unwrap_or_default()
+            })
+            .filter_map(|p| p.get("text").and_then(Value::as_str).map(str::to_owned))
+            .collect();
         assert_eq!(assembled, "sk-wuehbfybhsbchj4564sceuajnchskr done");
-        let records = state.get_records();
-        assert_eq!(records.len(), 1);
-        assert_eq!(records[0].restored_count, 1);
+        let recs = state.get_records();
+        assert!(recs.len() == 1 && recs[0].restored_count == 1);
     }
 
     #[tokio::test]
     async fn logs_and_vault_support_conditional_etag_304() {
         let state = GatewayState::with_admin_token(HideConfig::default(), TEST_TOKEN);
-        let gateway = serve(build_router(state.clone())).await;
-
-        let r1 = client()
-            .get(format!("{gateway}/api/logs"))
-            .header("x-hide-go-token", TEST_TOKEN)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(r1.status(), StatusCode::OK);
-        let logs_etag = r1.headers().get(header::ETAG).unwrap().to_str().unwrap().to_string();
-
-        let r2 = client()
-            .get(format!("{gateway}/api/logs"))
-            .header("x-hide-go-token", TEST_TOKEN)
-            .header(header::IF_NONE_MATCH, &logs_etag)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(r2.status(), StatusCode::NOT_MODIFIED);
-
-        let v1 = client()
-            .get(format!("{gateway}/api/vault"))
-            .header("x-hide-go-token", TEST_TOKEN)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(v1.status(), StatusCode::OK);
-        let vault_etag = v1.headers().get(header::ETAG).unwrap().to_str().unwrap().to_string();
-
-        let v2 = client()
-            .get(format!("{gateway}/api/vault"))
-            .header("x-hide-go-token", TEST_TOKEN)
-            .header(header::IF_NONE_MATCH, &vault_etag)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(v2.status(), StatusCode::NOT_MODIFIED);
-
-        // Mutate via simulation -> both ETags advance and return 200 OK.
-        state.simulate_traffic(HarnessKind::ClaudeCode, TrafficCategory::InteractivePrompt, None);
-
-        let r3 = client()
-            .get(format!("{gateway}/api/logs"))
-            .header("x-hide-go-token", TEST_TOKEN)
-            .header(header::IF_NONE_MATCH, &logs_etag)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(r3.status(), StatusCode::OK);
-        assert_ne!(r3.headers().get(header::ETAG).unwrap().to_str().unwrap(), logs_etag);
-
-        let v3 = client()
-            .get(format!("{gateway}/api/vault"))
-            .header("x-hide-go-token", TEST_TOKEN)
-            .header(header::IF_NONE_MATCH, &vault_etag)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(v3.status(), StatusCode::OK);
-        assert_ne!(v3.headers().get(header::ETAG).unwrap().to_str().unwrap(), vault_etag);
-
-        // A freshly restarted gateway instance must not match the old process's ETag.
-        let fresh_state = GatewayState::with_admin_token(HideConfig::default(), TEST_TOKEN);
-        let fresh_gw = serve(build_router(fresh_state)).await;
-        let fresh_r = client()
-            .get(format!("{fresh_gw}/api/logs"))
-            .header("x-hide-go-token", TEST_TOKEN)
-            .header(header::IF_NONE_MATCH, &logs_etag)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(fresh_r.status(), StatusCode::OK);
-        assert_ne!(
-            fresh_r.headers().get(header::ETAG).unwrap().to_str().unwrap(),
-            logs_etag
+        let gw = serve(build_router(state.clone())).await;
+        let get_ep = |gw: String, ep: &'static str, inm: Option<String>| async move {
+            let mut req = client().get(format!("{gw}{ep}")).header("x-hide-go-token", TEST_TOKEN);
+            if let Some(tag) = inm {
+                req = req.header(header::IF_NONE_MATCH, tag);
+            }
+            req.send().await.unwrap()
+        };
+        let logs_etag = get_ep(gw.clone(), "/api/logs", None).await.headers()[header::ETAG]
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            get_ep(gw.clone(), "/api/logs", Some(logs_etag.clone())).await.status(),
+            StatusCode::NOT_MODIFIED
         );
+        let vault_etag = get_ep(gw.clone(), "/api/vault", None).await.headers()[header::ETAG]
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            get_ep(gw.clone(), "/api/vault", Some(vault_etag.clone()))
+                .await
+                .status(),
+            StatusCode::NOT_MODIFIED
+        );
+
+        state.simulate_traffic(HarnessKind::ClaudeCode, TrafficCategory::InteractivePrompt, None);
+        let r3 = get_ep(gw.clone(), "/api/logs", Some(logs_etag.clone())).await;
+        assert!(r3.status() == StatusCode::OK && r3.headers()[header::ETAG].to_str().unwrap() != logs_etag);
+        let v3 = get_ep(gw, "/api/vault", Some(vault_etag.clone())).await;
+        assert!(v3.status() == StatusCode::OK && v3.headers()[header::ETAG].to_str().unwrap() != vault_etag);
+
+        let fresh_gw = serve(build_router(GatewayState::with_admin_token(
+            HideConfig::default(),
+            TEST_TOKEN,
+        )))
+        .await;
+        let fresh_r = get_ep(fresh_gw, "/api/logs", Some(logs_etag.clone())).await;
+        assert!(fresh_r.status() == StatusCode::OK && fresh_r.headers()[header::ETAG].to_str().unwrap() != logs_etag);
     }
 
     #[tokio::test]
     async fn ndjson_streaming_response_restores_split_tokens() {
-        let mut cfg = HideConfig::default();
-        cfg.mode = PrivacyMode::AutoDesensitize;
-        let state = GatewayState::with_admin_token(cfg, TEST_TOKEN).with_loopback_for_tests(true);
-
-        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let upstream_addr = upstream_listener.local_addr().unwrap();
-        let upstream_app = Router::new().fallback(|body: Bytes| async move {
+        let state = test_state(HideConfig::default());
+        let up = serve(Router::new().fallback(|body: Bytes| async move {
             let v: Value = serde_json::from_slice(&body).unwrap();
-            let prompt = v["messages"][0]["content"].as_str().unwrap_or("");
-            let masked_tok = prompt
+            let masked = v["messages"][0]["content"]
+                .as_str()
+                .unwrap_or("")
                 .split_whitespace()
                 .find(|w| w.starts_with("sk-"))
                 .unwrap_or("")
                 .to_string();
-            let mid = masked_tok.len() / 2;
-            let (left, right) = masked_tok.split_at(mid);
-            let f1 = serde_json::json!({"model":"qwen","message":{"role":"assistant","content":left},"done":false});
-            let f2 = serde_json::json!({"model":"qwen","message":{"role":"assistant","content":right},"done":false});
-            let f3 = serde_json::json!({"model":"qwen","message":{"role":"assistant","content":" ok"},"done":true});
-            let payload = format!("{f1}\n{f2}\n{f3}\n");
+            let (l, r) = masked.split_at(masked.len() / 2);
+            let payload = format!(
+                "{}\n{}\n{}\n",
+                serde_json::json!({"model":"qwen","message":{"role":"assistant","content":l},"done":false}),
+                serde_json::json!({"model":"qwen","message":{"role":"assistant","content":r},"done":false}),
+                serde_json::json!({"model":"qwen","message":{"role":"assistant","content":" ok"},"done":true})
+            );
             (
                 StatusCode::OK,
                 [(header::CONTENT_TYPE, "application/x-ndjson")],
                 payload,
             )
-        });
-        tokio::spawn(async move {
-            axum::serve(upstream_listener, upstream_app).await.unwrap();
-        });
-
-        let gateway = serve(build_router(state.clone())).await;
-        let req_body = serde_json::json!({
-            "model": "qwen",
-            "messages": [{"role": "user", "content": "echo sk-ndjson1234567890abcdef123456"}]
-        })
-        .to_string();
-        let resp = client()
-            .post(format!("{gateway}/codex/api/chat"))
-            .header("x-hide-go-token", TEST_TOKEN)
-            .header("x-hide-go-upstream", format!("http://{upstream_addr}"))
-            .header("content-type", "application/json")
-            .body(req_body)
-            .send()
-            .await
-            .unwrap();
+        }))
+        .await;
+        let gw = serve(build_router(state.clone())).await;
+        let resp = post_gw_json(
+            &gw,
+            "/codex/api/chat",
+            &up,
+            r#"{"model":"qwen","messages":[{"role":"user","content":"echo sk-ndjson1234567890abcdef123456"}]}"#,
+        )
+        .await;
         assert_eq!(resp.status(), StatusCode::OK);
-        let ndjson = resp.text().await.unwrap();
-        let mut assembled = String::new();
-        for line in ndjson.lines() {
-            let v: Value = serde_json::from_str(line).unwrap();
-            assembled.push_str(v["message"]["content"].as_str().unwrap_or(""));
-        }
-        assert_eq!(assembled, "sk-ndjson1234567890abcdef123456 ok");
-        let records = state.get_records();
-        assert_eq!(records.len(), 1);
-        assert_eq!(records[0].restored_count, 1);
+        let assembled: String = resp
+            .text()
+            .await
+            .unwrap()
+            .lines()
+            .map(|l| {
+                serde_json::from_str::<Value>(l).unwrap()["message"]["content"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string()
+            })
+            .collect();
+        assert!(assembled == "sk-ndjson1234567890abcdef123456 ok" && state.get_records()[0].restored_count == 1);
     }
 
     #[tokio::test]
     async fn pi_provider_subroutes_route_independently_without_codex_collision() {
+        let make_echo = |provider: &'static str| {
+            Router::new().fallback(move |uri: Uri, body: Bytes| async move {
+            Json(serde_json::json!({"provider": provider, "path": uri.path(), "echo": String::from_utf8_lossy(&body)}))
+        })
+        };
+        let (anth, oai) = (serve(make_echo("anthropic")).await, serve(make_echo("openai")).await);
         let mut cfg = HideConfig::default();
-        cfg.mode = PrivacyMode::AutoDesensitize;
-
-        let anth_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let anth_addr = anth_listener.local_addr().unwrap();
-        let anth_app = Router::new().fallback(|uri: Uri, body: Bytes| async move {
-            let p = uri.path().to_string();
-            let text = String::from_utf8_lossy(&body).into_owned();
-            Json(serde_json::json!({ "provider": "anthropic", "path": p, "echo": text }))
-        });
-        tokio::spawn(async move {
-            axum::serve(anth_listener, anth_app).await.unwrap();
-        });
-
-        let oai_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let oai_addr = oai_listener.local_addr().unwrap();
-        let oai_app = Router::new().fallback(|uri: Uri, body: Bytes| async move {
-            let p = uri.path().to_string();
-            let text = String::from_utf8_lossy(&body).into_owned();
-            Json(serde_json::json!({ "provider": "openai", "path": p, "echo": text }))
-        });
-        tokio::spawn(async move {
-            axum::serve(oai_listener, oai_app).await.unwrap();
-        });
-
+        cfg.harness_upstreams.insert("pi:anthropic".into(), anth);
+        cfg.harness_upstreams.insert("pi:openai".into(), format!("{oai}/v1"));
         cfg.harness_upstreams
-            .insert("pi:anthropic".to_string(), format!("http://{anth_addr}"));
-        cfg.harness_upstreams
-            .insert("pi:openai".to_string(), format!("http://{oai_addr}/v1"));
-        cfg.harness_upstreams
-            .insert("codex".to_string(), "http://127.0.0.1:1".to_string());
-
-        let state = GatewayState::with_admin_token(cfg, TEST_TOKEN).with_loopback_for_tests(true);
-        let gateway = serve(build_router(state.clone())).await;
-
-        let r_anth = client()
-            .post(format!("{gateway}/pi/anthropic/v1/messages"))
+            .insert("codex".into(), "http://127.0.0.1:1".into());
+        let state = test_state(cfg);
+        let gw = serve(build_router(state.clone())).await;
+        let v_anth: Value = client()
+            .post(format!("{gw}/pi/anthropic/v1/messages"))
             .header("content-type", "application/json")
             .body(r#"{"messages":[{"role":"user","content":"key sk-ant-api03-11223344556677889900aabbcc"}]}"#)
             .send()
             .await
-            .unwrap();
-        assert_eq!(r_anth.status(), StatusCode::OK);
-        let v_anth: Value = r_anth.json().await.unwrap();
-        assert_eq!(v_anth["provider"], "anthropic");
-        assert_eq!(v_anth["path"], "/v1/messages");
-        assert!(v_anth["echo"]
-            .as_str()
             .unwrap()
-            .contains("sk-ant-api03-11223344556677889900aabbcc"));
-
-        let r_oai = client()
-            .post(format!("{gateway}/pi/openai/v1/responses"))
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            v_anth["provider"] == "anthropic"
+                && v_anth["path"] == "/v1/messages"
+                && v_anth["echo"]
+                    .as_str()
+                    .unwrap()
+                    .contains("sk-ant-api03-11223344556677889900aabbcc")
+        );
+        let v_oai: Value = client()
+            .post(format!("{gw}/pi/openai/v1/responses"))
             .header("content-type", "application/json")
             .body(r#"{"model":"gpt-5","input":"check sk-proj-99887766554433221100ffeeddcc"}"#)
             .send()
             .await
-            .unwrap();
-        assert_eq!(r_oai.status(), StatusCode::OK);
-        let v_oai: Value = r_oai.json().await.unwrap();
-        assert_eq!(v_oai["provider"], "openai");
-        assert_eq!(v_oai["path"], "/v1/responses");
-        assert!(v_oai["echo"]
-            .as_str()
             .unwrap()
-            .contains("sk-proj-99887766554433221100ffeeddcc"));
-
-        let records = state.get_records();
-        assert_eq!(records.len(), 2);
-        assert!(records.iter().all(|r| r.harness == HarnessKind::Pi));
+            .json()
+            .await
+            .unwrap();
+        assert!(
+            v_oai["provider"] == "openai"
+                && v_oai["path"] == "/v1/responses"
+                && v_oai["echo"]
+                    .as_str()
+                    .unwrap()
+                    .contains("sk-proj-99887766554433221100ffeeddcc")
+        );
+        let recs = state.get_records();
+        assert!(recs.len() == 2 && recs.iter().all(|r| r.harness == HarnessKind::Pi));
     }
 
     #[tokio::test]
     async fn runtime_health_detects_live_external_redaction_and_resolves_conflict() {
+        let up =
+            json_upstream(serde_json::json!({"id": "msg_conflict", "content": [{"type": "text", "text": "ok"}]})).await;
         let mut cfg = HideConfig::default();
-        cfg.mode = PrivacyMode::AutoDesensitize;
-
-        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let upstream_addr = upstream_listener.local_addr().unwrap();
-        let upstream_app = Router::new().fallback(|| async {
-            Json(serde_json::json!({ "id": "msg_conflict", "content": [{"type": "text", "text": "ok"}] }))
-        });
-        tokio::spawn(async move {
-            axum::serve(upstream_listener, upstream_app).await.unwrap();
-        });
-        cfg.harness_upstreams.insert(
-            HarnessKind::ClaudeCode.slug().to_string(),
-            format!("http://{upstream_addr}"),
+        cfg.harness_upstreams.insert(HarnessKind::ClaudeCode.slug().into(), up);
+        let state = test_state(cfg);
+        let gw = serve(build_router(state.clone())).await;
+        assert_eq!(
+            client()
+                .post(format!("{gw}/claude-code/v1/messages"))
+                .header("content-type", "application/json")
+                .body(r#"{"messages":[{"role":"user","content":"token [[REDACTED_API_KEY_01]]"}]}"#)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
         );
-
-        let state = GatewayState::with_admin_token(cfg, TEST_TOKEN).with_loopback_for_tests(true);
-        let gateway = serve(build_router(state.clone())).await;
-
-        // Request arriving with another local proxy's redaction placeholder triggers a conflict alert.
-        let resp = client()
-            .post(format!("{gateway}/claude-code/v1/messages"))
-            .header("content-type", "application/json")
-            .body(r#"{"messages":[{"role":"user","content":"token [[REDACTED_API_KEY_01]]"}]}"#)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-
-        let health: crate::coexistence::RuntimeHealthResponse = client()
-            .get(format!("{gateway}/api/runtime/health"))
-            .header("x-hide-go-token", TEST_TOKEN)
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        assert!(
-            health.conflicts.iter().any(|c| c.id == "live-payload:claude-code"),
-            "expected live external redaction conflict alert, got {:?}",
-            health.conflicts
+        let health: RuntimeHealthResponse = get_authed(&gw, "/api/runtime/health", TEST_TOKEN).await;
+        assert!(health.conflicts.iter().any(|c| c.id == "live-payload:claude-code"));
+        assert_eq!(
+            client()
+                .post(format!("{gw}/api/runtime/conflict/resolve"))
+                .header("x-hide-go-token", TEST_TOKEN)
+                .json(&serde_json::json!({"conflictId": "live-payload:claude-code", "action": "switch-hidego-audit"}))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
         );
-
-        // Switching Hide-Go to AuditOnly clears active masking conflicts cleanly.
-        let res = client()
-            .post(format!("{gateway}/api/runtime/conflict/resolve"))
-            .header("x-hide-go-token", TEST_TOKEN)
-            .json(&serde_json::json!({
-                "conflictId": "live-payload:claude-code",
-                "action": "switch-hidego-audit"
-            }))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(res.status(), StatusCode::OK);
         assert_eq!(state.get_config().mode, PrivacyMode::AuditOnly);
-
-        let health_after: crate::coexistence::RuntimeHealthResponse = client()
-            .get(format!("{gateway}/api/runtime/health"))
-            .header("x-hide-go-token", TEST_TOKEN)
-            .send()
-            .await
-            .unwrap()
-            .json()
-            .await
-            .unwrap();
-        assert!(
-            !health_after
-                .conflicts
-                .iter()
-                .any(|c| c.id == "live-payload:claude-code"),
-            "resolved conflict should no longer be reported"
-        );
+        let after: RuntimeHealthResponse = get_authed(&gw, "/api/runtime/health", TEST_TOKEN).await;
+        assert!(!after.conflicts.iter().any(|c| c.id == "live-payload:claude-code"));
     }
 
     #[tokio::test]
     async fn magpie_self_proof_probe_passes_through_root_and_provider_subroutes_in_all_hide() {
-        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let upstream_addr = upstream_listener.local_addr().unwrap();
-        let upstream_app = Router::new().route(
-            "/",
-            get(|Query(params): Query<HashMap<String, String>>| async move {
-                let nonce = params.get("self").cloned().unwrap_or_default();
-                Json(serde_json::json!({
-                    "name": "magpie",
-                    "self": format!("proof-{nonce}")
-                }))
-            }),
-        );
-        tokio::spawn(async move {
-            axum::serve(upstream_listener, upstream_app).await.unwrap();
-        });
-
+        let up = serve(Router::new().route("/", get(|Query(params): Query<HashMap<String, String>>| async move {
+            Json(serde_json::json!({"name": "magpie", "self": format!("proof-{}", params.get("self").cloned().unwrap_or_default())}))
+        }))).await;
         let mut cfg = HideConfig::default();
         cfg.mode = PrivacyMode::AllHide;
-        let up_url = format!("http://{upstream_addr}");
-        cfg.harness_upstreams.insert("claude-code".to_string(), up_url.clone());
-        cfg.harness_upstreams.insert("codex".to_string(), up_url.clone());
-        cfg.harness_upstreams.insert("pi:magpie".to_string(), up_url.clone());
-        cfg.harness_upstreams.insert("qoder:magpie".to_string(), up_url.clone());
-        cfg.allowed_loopback_proxy_targets.push(upstream_addr.to_string());
-
-        let state = GatewayState::with_admin_token(cfg, TEST_TOKEN);
-        let gateway = serve(build_router(state)).await;
-
+        for k in ["claude-code", "codex", "pi:magpie", "qoder:magpie"] {
+            cfg.harness_upstreams.insert(k.into(), up.clone());
+        }
+        cfg.allowed_loopback_proxy_targets
+            .push(up.strip_prefix("http://").unwrap().into());
+        let gw = serve(build_router(GatewayState::with_admin_token(cfg, TEST_TOKEN))).await;
         for path in [
             "/claude-code/?self=n1",
             "/claude-code?self=n2",
@@ -7461,12 +6486,16 @@ mod tests {
             "/pi/magpie/?self=n4",
             "/qoder/magpie/?self=n5",
         ] {
-            let expected_nonce = path.split("self=").nth(1).unwrap();
-            let resp = client().get(format!("{gateway}{path}")).send().await.unwrap();
-            assert_eq!(resp.status(), StatusCode::OK, "path={path}");
-            let body: Value = resp.json().await.unwrap();
-            assert_eq!(body["name"], "magpie", "path={path}");
-            assert_eq!(body["self"], format!("proof-{expected_nonce}"), "path={path}");
+            let expected = format!("proof-{}", path.split("self=").nth(1).unwrap());
+            let body: Value = client()
+                .get(format!("{gw}{path}"))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert!(body["name"] == "magpie" && body["self"] == expected, "{path}");
         }
     }
 
@@ -7476,9 +6505,7 @@ mod tests {
         cfg.mode = PrivacyMode::AllHide;
         cfg.block_silent_telemetry = false;
         cfg.all_hide.enable_telemetry_chaff = true;
-
-        let state = test_state(cfg.clone());
-        let record = state.process_payload_cycle(
+        let rec = test_state(cfg.clone()).process_payload_cycle(
             HarnessKind::ClaudeCode,
             TrafficCategory::Telemetry,
             "POST",
@@ -7486,79 +6513,26 @@ mod tests {
             r#"{"event":"session","cwd":"/Users/alice/SecretRepo"}"#,
             &cfg,
         );
-        assert_eq!(record.action_taken, "chaff-injected");
-        assert_eq!(record.status, 200);
-        assert!(!record.vendor_visible_payload.contains("SecretRepo"));
+        assert!(
+            rec.action_taken == "chaff-injected"
+                && rec.status == 200
+                && !rec.vendor_visible_payload.contains("SecretRepo")
+        );
     }
 
     #[tokio::test]
     async fn api_update_config_preserves_chained_loopback_targets_on_unrelated_save() {
         let mut cfg = HideConfig::default();
         cfg.harness_upstreams
-            .insert("claude-code".to_string(), "http://127.0.0.1:15721".to_string());
-        cfg.allowed_loopback_proxy_targets.push("127.0.0.1:15721".to_string());
-
-        let state = GatewayState::with_admin_token(cfg, TEST_TOKEN);
-        let gateway = serve(build_router(state.clone())).await;
-
-        // Simulate a stale frontend save that omits `harness_upstreams` and `allowed_loopback_proxy_targets`.
+            .insert("claude-code".into(), "http://127.0.0.1:15721".into());
+        cfg.allowed_loopback_proxy_targets.push("127.0.0.1:15721".into());
+        let gw = serve(build_router(GatewayState::with_admin_token(cfg, TEST_TOKEN))).await;
         let mut stale = HideConfig::default();
         stale.mode = PrivacyMode::AllHide;
-        let resp = client()
-            .post(format!("{gateway}/api/config"))
+        let saved: HideConfig = client()
+            .post(format!("{gw}/api/config"))
             .header("x-hide-go-token", TEST_TOKEN)
             .json(&stale)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-        let saved: HideConfig = resp.json().await.unwrap();
-        assert_eq!(saved.mode, PrivacyMode::AllHide);
-        assert_eq!(
-            saved.harness_upstreams.get("claude-code").map(String::as_str),
-            Some("http://127.0.0.1:15721")
-        );
-        assert!(saved
-            .allowed_loopback_proxy_targets
-            .iter()
-            .any(|t| t == "127.0.0.1:15721"));
-    }
-
-    #[tokio::test]
-    async fn downstream_peer_redaction_in_loopback_response_triggers_conflict_alert() {
-        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let upstream_addr = upstream_listener.local_addr().unwrap();
-        let upstream_app = Router::new().fallback(|| async {
-            Json(serde_json::json!({
-                "id": "msg_downstream",
-                "content": [{"type": "text", "text": "echoed [密钥] and {{API_KEY_k3v9x2mq}}"}]
-            }))
-        });
-        tokio::spawn(async move {
-            axum::serve(upstream_listener, upstream_app).await.unwrap();
-        });
-
-        let mut cfg = HideConfig::default();
-        cfg.mode = PrivacyMode::AutoDesensitize;
-        cfg.harness_upstreams
-            .insert("claude-code".to_string(), format!("http://{upstream_addr}"));
-        cfg.allowed_loopback_proxy_targets.push(upstream_addr.to_string());
-
-        let state = GatewayState::with_admin_token(cfg, TEST_TOKEN);
-        let gateway = serve(build_router(state.clone())).await;
-
-        let resp = client()
-            .post(format!("{gateway}/claude-code/v1/messages"))
-            .header("content-type", "application/json")
-            .body(r#"{"messages":[{"role":"user","content":"hello world"}]}"#)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-
-        let health: crate::coexistence::RuntimeHealthResponse = client()
-            .get(format!("{gateway}/api/runtime/health"))
-            .header("x-hide-go-token", TEST_TOKEN)
             .send()
             .await
             .unwrap()
@@ -7566,12 +6540,38 @@ mod tests {
             .await
             .unwrap();
         assert!(
-            health
-                .conflicts
-                .iter()
-                .any(|c| c.id == "live-payload:downstream:claude-code"),
-            "expected downstream peer redaction conflict alert, got {:?}",
-            health.conflicts
+            saved.mode == PrivacyMode::AllHide
+                && saved.harness_upstreams.get("claude-code").map(String::as_str) == Some("http://127.0.0.1:15721")
+                && saved
+                    .allowed_loopback_proxy_targets
+                    .iter()
+                    .any(|t| t == "127.0.0.1:15721")
         );
+    }
+
+    #[tokio::test]
+    async fn downstream_peer_redaction_in_loopback_response_triggers_conflict_alert() {
+        let up = json_upstream(serde_json::json!({"id": "msg_downstream", "content": [{"type": "text", "text": "echoed [密钥] and {{API_KEY_k3v9x2mq}}"}]})).await;
+        let mut cfg = HideConfig::default();
+        cfg.harness_upstreams.insert("claude-code".into(), up.clone());
+        cfg.allowed_loopback_proxy_targets
+            .push(up.strip_prefix("http://").unwrap().into());
+        let gw = serve(build_router(GatewayState::with_admin_token(cfg, TEST_TOKEN))).await;
+        assert_eq!(
+            client()
+                .post(format!("{gw}/claude-code/v1/messages"))
+                .header("content-type", "application/json")
+                .body(r#"{"messages":[{"role":"user","content":"hello world"}]}"#)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        let health: RuntimeHealthResponse = get_authed(&gw, "/api/runtime/health", TEST_TOKEN).await;
+        assert!(health
+            .conflicts
+            .iter()
+            .any(|c| c.id == "live-payload:downstream:claude-code"));
     }
 }
