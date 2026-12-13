@@ -16,7 +16,7 @@ use crate::config::{
 use crate::connect::{
     is_allowed_loopback_proxy_target, is_cloud_metadata_hostname, is_cloud_metadata_ip, is_forbidden_hostname,
     is_forbidden_operator_upstream, is_forbidden_target_host_port, is_loopback_host_str, is_loopback_ip,
-    is_non_public_ip,
+    is_non_public_ip, is_tun_fake_ip,
 };
 use crate::desensitizer::SemanticDesensitizer;
 use crate::harness::{detect_harness_and_category, is_inference_endpoint, HarnessProfile};
@@ -143,7 +143,10 @@ impl Resolve for FilteredDnsResolver {
             let addrs: Vec<SocketAddr> = tokio::net::lookup_host((clean, 0))
                 .await
                 .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?
-                .filter(|sa| Self::ip_allowed(mode, sa.ip()))
+                .filter(|sa| {
+                    Self::ip_allowed(mode, sa.ip())
+                        || (matches!(mode, DnsFilterMode::PublicOnly { .. }) && is_tun_fake_ip(sa.ip()))
+                })
                 .collect();
             if addrs.is_empty() {
                 return denied(format!("host {host} resolved solely to disallowed addresses"));
@@ -3024,9 +3027,7 @@ pub(crate) async fn handle_mitm_streaming_rpc_request(
     let is_lo = allow_loopback && is_loopback_host_str(host);
     let (client, fallback_client) = state.resolve_http_clients(host, is_lo, false);
     if fallback_client.is_some() && !is_lo {
-        if let Err(msg) =
-            crate::connect::check_proxied_host_dns_policy(host, port, state.bound_port(), allow_loopback).await
-        {
+        if let Err(msg) = crate::connect::check_proxied_host_policy(host, port, state.bound_port(), allow_loopback) {
             return json_error(StatusCode::FORBIDDEN, "forbidden_target", msg);
         }
     }
@@ -3790,8 +3791,7 @@ async fn execute_proxy_forward(
     }
 
     if fallback_client.is_some() && !allow_operator_private_upstream && !is_loopback {
-        if let Err(msg) =
-            crate::connect::check_proxied_host_dns_policy(target_host, target_port, own_port, allow_loopback).await
+        if let Err(msg) = crate::connect::check_proxied_host_policy(target_host, target_port, own_port, allow_loopback)
         {
             return json_error(StatusCode::FORBIDDEN, "forbidden_target", msg);
         }

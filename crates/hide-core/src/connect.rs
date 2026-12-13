@@ -361,12 +361,32 @@ pub(crate) fn is_forbidden_hostname(host: &str) -> bool {
         || norm.ends_with(".internal")
 }
 
+/// Matches synthetic Fake-IP ranges returned by local TUN/proxy DNS resolvers
+/// (Clash, Mihomo, Sing-box, Surge, Shadowrocket) for public domains:
+/// RFC 2544 `198.18.0.0/15`, IPv6 `fc00::/18`, and `fdfe:dcba:9876::/48`.
+pub(crate) fn is_tun_fake_ip(ip: IpAddr) -> bool {
+    match unwrap_mapped_ip(ip) {
+        IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            a == 198 && (b & 0b1111_1110) == 18
+        }
+        IpAddr::V6(v6) => {
+            let s = v6.segments();
+            (s[0] == 0xfc00 && (s[1] & 0xc000) == 0) || (s[0] == 0xfdfe && s[1] == 0xdcba && s[2] == 0x9876)
+        }
+    }
+}
+
 pub(crate) fn is_allowed_resolved_ip(ip: IpAddr, port: u16, listen_port: u16, allow_loopback: bool) -> bool {
     if is_loopback_ip(ip) {
         allow_loopback && port != 0 && (listen_port == 0 || port != listen_port)
     } else {
         !is_non_public_ip(ip)
     }
+}
+
+pub(crate) fn is_allowed_domain_resolved_ip(ip: IpAddr, port: u16, listen_port: u16, allow_loopback: bool) -> bool {
+    is_allowed_resolved_ip(ip, port, listen_port, allow_loopback) || is_tun_fake_ip(ip)
 }
 
 fn is_proxy_target_allowed(
@@ -433,27 +453,18 @@ where
     }
 }
 
-pub(crate) async fn check_proxied_host_dns_policy(
+pub(crate) fn check_proxied_host_policy(
     host: &str,
     port: u16,
     own_port: u16,
     allow_lo: bool,
 ) -> Result<(), &'static str> {
-    if is_forbidden_hostname(host) {
+    if is_forbidden_hostname(host) && !(allow_lo && is_loopback_host_str(host) && (own_port == 0 || port != own_port)) {
         return Err("target hostname is blocked by gateway security policy");
     }
     if let Ok(ip) = normalize_host(host).parse::<IpAddr>() {
         if !is_allowed_resolved_ip(ip, port, own_port, allow_lo) {
             return Err("target IP is blocked by gateway security policy");
-        }
-        return Ok(());
-    }
-    if let Ok(Ok(addrs)) = tokio::time::timeout(Duration::from_secs(2), tokio::net::lookup_host((host, port))).await {
-        if addrs
-            .into_iter()
-            .any(|sa| !is_allowed_resolved_ip(sa.ip(), port, own_port, allow_lo))
-        {
-            return Err("target resolved to a non-public IP blocked by gateway policy");
         }
     }
     Ok(())
@@ -476,7 +487,7 @@ async fn dial_upstream_tcp(
 
     if try_upstream_proxy {
         if let Some(proxy_url) = detect_upstream_proxy_for_host(own_port, Some(host)) {
-            if let Err(msg) = check_proxied_host_dns_policy(host, port, own_port, allow_lo).await {
+            if let Err(msg) = check_proxied_host_policy(host, port, own_port, allow_lo) {
                 return Err(Box::new(connect_error(
                     StatusCode::FORBIDDEN,
                     "forbidden_connect_target",
@@ -515,6 +526,14 @@ async fn dial_upstream_tcp(
             }
         };
 
+    let is_ip_literal = normalize_host(host).parse::<IpAddr>().is_ok();
+    let ip_ok = |ip: IpAddr| {
+        if is_ip_literal {
+            is_allowed_resolved_ip(ip, port, own_port, allow_lo)
+        } else {
+            is_allowed_domain_resolved_ip(ip, port, own_port, allow_lo)
+        }
+    };
     let filtered: Vec<SocketAddr> = if allow_operator_private {
         resolved
             .into_iter()
@@ -523,17 +542,14 @@ async fn dial_upstream_tcp(
             })
             .collect()
     } else if err_prefix == "websocket" {
-        resolved
-            .into_iter()
-            .filter(|sa| is_allowed_resolved_ip(sa.ip(), port, own_port, allow_lo))
-            .collect()
+        resolved.into_iter().filter(|sa| ip_ok(sa.ip())).collect()
     } else {
         if resolved.is_empty()
             || resolved.iter().any(|addr| {
                 if explicit_lo && !allow_loopback_for_tests {
                     !is_loopback_ip(addr.ip()) || port == 0 || (own_port != 0 && port == own_port)
                 } else {
-                    !is_allowed_resolved_ip(addr.ip(), port, own_port, allow_lo)
+                    !ip_ok(addr.ip())
                 }
             })
         {
@@ -2072,5 +2088,27 @@ mod tests {
             let ip: IpAddr = ip_str.parse().unwrap();
             assert!(is_non_public_ip(ip), "expected blocked IPv6: {ip_str}");
         }
+
+        // Synthetic TUN/Fake-IP addresses are permitted when resolved from a domain name
+        // while raw IP literals remain blocked.
+        let fake_v4: IpAddr = "198.18.1.181".parse().unwrap();
+        let fake_v6: IpAddr = "fdfe:dcba:9876::1".parse().unwrap();
+        assert!(is_non_public_ip(fake_v4) && is_tun_fake_ip(fake_v4));
+        assert!(is_non_public_ip(fake_v6) && is_tun_fake_ip(fake_v6));
+        assert!(!is_allowed_resolved_ip(fake_v4, 443, 18787, false));
+        assert!(is_allowed_domain_resolved_ip(fake_v4, 443, 18787, false));
+        assert!(is_allowed_domain_resolved_ip(fake_v6, 443, 18787, false));
+        assert!(!is_allowed_domain_resolved_ip(
+            "127.0.0.1".parse().unwrap(),
+            443,
+            18787,
+            false
+        ));
+        assert!(!is_allowed_domain_resolved_ip(
+            "169.254.169.254".parse().unwrap(),
+            443,
+            18787,
+            false
+        ));
     }
 }
