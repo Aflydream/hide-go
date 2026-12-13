@@ -236,7 +236,13 @@ pub(crate) fn is_non_public_ip(ip: IpAddr) -> bool {
                 || v6.is_multicast()
                 || (s[0] & 0xfe00) == 0xfc00
                 || (s[0] & 0xffc0) == 0xfe80
+                || (s[0] & 0xffc0) == 0xfec0
                 || (s[0] == 0x2001 && s[1] == 0x0db8)
+                || (s[0] == 0x2001 && s[1] == 0x0000)
+                || (s[0] == 0x2001 && s[1] == 0x0002 && s[2] == 0x0000)
+                || s[0] == 0x2002
+                || (s[0] == 0x0100 && s[1..4] == [0; 3])
+                || (s[..4] == [0; 4] && s[4] == 0xffff && s[5] == 0)
                 || s[..6] == [0; 6]
                 || (s[0] == 0x0064 && s[1] == 0xff9b && (s[2..6] == [0; 4] || s[2] == 0x0001))
         }
@@ -321,9 +327,31 @@ pub(crate) fn is_forbidden_operator_upstream(host: &str, port: u16, listen_port:
         || norm.parse::<IpAddr>().is_ok_and(is_cloud_metadata_ip)
 }
 
+fn is_numeric_ipv4_label(label: &str) -> bool {
+    if label.is_empty() {
+        return false;
+    }
+    if let Some(hex) = label.strip_prefix("0x").or_else(|| label.strip_prefix("0X")) {
+        !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit())
+    } else {
+        label.bytes().all(|b| b.is_ascii_digit())
+    }
+}
+
+/// True for shorthand/octal/hex/integer IPv4 encodings (`127.1`, `2852039166`, `0177.0.0.1`, `0x7f.1`)
+/// that fail `IpAddr::parse` yet are accepted by OS resolvers and HTTP proxies.
+pub(crate) fn is_non_canonical_ipv4_host(norm: &str) -> bool {
+    if norm.is_empty() || norm.contains(':') || norm.parse::<IpAddr>().is_ok() {
+        return false;
+    }
+    let parts: Vec<&str> = norm.split('.').collect();
+    (1..=4).contains(&parts.len()) && parts.iter().all(|p| is_numeric_ipv4_label(p))
+}
+
 pub(crate) fn is_forbidden_hostname(host: &str) -> bool {
     let norm = normalize_host(host);
     is_cloud_metadata_hostname(&norm)
+        || is_non_canonical_ipv4_host(&norm)
         || matches!(
             norm.as_str(),
             "localhost" | "localhost.localdomain" | "ip6-localhost" | "ip6-loopback"
@@ -405,19 +433,56 @@ where
     }
 }
 
+pub(crate) async fn check_proxied_host_dns_policy(
+    host: &str,
+    port: u16,
+    own_port: u16,
+    allow_lo: bool,
+) -> Result<(), &'static str> {
+    if is_forbidden_hostname(host) {
+        return Err("target hostname is blocked by gateway security policy");
+    }
+    if let Ok(ip) = normalize_host(host).parse::<IpAddr>() {
+        if !is_allowed_resolved_ip(ip, port, own_port, allow_lo) {
+            return Err("target IP is blocked by gateway security policy");
+        }
+        return Ok(());
+    }
+    if let Ok(Ok(addrs)) = tokio::time::timeout(Duration::from_secs(2), tokio::net::lookup_host((host, port))).await {
+        if addrs
+            .into_iter()
+            .any(|sa| !is_allowed_resolved_ip(sa.ip(), port, own_port, allow_lo))
+        {
+            return Err("target resolved to a non-public IP blocked by gateway policy");
+        }
+    }
+    Ok(())
+}
+
 async fn dial_upstream_tcp(
     host: &str,
     port: u16,
     own_port: u16,
     cfg: &HideConfig,
     allow_loopback_for_tests: bool,
+    allow_operator_private: bool,
     err_prefix: &str,
 ) -> Result<TcpStream, Box<Response>> {
     let explicit_lo = is_allowed_loopback_proxy_target(host, port, cfg);
     let allow_lo = allow_loopback_for_tests || explicit_lo;
 
-    if !allow_loopback_for_tests && !explicit_lo && !is_loopback_host_str(host) {
+    let try_upstream_proxy =
+        !allow_loopback_for_tests && !explicit_lo && !is_loopback_host_str(host) && !allow_operator_private;
+
+    if try_upstream_proxy {
         if let Some(proxy_url) = detect_upstream_proxy_for_host(own_port, Some(host)) {
+            if let Err(msg) = check_proxied_host_dns_policy(host, port, own_port, allow_lo).await {
+                return Err(Box::new(connect_error(
+                    StatusCode::FORBIDDEN,
+                    "forbidden_connect_target",
+                    msg,
+                )));
+            }
             match connect_via_http_proxy(&proxy_url, host, port, CONNECT_UPSTREAM_TIMEOUT).await {
                 Ok(stream) => {
                     let _ = stream.set_nodelay(true);
@@ -450,7 +515,14 @@ async fn dial_upstream_tcp(
             }
         };
 
-    let filtered: Vec<SocketAddr> = if err_prefix == "websocket" {
+    let filtered: Vec<SocketAddr> = if allow_operator_private {
+        resolved
+            .into_iter()
+            .filter(|sa| {
+                !is_cloud_metadata_ip(sa.ip()) && !(is_loopback_ip(sa.ip()) && own_port != 0 && port == own_port)
+            })
+            .collect()
+    } else if err_prefix == "websocket" {
         resolved
             .into_iter()
             .filter(|sa| is_allowed_resolved_ip(sa.ip(), port, own_port, allow_lo))
@@ -579,11 +651,20 @@ async fn handle_connect_tunnel(state: GatewayState, req: Request<Body>, peer_add
 
     if !should_mitm_host(&host, &cfg) {
         state.record_connect_host(&host, port, false, false);
-        let mut upstream =
-            match dial_upstream_tcp(&host, port, own_port, &cfg, state.allow_loopback_for_tests, "connect").await {
-                Ok(s) => s,
-                Err(e) => return *e,
-            };
+        let mut upstream = match dial_upstream_tcp(
+            &host,
+            port,
+            own_port,
+            &cfg,
+            state.allow_loopback_for_tests,
+            false,
+            "connect",
+        )
+        .await
+        {
+            Ok(s) => s,
+            Err(e) => return *e,
+        };
         let idle = cfg.effective_upstream_idle_timeout().max(Duration::from_secs(300));
         let on_upgrade = hyper::upgrade::on(req);
         let (audit_state, audit_host, started_at) = (state.clone(), host.clone(), std::time::Instant::now());
@@ -810,7 +891,7 @@ fn should_strip_ws_outbound_header(lower: &str, strip_origin: bool) -> bool {
 struct WsBridgeArgs<'a> {
     state: GatewayState,
     cfg: &'a HideConfig,
-    ws_permit: tokio::sync::OwnedSemaphorePermit,
+    ws_permit: Option<tokio::sync::OwnedSemaphorePermit>,
     req_headers: &'a HeaderMap,
     on_upgrade: hyper::upgrade::OnUpgrade,
     host: String,
@@ -963,8 +1044,24 @@ where
     response
 }
 
-async fn connect_and_bridge_ws(args: WsBridgeArgs<'_>, is_tls: bool, own_port: u16, allow_lo: bool) -> Response {
-    let tcp = match dial_upstream_tcp(&args.host, args.port, own_port, args.cfg, allow_lo, "websocket").await {
+async fn connect_and_bridge_ws(
+    args: WsBridgeArgs<'_>,
+    is_tls: bool,
+    own_port: u16,
+    allow_lo: bool,
+    allow_operator_private: bool,
+) -> Response {
+    let tcp = match dial_upstream_tcp(
+        &args.host,
+        args.port,
+        own_port,
+        args.cfg,
+        allow_lo,
+        allow_operator_private,
+        "websocket",
+    )
+    .await
+    {
         Ok(s) => s,
         Err(e) => return *e,
     };
@@ -1005,13 +1102,7 @@ async fn handle_mitm_websocket_upgrade(
             "WebSocket target is blocked by gateway security policy",
         );
     }
-    let Ok(ws_permit) = state.connect_semaphore.clone().try_acquire_owned() else {
-        return connect_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "too_many_tunnels",
-            "gateway concurrent tunnel capacity reached",
-        );
-    };
+    // The enclosing MITM tunnel already holds a `connect_semaphore` permit.
     let pq = req
         .uri()
         .path_and_query()
@@ -1024,7 +1115,7 @@ async fn handle_mitm_websocket_upgrade(
         WsBridgeArgs {
             state,
             cfg: &cfg,
-            ws_permit,
+            ws_permit: None,
             req_headers: &req_headers,
             on_upgrade,
             host,
@@ -1035,13 +1126,10 @@ async fn handle_mitm_websocket_upgrade(
         },
         true,
         own_port,
-        state_allow_lo(&cfg, allow_lo),
+        allow_lo,
+        false,
     )
     .await
-}
-
-fn state_allow_lo(_cfg: &HideConfig, allow_lo: bool) -> bool {
-    allow_lo
 }
 
 async fn handle_reverse_proxy_websocket_upgrade(
@@ -1116,7 +1204,7 @@ async fn handle_reverse_proxy_websocket_upgrade(
         WsBridgeArgs {
             state,
             cfg: &cfg,
-            ws_permit,
+            ws_permit: Some(ws_permit),
             req_headers: &req_headers,
             on_upgrade,
             host,
@@ -1128,6 +1216,7 @@ async fn handle_reverse_proxy_websocket_upgrade(
         is_tls,
         own_port,
         allow_lo,
+        resolved.allow_operator_private_upstream,
     )
     .await
 }
@@ -1962,5 +2051,26 @@ mod tests {
             up_req.starts_with("GET /v1/responses HTTP/1.1\r\n")
                 && !up_req.to_ascii_lowercase().contains("\r\norigin:")
         );
+    }
+
+    #[test]
+    fn ssrf_guard_blocks_non_canonical_ipv4_and_extended_ipv6_ranges() {
+        for host in ["127.1", "2852039166", "0177.0.0.1", "0x7f000001"] {
+            assert!(is_non_canonical_ipv4_host(host), "expected blocked host: {host}");
+        }
+        assert!(!is_non_canonical_ipv4_host("127.0.0.1"));
+        assert!(!is_non_canonical_ipv4_host("api.openai.com"));
+
+        for ip_str in [
+            "::ffff:0:127.0.0.1",
+            "2002:7f00:0001::1",
+            "fec0::1",
+            "100::1",
+            "2001::1",
+            "2001:2::1",
+        ] {
+            let ip: IpAddr = ip_str.parse().unwrap();
+            assert!(is_non_public_ip(ip), "expected blocked IPv6: {ip_str}");
+        }
     }
 }

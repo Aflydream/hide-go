@@ -267,10 +267,11 @@ pub async fn connect_via_http_proxy(
         .map_err(|_| format!("timed out connecting to upstream proxy {proxy_host}:{proxy_port}"))?
         .map_err(|e| format!("failed to connect to upstream proxy {proxy_host}:{proxy_port}: {e}"))?;
 
-    let authority = if target_host.contains(':') {
-        format!("[{target_host}]:{target_port}")
+    let bare_host = target_host.trim().trim_matches(['[', ']']);
+    let authority = if bare_host.contains(':') {
+        format!("[{bare_host}]:{target_port}")
     } else {
-        format!("{target_host}:{target_port}")
+        format!("{bare_host}:{target_port}")
     };
     let mut req = format!("CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nProxy-Connection: Keep-Alive\r\n");
     if !parsed.username().is_empty() || parsed.password().is_some() {
