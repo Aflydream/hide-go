@@ -4,6 +4,15 @@
 
 All notable changes to Hide-Go are documented in this file.
 
+## [0.6.6] - 2026-12-13
+
+### Changed
+- Use official monochrome SVG brand marks (`currentColor`) for all AI coding harnesses across Overview, Integrations, Traffic, and Setup
+
+### Fixed
+- Stop running local OS DNS lookups on hostnames delegated to an upstream HTTP proxy so Fake-IP proxies (Clash, Mihomo, Sing-box, Surge) and poisoned local DNS no longer fail with HTTP `403`
+- Permit standard TUN Fake-IP ranges (`198.18.0.0/15`, `fc00::/18`, `fdfe:dcba:9876::/48`) when resolved from domain names in direct TUN mode while keeping raw IP literals blocked
+
 ## [0.6.5] - 2026-12-13
 
 ### Added
