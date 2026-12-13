@@ -8,8 +8,8 @@ use crate::scanner::{
 };
 use crate::vault::{
     has_pct_escape, is_bare_ident_token, is_secret_category, is_word_char, make_pct_secret, mask_preview,
-    next_char_boundary, overlaps_sorted_range, pct_boundary_ok, reserialize_like, BoundaryFlags, Matcher, PrivacyVault,
-    MAX_JSON_DEPTH,
+    next_char_boundary, overlaps_sorted_range, pct_boundary_ok, pct_matches_slice, reserialize_like,
+    shift_and_merge_ranges, BoundaryFlags, Matcher, PrivacyVault, MAX_JSON_DEPTH,
 };
 use once_cell::sync::Lazy;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -40,7 +40,8 @@ struct SessionSecret {
     raw: String,
     token: String,
     flags: BoundaryFlags,
-    pct_lower: Option<(String, bool)>,
+    /// `(canonical_pct, lower_pct, ends_with_esc)`
+    pct: Option<(String, String, bool)>,
 }
 
 struct DesensitizeCtx<'a> {
@@ -109,12 +110,19 @@ impl<'a> DesensitizeCtx<'a> {
             && !matches!(raw, "true" | "false" | "null")
             && !self.session_new_secrets.iter().any(|s| s.raw == raw)
         {
-            self.session_new_secrets.push(SessionSecret {
-                raw: raw.to_string(),
-                token: token.to_string(),
-                flags: BoundaryFlags::of(raw),
-                pct_lower: make_pct_secret(raw).map(|(p, e)| (p.to_ascii_lowercase(), e)),
-            });
+            let pos = self.session_new_secrets.partition_point(|s| s.raw.len() > raw.len());
+            self.session_new_secrets.insert(
+                pos,
+                SessionSecret {
+                    raw: raw.to_string(),
+                    token: token.to_string(),
+                    flags: BoundaryFlags::of(raw),
+                    pct: make_pct_secret(raw).map(|(p, e)| {
+                        let lower = p.to_ascii_lowercase();
+                        (p, lower, e)
+                    }),
+                },
+            );
         }
     }
 
@@ -215,11 +223,14 @@ impl<'a> LazyRanges<'a> {
             .unwrap_or_else(|| self.computed.get_or_insert_with(|| self.matcher.token_ranges(text)))
     }
 
-    fn invalidate(&mut self) {
+    fn apply_edits(&mut self, edits: &[(usize, usize, usize)]) {
+        let base = self.provided.or(self.computed.as_deref()).unwrap_or(&[]);
+        self.computed = Some(shift_and_merge_ranges(base, edits));
         self.provided = None;
-        self.computed = None;
     }
 }
+
+type SessionReplaceOutcome = (String, usize, Vec<(usize, usize, usize)>);
 
 fn replace_session_matches(
     cur: &str,
@@ -228,12 +239,13 @@ fn replace_session_matches(
     tok: &str,
     ranges_ctx: &mut LazyRanges<'_>,
     ok_fn: impl Fn(&str, usize, usize) -> bool,
-) -> Option<(String, usize)> {
+) -> Option<SessionReplaceOutcome> {
     if needle.len() > hay.len() || memchr::memmem::find(hay, needle).is_none() {
         return None;
     }
     let ranges = ranges_ctx.get(cur);
     let (mut out, mut pos, mut copied, mut hits) = (String::new(), 0usize, 0usize, 0usize);
+    let mut edits = Vec::new();
     while let Some(rel) = memchr::memmem::find(&hay[pos..], needle) {
         let (cand, end) = (pos + rel, pos + rel + needle.len());
         if !overlaps_sorted_range(ranges, cand, end) && ok_fn(cur, cand, end) {
@@ -243,6 +255,7 @@ fn replace_session_matches(
             out.push_str(&cur[copied..cand]);
             out.push_str(tok);
             hits += 1;
+            edits.push((cand, end, tok.len()));
             pos = end;
             copied = end;
         } else {
@@ -253,7 +266,7 @@ fn replace_session_matches(
         return None;
     }
     out.push_str(&cur[copied..]);
-    Some((out, hits))
+    Some((out, hits, edits))
 }
 
 fn remask_session_secrets<'t>(
@@ -275,7 +288,7 @@ fn remask_session_secrets<'t>(
         matcher,
     };
     for s in secrets {
-        if let Some((next, hits)) = replace_session_matches(
+        if let Some((next, hits, edits)) = replace_session_matches(
             cur.as_ref(),
             cur.as_bytes(),
             s.raw.as_bytes(),
@@ -286,25 +299,28 @@ fn remask_session_secrets<'t>(
             cur = Cow::Owned(next);
             has_pct = has_pct_escape(cur.as_bytes());
             cur_lower = None;
-            ranges_ctx.invalidate();
+            ranges_ctx.apply_edits(&edits);
             stats.push((s.raw.clone(), s.token.clone(), hits));
         }
         if has_pct {
-            if let Some((pct_l, ends_esc)) = &s.pct_lower {
+            if let Some((pct_orig, pct_l, ends_esc)) = &s.pct {
                 if pct_l.len() <= cur.len() {
                     let hay_l = cur_lower.get_or_insert_with(|| cur.to_ascii_lowercase());
-                    if let Some((next, hits)) = replace_session_matches(
+                    if let Some((next, hits, edits)) = replace_session_matches(
                         cur.as_ref(),
                         hay_l.as_bytes(),
                         pct_l.as_bytes(),
                         &s.token,
                         &mut ranges_ctx,
-                        |txt, c, e| pct_boundary_ok(txt.as_bytes(), c, e, *ends_esc),
+                        |txt, c, e| {
+                            pct_boundary_ok(txt.as_bytes(), c, e, *ends_esc)
+                                && pct_matches_slice(&txt.as_bytes()[c..], pct_orig.as_bytes())
+                        },
                     ) {
                         cur = Cow::Owned(next);
                         has_pct = has_pct_escape(cur.as_bytes());
                         cur_lower = None;
-                        ranges_ctx.invalidate();
+                        ranges_ctx.apply_edits(&edits);
                         if let Some(e) = stats.iter_mut().find(|e| e.1 == s.token) {
                             e.2 += hits;
                         } else {
@@ -320,7 +336,12 @@ fn remask_session_secrets<'t>(
 
 #[inline]
 fn is_plain_lower_ascii_key(key: &str) -> bool {
-    !key.is_empty() && key.len() <= 24 && key.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+    !key.is_empty()
+        && key.len() <= 20
+        && key.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+        && !["hf_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "gsk_", "ok_live_"]
+            .iter()
+            .any(|p| key.starts_with(p))
 }
 
 /// Format-preserving bidirectional semantic desensitizer.
@@ -375,8 +396,51 @@ impl SemanticDesensitizer {
         let scanner = CompiledScanner::for_config(config);
         let mut dctx = DesensitizeCtx::new(raw_payload, config, &scanner, vault, scope, &mut findings);
         Self::desensitize_json_value_depth(json_val, &mut dctx, 0, false);
+        if dctx.config.protect_secrets_and_keys && !dctx.session_new_secrets.is_empty() {
+            let fresh_matcher = vault.matcher_for_scope(scope);
+            Self::remask_json_session_secrets(json_val, &mut dctx, &fresh_matcher, 0);
+        }
         let mutated = dctx.mutated;
         (findings, mutated)
+    }
+
+    fn remask_json_session_secrets(val: &mut Value, dctx: &mut DesensitizeCtx<'_>, matcher: &Matcher, depth: usize) {
+        if depth >= MAX_JSON_DEPTH {
+            return;
+        }
+        match val {
+            Value::Object(map) => {
+                for v in map.values_mut() {
+                    Self::remask_json_session_secrets(v, dctx, matcher, depth + 1);
+                }
+            }
+            Value::Array(arr) => {
+                for item in arr.iter_mut() {
+                    Self::remask_json_session_secrets(item, dctx, matcher, depth + 1);
+                }
+            }
+            Value::String(s) => {
+                if s.len() < 4 {
+                    return;
+                }
+                let (next, hits) = remask_session_secrets(s.as_str(), &dctx.session_new_secrets, None, matcher);
+                if let Cow::Owned(replaced) = next {
+                    for (raw, tok, count) in hits {
+                        dctx.record_finding(
+                            FindingKind::EnvSecret,
+                            "Previously Seen Scope Secret",
+                            &raw,
+                            &tok,
+                            "high",
+                            count,
+                        );
+                    }
+                    dctx.mutated = true;
+                    *s = replaced;
+                }
+            }
+            _ => {}
+        }
     }
 
     fn reseal_field(map: &mut serde_json::Map<String, Value>, field: &str, dctx: &mut DesensitizeCtx<'_>) {
@@ -561,6 +625,7 @@ impl SemanticDesensitizer {
             let mut out = String::new();
             let mut last = 0;
             let mut replaced_any = false;
+            let mut span_edits: Vec<(usize, usize, usize)> = Vec::new();
             for span in resolve_overlaps(spans) {
                 let raw = &text[span.start..span.end];
                 if raw.len() < 3 {
@@ -572,12 +637,14 @@ impl SemanticDesensitizer {
                 }
                 out.push_str(&text[last..span.start]);
                 out.push_str(&token);
+                span_edits.push((span.start, span.end, token.len()));
                 last = span.end;
                 replaced_any = true;
             }
             if replaced_any {
                 out.push_str(&text[last..]);
-                (Some(existing), Cow::Owned(out), true)
+                let protected = shift_and_merge_ranges(&existing, &span_edits);
+                (Some(protected), Cow::Owned(out), true)
             } else {
                 (Some(existing), Cow::Borrowed(text), false)
             }
@@ -596,23 +663,19 @@ impl SemanticDesensitizer {
             }
             return after_regex;
         }
-        let remask_existing: Option<&[(usize, usize)]> = if did_replace_spans {
-            None
-        } else {
-            existing_opt.as_deref()
-        };
-        let (mut remasked, mut remask_hits): (Cow<'t, str>, Vec<(String, String, usize)>) = if has_init_remask {
-            let (out, hits) = init_matcher.remask_secrets_lazy(after_regex.as_ref(), remask_existing);
+        let remask_existing: Option<&[(usize, usize)]> = existing_opt.as_deref();
+        let (mut remasked, mut remask_hits, post_init_ranges) = if has_init_remask {
+            let (out, hits, updated_ranges) = init_matcher.remask_secrets_lazy(after_regex.as_ref(), remask_existing);
             let next = match out {
                 Cow::Borrowed(_) => after_regex,
                 Cow::Owned(s) => Cow::Owned(s),
             };
-            (next, hits)
+            (next, hits, updated_ranges)
         } else {
-            (after_regex, Vec::new())
+            (after_regex, Vec::new(), None)
         };
         if has_session_remask {
-            let s_existing = if remask_hits.is_empty() { remask_existing } else { None };
+            let s_existing = post_init_ranges.as_deref().or(remask_existing);
             let (s_out, s_hits) =
                 remask_session_secrets(remasked.as_ref(), &dctx.session_new_secrets, s_existing, &init_matcher);
             if let Cow::Owned(s) = s_out {
@@ -815,7 +878,7 @@ fn kind_produces_bare_ident(kind: FindingKind, raw_val: &str, scanner: &Compiled
         FindingKind::EmailOrPii => {
             !raw_val.contains('@')
                 && raw_val.is_ascii()
-                && !raw_val.contains(' ')
+                && !(raw_val.contains(' ') && raw_val.as_bytes().first().is_some_and(u8::is_ascii_digit))
                 && !crate::guard_model::is_valid_cn_resident_id(raw_val)
                 && !crate::guard_model::is_valid_luhn_payment_card(raw_val)
                 && !(raw_val.bytes().filter(u8::is_ascii_digit).count() >= 10
@@ -1810,5 +1873,35 @@ mod tests {
             res.transformed_payload
         );
         assert_eq!(vault.restore_text(&res.transformed_payload).0, input);
+    }
+
+    #[test]
+    fn session_secret_remask_prefers_longest_match_and_protects_fresh_tokens() {
+        let cfg = HideConfig::default();
+        let vault = PrivacyVault::new();
+        let short_secret = ["whsec_", "9a8b7c6d5e4f3a2b"].concat();
+        let long_secret = format!("{short_secret}_9z8y7x6w5v");
+        let input = format!(
+            r#"{{"webhook_secret":"{short_secret}","signing_secret":"{long_secret}","note":"repeat {long_secret}"}}"#
+        );
+        let first = SemanticDesensitizer::process(&input, &cfg, &vault);
+        assert!(
+            !first.transformed_payload.contains(&short_secret),
+            "{}",
+            first.transformed_payload
+        );
+        assert!(
+            !first.transformed_payload.contains(&long_secret),
+            "{}",
+            first.transformed_payload
+        );
+        assert_eq!(
+            serde_json::from_str::<Value>(&vault.restore_text(&first.transformed_payload).0).unwrap(),
+            serde_json::from_str::<Value>(&input).unwrap()
+        );
+
+        // Second pass on already-masked output must remain idempotent
+        let second = SemanticDesensitizer::process(&first.transformed_payload, &cfg, &vault);
+        assert_eq!(second.transformed_payload, first.transformed_payload);
     }
 }
