@@ -1,15 +1,21 @@
 # Build artifacts (keep dist/ tracked; CI verifies it matches src/ and setup/packaging reads it)
 target/
+output/
 node_modules/
 .vite/
 *.tsbuildinfo
+Hide-Go-Setup-*
+*.sha256
 
 # Agent / IDE local tooling
 .claude/
 .cursor/
 .codex/
 .gemini/
+.stitch/
 GEMINI.md
+AGENTS.md
+CLAUDE.md
 .vscode/
 .idea/
 
