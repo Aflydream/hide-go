@@ -4,6 +4,18 @@
 
 本文件记录 Hide-Go 各版本的主要变更。
 
+## [0.6.0] - 2026-12-13
+
+### 新增
+- 打包上传文件清单检测：解析 `multipart/form-data`、ZIP、TAR、GZIP/`tar.gz`、JSON 文件批处理及原始二进制上传中的文件名与大小，标记 `.env`、私钥、凭据库、数据库等敏感路径，并在流量详情页展示检测到的文件清单
+
+### 变更
+- 密钥库重脱敏、语义脱敏、All-Hide 伪装、SSE 增量流式还原及 multipart/ZIP 解析改用惰性 Aho-Corasick 自动机（`ContiguousNFA`）、`memchr` 与 2 字节位图预筛、借用式 serde SSE 解析、`Cow` 零拷贝透传以及 ZIP 中央目录直接解析
+- 跨模块复用 Windows 注册表辅助接口、桌面端/安装向导本地 UI 宿主服务、HTTP 解压编解码与前端请求/视图组件
+
+### 修复
+- 修复 `hide-chrome` 命令构造器在 Linux 与 macOS 平台上的 `unused_mut` 编译告警
+
 ## [0.5.0] - 2026-12-06
 
 ### 新增

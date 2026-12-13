@@ -4,6 +4,18 @@
 
 All notable changes to Hide-Go are documented in this file.
 
+## [0.6.0] - 2026-12-13
+
+### Added
+- Packaged upload file manifest inspection for `multipart/form-data`, ZIP, TAR, GZIP/`tar.gz`, JSON file batches, and raw binary uploads, flagging sensitive paths (`.env`, private keys, credential stores, databases) and surfacing file entries and sizes in the Traffic detail view
+
+### Changed
+- Accelerated vault remasking, desensitization, All-Hide camouflage, SSE delta restoration, and multipart/ZIP inspection with lazy Aho-Corasick automatons (`ContiguousNFA`), `memchr` and 2-byte bitset prefilters, borrowed serde SSE parsing, zero-copy `Cow` clean paths, and direct ZIP central-directory parsing
+- Shared Windows registry helpers, local desktop/setup UI hosting, HTTP decompression codecs, and frontend API/view primitives across the workspace
+
+### Fixed
+- Avoid an `unused_mut` warning in `hide-chrome`'s command builder on Linux and macOS targets
+
 ## [0.5.0] - 2026-12-06
 
 ### Added
