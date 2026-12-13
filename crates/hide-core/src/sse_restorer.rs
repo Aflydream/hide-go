@@ -401,7 +401,7 @@ impl SseRestorer {
         }
         let mut changed = false;
 
-        if !self.deferred_anthropic_stops.is_empty() {
+        if !self.deferred_anthropic_stops.is_empty() && kind != "ping" {
             out.push_str(&self.flush_deferred_anthropic_stops()?);
         }
 
@@ -683,22 +683,6 @@ impl SseRestorer {
     }
 
     fn observe_tool_names(&mut self, value: &Value, kind: &str) -> io::Result<()> {
-        if let Some(choices) = value.get("choices").and_then(Value::as_array) {
-            for (position, choice) in choices.iter().enumerate() {
-                let choice_index = optional_index(choice, "index")?.unwrap_or(position as u64);
-                if let Some(tools) = choice.pointer("/delta/tool_calls").and_then(Value::as_array) {
-                    for (pos_tool, tool) in tools.iter().enumerate() {
-                        if let Some(name_chunk) = tool.pointer("/function/name").and_then(Value::as_str) {
-                            let tool_index = optional_index(tool, "index")?.unwrap_or(pos_tool as u64);
-                            self.tool_names
-                                .entry(ToolSlot::Chat(choice_index, tool_index))
-                                .or_default()
-                                .push_str(name_chunk);
-                        }
-                    }
-                }
-            }
-        }
         if kind == "content_block_start" {
             let block = index(value, "index")?;
             if let Some(name) = value.pointer("/content_block/name").and_then(Value::as_str) {
@@ -778,7 +762,7 @@ impl SseRestorer {
         if self.channels.is_empty() {
             return Ok(output);
         }
-        let keys: Vec<Key> = self
+        let mut keys: Vec<Key> = self
             .channels
             .keys()
             .filter(|key| ends.iter().any(|end| end.matches(key)))
@@ -787,6 +771,14 @@ impl SseRestorer {
         if keys.is_empty() {
             return Ok(output);
         }
+        // Flush text/tool-name channels before JSON argument channels so full tool names are known for policy checks.
+        keys.sort_by_key(|k| match k {
+            Key::Chat(_, Some(_), "name") => 0u8,
+            _ => match self.channels.get(k).map(|c| &c.buffer) {
+                Some(Buffer::Text(_)) => 1u8,
+                _ => 2u8,
+            },
+        });
         let matcher = self.current_matcher();
         for key in keys {
             let Some(mut channel) = self.channels.remove(&key) else {
@@ -829,6 +821,14 @@ impl SseRestorer {
                 }
             };
             self.restored += count;
+            if let Key::Chat(choice_idx, Some(tool_idx), "name") = key {
+                if !tail.is_empty() {
+                    self.tool_names
+                        .entry(ToolSlot::Chat(choice_idx, tool_idx))
+                        .or_default()
+                        .push_str(&tail);
+                }
+            }
             if !tail.is_empty() {
                 let delta = key.delta(channel.envelope, tail);
                 output.push_str(&encode(&delta, channel.event.as_deref(), channel.newline));
@@ -1838,5 +1838,49 @@ mod tests {
         let mut restorer = SseRestorer::new(PrivacyVault::new());
         let big = vec![b'a'; MAX_SSE_PENDING_BYTES + 1];
         assert_eq!(restorer.push_bytes(&big).unwrap_err().kind(), ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn chat_tool_name_flushes_before_arguments_under_file_edits_policy() {
+        let vault = PrivacyVault::new();
+        vault.insert_explicit("sk-real-stream-secret-42", "sk-sem-placeholder-key-0042", "ApiKey");
+        let mut restorer = SseRestorer::with_policy(vault, ToolCallSecretPolicy::FileEditsOnly);
+        let mut out = String::new();
+        for ev in [
+            json!({"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"edit_fil","arguments":""}}]}}]}),
+            json!({"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"name":"e"}}]}}]}),
+            json!({"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"content\":\"sk-sem-placeholder-key-0042\"}"}}]}}]}),
+            json!({"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}),
+        ] {
+            out.push_str(&restorer.push_bytes(frame(ev).as_bytes()).unwrap());
+        }
+        out.push_str(&restorer.finish().unwrap().0);
+        assert!(out.contains("sk-real-stream-secret-42"), "{out}");
+        assert_eq!(restorer.withheld(), 0);
+    }
+
+    #[test]
+    fn anthropic_ping_does_not_flush_deferred_content_block_stop() {
+        let vault = PrivacyVault::new();
+        vault.insert_explicit("C:\\Users\\alice\\app", "C:\\work\\a1b2c3d4", "ProjectPath");
+        let mut restorer = SseRestorer::new(vault);
+        let mut out = String::new();
+        for ev in [
+            json!({"type": "content_block_start", "index": 0, "content_block": {"type": "tool_use", "id": "tu_1", "name": "edit_file", "input": {}}}),
+            json!({"type": "content_block_delta", "index": 0, "delta": {"type": "input_json_delta", "partial_json": "{\"path\":\"C:\\work\\a1b2c3d4"}}),
+            json!({"type": "content_block_stop", "index": 0}),
+            json!({"type": "ping"}),
+            json!({"type": "message_delta", "delta": {"stop_reason": "max_tokens"}}),
+            json!({"type": "message_stop"}),
+        ] {
+            out.push_str(&restorer.push_bytes(frame(ev).as_bytes()).unwrap());
+        }
+        out.push_str(&restorer.finish().unwrap().0);
+        let ping_pos = out.find("\"type\":\"ping\"").unwrap();
+        let stop_pos = out.find("\"type\":\"content_block_stop\"").unwrap();
+        assert!(
+            ping_pos < stop_pos,
+            "ping should pass through before deferred stop: {out}"
+        );
     }
 }
