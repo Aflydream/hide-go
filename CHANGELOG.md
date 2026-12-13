@@ -4,6 +4,28 @@
 
 All notable changes to Hide-Go are documented in this file.
 
+## [0.6.5] - 2026-12-13
+
+### Added
+- Dedicated vector icons for every supported AI harness across Overview, Integrations, Traffic, and the Setup wizard
+- Static project website (`website/`) and GitHub Pages deployment workflow with bilingual docs and changelog reader
+- Bulk-upload path extraction for Protobuf/gRPC/ConnectRPC wire frames, JSON string-array path lists, object-keyed file maps, and rejected binary/compressed uploads, plus clickable file-list badges and an always-available Uploaded Files tab on bulk-upload records
+
+### Changed
+- Renamed `Cursor` to **Grok Build** and `Grok Build` to **Grok Build CLI** across the console, setup wizard, and documentation while preserving existing `Cursor` config path detection and internal route compatibility
+- Read Windows system root certificates directly from the Win32 `crypt32.dll` `ROOT` store before falling back to external commands
+
+### Fixed
+- Restrict `FileEditsOnly` tool-name binding to top-level tool-call envelopes so nested `name` keys in tool arguments cannot bypass secret withholding
+- Fix All-Hide quoted-literal parity after empty strings, single-character literals, Rust lifetimes, and `//` comments, and merge overlapping token intervals during camouflage
+- Preserve shifted protected ranges across desensitization and remasking passes, sort session secrets longest-first, and run a second JSON leaf pass so secrets discovered later in an object are masked in earlier fields too
+- Flush buffered OpenAI Chat tool names before `arguments` during SSE streaming, and keep Anthropic `ping` events from flushing deferred `content_block_stop` frames
+- Block non-canonical IPv4 forms (`127.1`, integer, octal, hex) and extended IPv6 non-public ranges in SSRF checks, validate DNS policy before dialing upstream HTTP proxies, and fail closed on unsupported outbound Protobuf compression
+- Support `Content-Encoding: gzip/deflate` multipart inspection, multi-member gzip streams, RFC 5987 filenames, and ZIP64 central directories
+- Preserve original shared-env backups on single-harness reconnect, retarget local ports without clobbering original upstreams or backups, keep user-added settings when removing auto-created files, guard unterminated shell profile markers, and defer `.raw` snapshot cleanup until disconnect completes
+- Fix macOS `/var`/`/tmp`/`/etc` symlink validation, LaunchAgent `bootout` and `SuccessfulExit` handling, stale-file cleanup on upgrade, Windows verbatim path comparison, startup proxy rollback on desktop bind failure, and bootstrap token redaction in fallback logs
+- Fix frontend ETag/polling races, concurrent config save ordering, frameless titlebar double-click maximize, non-dismissible dialog lock states, update error precedence, and setup locale formatting
+
 ## [0.6.0] - 2026-12-13
 
 ### Added
