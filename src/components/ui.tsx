@@ -292,14 +292,18 @@ export function Field({ label, hint, error, children, htmlFor }: { label: string
   );
 }
 
-export function Dialog({ open, onClose, title, description, children, footer, width = 'max-w-lg' }: {
-  open: boolean; onClose: () => void; title: string; description?: ReactNode; children?: ReactNode; footer?: ReactNode; width?: string;
+export function Dialog({ open, onClose, title, description, children, footer, width = 'max-w-lg', dismissible = true }: {
+  open: boolean; onClose: () => void; title: string; description?: ReactNode; children?: ReactNode; footer?: ReactNode; width?: string; dismissible?: boolean;
 }) {
   const { t } = useI18n();
   const dialogRef = useRef<HTMLDialogElement>(null);
   const [titleId, descId] = [useId(), useId()];
   const onCloseRef = useRef(onClose);
+  const dismissibleRef = useRef(dismissible);
+  const openRef = useRef(open);
   onCloseRef.current = onClose;
+  dismissibleRef.current = dismissible;
+  openRef.current = open;
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -315,7 +319,18 @@ export function Dialog({ open, onClose, title, description, children, footer, wi
   useEffect(() => {
     const dialog = dialogRef.current;
     if (!dialog) return;
-    const handleClose = () => { dialog.returnValue = ''; onCloseRef.current(); };
+    const handleCancel = (e: Event) => {
+      if (!dismissibleRef.current) e.preventDefault();
+    };
+    const handleClose = () => {
+      dialog.returnValue = '';
+      if (!dismissibleRef.current && openRef.current) {
+        dialog.showModal();
+        return;
+      }
+      onCloseRef.current();
+    };
+    dialog.addEventListener('cancel', handleCancel);
     dialog.addEventListener('close', handleClose);
     let cleanupOutside: (() => void) | undefined;
     if (!('closedBy' in HTMLDialogElement.prototype)) {
@@ -324,13 +339,17 @@ export function Dialog({ open, onClose, title, description, children, footer, wi
         const r = dialog.getBoundingClientRect();
         return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
       };
-      const onDown = (e: PointerEvent) => { pressedOutside = isOutside(e); };
-      const onUp = (e: PointerEvent) => { if (pressedOutside && isOutside(e)) dialog.close(); pressedOutside = false; };
+      const onDown = (e: PointerEvent) => { pressedOutside = dismissibleRef.current && isOutside(e); };
+      const onUp = (e: PointerEvent) => { if (dismissibleRef.current && pressedOutside && isOutside(e)) dialog.close(); pressedOutside = false; };
       dialog.addEventListener('pointerdown', onDown);
       dialog.addEventListener('pointerup', onUp);
       cleanupOutside = () => { dialog.removeEventListener('pointerdown', onDown); dialog.removeEventListener('pointerup', onUp); };
     }
-    return () => { dialog.removeEventListener('close', handleClose); cleanupOutside?.(); };
+    return () => {
+      dialog.removeEventListener('cancel', handleCancel);
+      dialog.removeEventListener('close', handleClose);
+      cleanupOutside?.();
+    };
   }, []);
 
   return (
@@ -338,7 +357,7 @@ export function Dialog({ open, onClose, title, description, children, footer, wi
       ref={dialogRef}
       aria-labelledby={titleId}
       aria-describedby={description ? descId : undefined}
-      {...({ closedby: 'any' } as Record<string, unknown>)}
+      {...(dismissible ? ({ closedby: 'any' } as Record<string, unknown>) : {})}
       className={cx('hg-dialog m-auto max-h-[calc(100vh-3rem)] w-[calc(100vw-3rem)] flex-col overflow-hidden rounded-2xl border border-line-strong/80 bg-surface p-0 shadow-overlay open:flex', width)}
     >
       <header className="flex shrink-0 items-start justify-between gap-4 border-b border-line/75 px-6 py-4">
@@ -346,7 +365,7 @@ export function Dialog({ open, onClose, title, description, children, footer, wi
           <h2 id={titleId} className="text-[15px] font-semibold tracking-tight text-fg">{title}</h2>
           {description && <div id={descId} className="mt-1 text-xs leading-5 text-fg-muted">{description}</div>}
         </div>
-        <IconButton label={t('common.close')} icon={<X size={16} />} onClick={() => dialogRef.current?.close()} className="-mr-1.5 -mt-0.5" />
+        <IconButton label={t('common.close')} icon={<X size={16} />} disabled={!dismissible} onClick={() => dismissible && dialogRef.current?.close()} className="-mr-1.5 -mt-0.5" />
       </header>
       {children && <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5">{children}</div>}
       {footer && <footer className="flex shrink-0 justify-end gap-2 border-t border-line/75 bg-surface-2/50 px-6 py-3.5">{footer}</footer>}
@@ -359,9 +378,9 @@ export function ConfirmDialog({ open, onClose, onConfirm, title, description, co
 }) {
   const { t } = useI18n();
   return (
-    <Dialog open={open} onClose={onClose} title={title} description={description} width="max-w-md" footer={
+    <Dialog open={open} onClose={onClose} dismissible={!busy} title={title} description={description} width="max-w-md" footer={
       <>
-        <Button onClick={onClose} data-autofocus>{t('common.cancel')}</Button>
+        <Button disabled={busy} onClick={onClose} data-autofocus>{t('common.cancel')}</Button>
         <Button variant="danger" onClick={onConfirm} disabled={busy}>{confirmLabel}</Button>
       </>
     } />

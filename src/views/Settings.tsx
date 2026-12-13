@@ -102,25 +102,25 @@ export function Settings() {
               <div className="min-w-0">
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="text-sm font-medium text-fg">{t('settings.updatesCurrentLabel', { version: updateInfo?.currentVersion ?? status?.version ?? '—' })}</span>
-                  {updateInfo?.updateAvailable ? (
+                  {updateError ? (
+                    <Badge tone="warn">{t('settings.updatesFailed')}</Badge>
+                  ) : updateInfo?.updateAvailable ? (
                     <Badge tone="brand" dot>{t('settings.updatesAvailable', { version: updateInfo.latestVersion })}</Badge>
                   ) : updateInfo ? (
                     <Badge tone="neutral"><CheckCircle size={12} weight="fill" className="text-ok" />{t('settings.updatesUpToDate')}</Badge>
-                  ) : updateError ? (
-                    <Badge tone="warn">{t('settings.updatesFailed')}</Badge>
                   ) : null}
                 </div>
-                {formattedCheckedAt ? (
+                {updateError ? (
+                  <p className="mt-0.5 truncate text-xs text-danger" title={updateError}>{updateError}</p>
+                ) : formattedCheckedAt ? (
                   <p className="mt-0.5 text-xs text-fg-subtle">{t('settings.updatesLastChecked', { time: formattedCheckedAt })}</p>
-                ) : updateError ? (
-                  <p className="mt-0.5 truncate text-xs text-fg-subtle" title={updateError}>{updateError}</p>
                 ) : null}
               </div>
 
               <div className="flex shrink-0 items-center gap-2">
-                {updateInfo?.updateAvailable && (
+                {updateInfo?.updateAvailable && updateInfo.downloadUrl && (
                   <Button
-                    size="sm" variant="primary" disabled={downloadingUpdate}
+                    size="sm" variant="primary" disabled={downloadingUpdate || checkingUpdates}
                     icon={downloadingUpdate ? <ArrowsClockwise size={14} className="animate-spin" /> : <DownloadSimple size={14} />}
                     onClick={() => void downloadUpdate()}
                   >
@@ -135,7 +135,9 @@ export function Settings() {
 
             {(downloadedUpdate || downloadUpdateError) && (
               <div className="flex flex-wrap items-center justify-between gap-3 bg-surface-2/40 px-4 py-2.5 text-xs">
-                {downloadedUpdate ? (
+                {downloadUpdateError ? (
+                  <span className="text-danger">{downloadUpdateError}</span>
+                ) : downloadedUpdate ? (
                   <>
                     <div className="min-w-0">
                       <span className="font-medium text-fg">
@@ -146,7 +148,7 @@ export function Settings() {
                     </div>
                     <CopyButton compact text={downloadedUpdate.filePath} label={t('settings.updatesCopyPath')} />
                   </>
-                ) : <span className="text-danger">{downloadUpdateError}</span>}
+                ) : null}
               </div>
             )}
 

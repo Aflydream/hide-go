@@ -198,7 +198,8 @@ function ConflictResolutionModal() {
   return (
     <Dialog
       open={Boolean(conflict)}
-      onClose={() => conflict && void run('dismiss', () => resolveConflict(conflict.id, 'dismiss'))}
+      dismissible={busy === null}
+      onClose={() => { if (busy !== null || !conflict) return; void run('dismiss', () => resolveConflict(conflict.id, 'dismiss')); }}
       title={t('conflict.title')}
       description={t('conflict.description')}
       width="max-w-lg"
@@ -252,7 +253,7 @@ function Shell() {
   );
   return (
     <WindowFrame title={t('shell.appName')} badge={status ? `v${status.version}` : undefined} statusSlot={statusChip} minWidthClass="min-w-[960px]">
-      <a href="#main" className="sr-only focus:not-sr-only focus:fixed focus:left-3 focus:top-12 focus:z-[70] focus:rounded-lg focus:border focus:border-line-strong focus:bg-surface focus:px-3 focus:py-2 focus:text-sm">{t('shell.skipToContent')}</a>
+      <a href="#main" onClick={(e) => { e.preventDefault(); document.getElementById('main')?.focus(); }} className="sr-only focus:not-sr-only focus:fixed focus:left-3 focus:top-12 focus:z-[70] focus:rounded-lg focus:border focus:border-line-strong focus:bg-surface focus:px-3 focus:py-2 focus:text-sm">{t('shell.skipToContent')}</a>
       <div className="flex min-h-0 flex-1 bg-bg">
         <Sidebar navItems={navItems} />
         <div className="flex min-w-0 flex-1 flex-col pb-2.5 pr-2.5">

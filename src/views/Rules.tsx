@@ -34,6 +34,7 @@ function RuleEditor({ draft, onChange, onDone }: { draft: Draft; onChange: (d: D
   const [check, setCheck] = useState<{ pattern: string; sample: string; result: RuleValidation } | null>(null);
   const [checkError, setCheckError] = useState<{ pattern: string; message: string } | null>(null);
   const [submitted, setSubmitted] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
   const pattern = draft.pattern.trim();
   const debouncedPattern = useDebounced(pattern, 300);
   const debouncedSample = useDebounced(draft.sample, 300);
@@ -61,24 +62,30 @@ function RuleEditor({ draft, onChange, onDone }: { draft: Draft; onChange: (d: D
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
+    if (submitting || saving) return;
     setSubmitted(true);
     if (!draft.name.trim() || !pattern || hintError) return;
-    let verdict: RuleValidation;
+    setSubmitting(true);
     try {
-      verdict = await api.validateRule(pattern, draft.sample || undefined);
-      setCheck({ pattern, sample: draft.sample, result: verdict });
-      setCheckError(null);
-    } catch (err) {
-      setCheck(null);
-      setCheckError({ pattern, message: (err as Error).message });
-      return;
+      let verdict: RuleValidation;
+      try {
+        verdict = await api.validateRule(pattern, draft.sample || undefined);
+        setCheck({ pattern, sample: draft.sample, result: verdict });
+        setCheckError(null);
+      } catch (err) {
+        setCheck(null);
+        setCheckError({ pattern, message: (err as Error).message });
+        return;
+      }
+      if (!verdict.valid || !configRef.current) return;
+      const latest = configRef.current;
+      const existing = latest.customRules.find((r) => r.id === draft.id);
+      const rule: CustomRule = { id: existing?.id ?? `rule-${randomHex(4)}`, name: draft.name.trim(), pattern, replacementHint: trimmedHint, enabled: existing?.enabled ?? true };
+      const customRules = existing ? latest.customRules.map((r) => (r.id === rule.id ? rule : r)) : [...latest.customRules, rule];
+      if (await saveConfig({ ...latest, customRules }, t(existing ? 'rules.updatedToast' : 'rules.addedToast'))) onDone();
+    } finally {
+      setSubmitting(false);
     }
-    if (!verdict.valid || !configRef.current) return;
-    const latest = configRef.current;
-    const existing = latest.customRules.find((r) => r.id === draft.id);
-    const rule: CustomRule = { id: existing?.id ?? `rule-${randomHex(4)}`, name: draft.name.trim(), pattern, replacementHint: trimmedHint, enabled: existing?.enabled ?? true };
-    const customRules = existing ? latest.customRules.map((r) => (r.id === rule.id ? rule : r)) : [...latest.customRules, rule];
-    if (await saveConfig({ ...latest, customRules }, t(existing ? 'rules.updatedToast' : 'rules.addedToast'))) onDone();
   };
 
   return (
@@ -111,7 +118,7 @@ function RuleEditor({ draft, onChange, onDone }: { draft: Draft; onChange: (d: D
         )}
         <div className="flex justify-end gap-2 border-t border-line pt-4">
           {draft.id && <Button onClick={onDone}>{t('common.cancel')}</Button>}
-          <Button type="submit" variant="primary" icon={draft.id ? undefined : <Plus size={14} weight="bold" />} disabled={saving}>
+          <Button type="submit" variant="primary" icon={draft.id ? undefined : <Plus size={14} weight="bold" />} disabled={saving || submitting}>
             {t(draft.id ? 'rules.saveChanges' : 'rules.addRule')}
           </Button>
         </div>

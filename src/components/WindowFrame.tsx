@@ -95,7 +95,7 @@ export function WindowFrame({ title, badge, resizable = true, minWidthClass = 'm
     return () => window.removeEventListener('hidego-maximized', onMax);
   }, []);
 
-  const handleDragStart = (e: React.PointerEvent<HTMLDivElement>) => {
+  const handleDragStart = (e: React.MouseEvent<HTMLDivElement>) => {
     if (!isNative || e.button !== 0 || (e.target as HTMLElement).closest('button, a, input, select, [data-no-drag="true"]')) return;
     if (e.detail === 2 && resizable) win?.toggleMaximize();
     else win?.drag();
@@ -110,7 +110,7 @@ export function WindowFrame({ title, badge, resizable = true, minWidthClass = 'm
           ))}
         </div>
       )}
-      <div onPointerDown={handleDragStart} className="flex h-10 shrink-0 select-none items-center justify-between gap-3 bg-bg pl-3.5 pr-0">
+      <div onMouseDown={handleDragStart} className="flex h-10 shrink-0 select-none items-center justify-between gap-3 bg-bg pl-3.5 pr-0">
         <div className="flex min-w-0 items-center gap-2.5">
           <img src={logoMark} alt="" className="h-[18px] w-[18px] shrink-0 rounded-[4px]" />
           <span className="truncate text-[13px] font-semibold tracking-tight text-fg">{title}</span>
