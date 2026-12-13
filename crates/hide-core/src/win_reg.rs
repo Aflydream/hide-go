@@ -289,6 +289,9 @@ impl RegKey {
 }
 
 pub fn delete_hkcu_tree(subkey: &str) -> Result<(), String> {
+    if subkey.trim().is_empty() {
+        return Err("refusing to delete root HKCU key".to_string());
+    }
     let w = to_wide(subkey);
     let st = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, w.as_ptr()) };
     if st == 0 || st == ERROR_FILE_NOT_FOUND || st == 3 {

@@ -360,7 +360,7 @@ pub fn activate_system_proxy_with(
     }
     let _guard = SYS_PROXY_LOCK.lock();
     let cur = adapter.read_current()?;
-    let cur_env = adapter.read_user_env(MANAGED_USER_ENV_KEYS).unwrap_or_default();
+    let cur_env = adapter.read_user_env(MANAGED_USER_ENV_KEYS)?;
     let existing = load_backup(backup_path);
     let already_hidego = snapshot_points_to_port(&cur, proxy_port)
         || existing
@@ -410,9 +410,20 @@ pub fn activate_system_proxy_with(
         .filter_map(|(k, v)| v.as_ref().map(|s| (k.clone(), s.clone())))
         .collect();
 
+    let env_chained_upstream = ["HTTPS_PROXY", "HTTP_PROXY"].into_iter().find_map(|k| {
+        user_env_backup
+            .get(k)
+            .and_then(|v| v.as_deref())
+            .and_then(parse_proxy_server)
+            .filter(|u| !is_self_proxy(u, proxy_port))
+    });
+
     let backup = match (already_hidego, existing) {
         (true, Some(mut prev)) => {
             prev.active_port = proxy_port;
+            if prev.chained_upstream_proxy.is_none() {
+                prev.chained_upstream_proxy = env_chained_upstream;
+            }
             prev.user_env_backup = user_env_backup;
             prev.applied_user_env = applied_user_env;
             prev.user_env_expand_keys = user_env_expand_keys;
@@ -422,7 +433,7 @@ pub fn activate_system_proxy_with(
             proxy_enable: 0,
             proxy_server: None,
             proxy_override: cur.proxy_override.clone(),
-            chained_upstream_proxy: None,
+            chained_upstream_proxy: env_chained_upstream,
             active_port: proxy_port,
             user_env_backup,
             applied_user_env,
@@ -439,7 +450,8 @@ pub fn activate_system_proxy_with(
                         .and_then(parse_proxy_server)
                         .filter(|u| !is_self_proxy(u, proxy_port))
                 })
-                .flatten(),
+                .flatten()
+                .or(env_chained_upstream),
             active_port: proxy_port,
             user_env_backup,
             applied_user_env,
@@ -506,22 +518,29 @@ fn restore_system_proxy_locked(
             })?;
         }
         if !backup.user_env_backup.is_empty() {
-            let cur_env = adapter.read_user_env(MANAGED_USER_ENV_KEYS).unwrap_or_default();
-            let mut restores = BTreeMap::new();
-            for (key, orig_val) in &backup.user_env_backup {
-                if let Some(cur_val) = cur_env.get(key).and_then(|v| v.as_deref()) {
-                    let owned = backup.applied_user_env.get(key).is_some_and(|a| cur_val == a)
-                        || value_looks_like_hidego_env(key, cur_val, backup.active_port);
-                    if owned {
-                        restores.insert(key.clone(), orig_val.clone());
+            match adapter.read_user_env(MANAGED_USER_ENV_KEYS) {
+                Ok(cur_env) => {
+                    let mut restores = BTreeMap::new();
+                    for (key, orig_val) in &backup.user_env_backup {
+                        if let Some(cur_val) = cur_env.get(key).and_then(|v| v.as_deref()) {
+                            let owned = backup.applied_user_env.get(key).is_some_and(|a| cur_val == a)
+                                || value_looks_like_hidego_env(key, cur_val, backup.active_port);
+                            if owned {
+                                restores.insert(key.clone(), orig_val.clone());
+                            }
+                        }
+                    }
+                    if !restores.is_empty() {
+                        if let Err(err) =
+                            adapter.write_user_env_with_options(&restores, &backup.user_env_expand_keys, broadcast)
+                        {
+                            tracing::warn!("failed to restore managed user environment variables: {err}");
+                            env_restore_failed = true;
+                        }
                     }
                 }
-            }
-            if !restores.is_empty() {
-                if let Err(err) =
-                    adapter.write_user_env_with_options(&restores, &backup.user_env_expand_keys, broadcast)
-                {
-                    tracing::warn!("failed to restore managed user environment variables: {err}");
+                Err(err) => {
+                    tracing::warn!("failed to read managed user environment variables during restore: {err}");
                     env_restore_failed = true;
                 }
             }
