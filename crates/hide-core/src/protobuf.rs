@@ -6,7 +6,7 @@ use crate::desensitizer::DesensitizeSession;
 use crate::restore::restore_response;
 use crate::scanner::ProjectScanner;
 use crate::vault::{mask_preview, reserialize_like, Matcher, PrivacyVault};
-use flate2::{read::GzDecoder, write::GzEncoder, Compression};
+use flate2::{read::MultiGzDecoder, write::GzEncoder, Compression};
 use std::borrow::Cow;
 use std::io::{Read, Write};
 use std::sync::Arc;
@@ -65,6 +65,7 @@ pub struct ProtobufOutboundResult {
     pub local_preview: String,
     pub vendor_preview: String,
     pub stripped_content_encoding: bool,
+    pub uninspectable_error: Option<String>,
 }
 
 #[derive(Debug)]
@@ -500,7 +501,7 @@ fn transform_pb_outbound_recursive(bytes: &[u8], st: &mut OutboundWalkState<'_>,
 #[cfg(test)]
 fn gunzip_limited(data: &[u8], limit: usize) -> Option<Vec<u8>> {
     let mut out = Vec::new();
-    GzDecoder::new(data)
+    MultiGzDecoder::new(data)
         .take((limit + 1) as u64)
         .read_to_end(&mut out)
         .ok()?;
@@ -524,7 +525,7 @@ pub(crate) fn decompress_http_encoding(enc: &str, body: &[u8], limit: usize) -> 
     let max_read = (limit + 1) as u64;
     match enc.trim().to_ascii_lowercase().as_str() {
         "gzip" | "x-gzip" => {
-            GzDecoder::new(body).take(max_read).read_to_end(&mut out).ok()?;
+            MultiGzDecoder::new(body).take(max_read).read_to_end(&mut out).ok()?;
         }
         "deflate" => {
             if flate2::read::ZlibDecoder::new(body)
@@ -602,6 +603,7 @@ fn transform_enveloped_outbound(
         let plain: Cow<'_, [u8]> = if compressed {
             match decompress_frame_payload(frame_encoding, payload, MAX_FRAME_LEN) {
                 Some(v) => Cow::Owned(v),
+                None if st.cfg.mode != PrivacyMode::AuditOnly => return None,
                 None => {
                     write_envelope_frame(&mut out, flags, payload);
                     continue;
@@ -664,6 +666,8 @@ pub fn transform_protobuf_outbound(
     };
 
     let mut fallback_after_mutation = false;
+    let mut uninspectable_error: Option<String> = None;
+    let protecting = cfg.mode != PrivacyMode::AuditOnly;
     let (vendor_body, stripped_content_encoding) = match framing {
         ProtobufFraming::Unary => {
             if let Some(enc) = content_encoding.filter(|e| !e.eq_ignore_ascii_case("identity")) {
@@ -678,6 +682,11 @@ pub fn transform_protobuf_outbound(
                         }
                     }
                 } else {
+                    if protecting && !raw_body.is_empty() {
+                        uninspectable_error = Some(format!(
+                            "unsupported or oversized compressed protobuf Content-Encoding: {enc}"
+                        ));
+                    }
                     (raw_body.to_vec(), false)
                 }
             } else {
@@ -695,6 +704,10 @@ pub fn transform_protobuf_outbound(
         _ => match transform_enveloped_outbound(framing, raw_body, frame_encoding, &mut st) {
             Some(transformed) => (transformed, false),
             None => {
+                if protecting && !raw_body.is_empty() {
+                    uninspectable_error =
+                        Some("compressed or malformed RPC envelope cannot be inspected in protecting mode".to_string());
+                }
                 fallback_after_mutation = st.mutated;
                 st.mutated = false;
                 (raw_body.to_vec(), false)
@@ -702,7 +715,9 @@ pub fn transform_protobuf_outbound(
         },
     };
 
-    let action_taken = if fallback_after_mutation {
+    let action_taken = if uninspectable_error.is_some() {
+        "rejected+uninspectable_request_body"
+    } else if fallback_after_mutation {
         "protobuf-frame-error"
     } else if cfg.mode == PrivacyMode::AuditOnly {
         "protobuf-audited"
@@ -723,6 +738,7 @@ pub fn transform_protobuf_outbound(
         local_preview: st.local_preview,
         vendor_preview: st.vendor_preview,
         stripped_content_encoding,
+        uninspectable_error,
     }
 }
 
@@ -1294,8 +1310,6 @@ impl GrpcStreamRestorer {
                             let (intact_restored, _, _) = restore_response(&matcher, &working_text, self.policy);
                             let (trimmed_restored, count, withheld) =
                                 restore_response(&matcher, &head_json, self.policy);
-                            self.restored_count += count;
-                            self.withheld_count += withheld;
                             if self.try_hold(
                                 flags,
                                 intact_restored.into_bytes(),
@@ -1303,6 +1317,8 @@ impl GrpcStreamRestorer {
                                 trailing_prefix,
                                 compressed,
                             ) {
+                                self.restored_count += count;
+                                self.withheld_count += withheld;
                                 continue;
                             }
                         }
@@ -1332,11 +1348,11 @@ impl GrpcStreamRestorer {
                         let intact_restored = restore_pb_recursive(&plain, &mut intact_walk, 0)
                             .flatten()
                             .unwrap_or_else(|| plain.to_vec());
-                        self.restored_count += head_walk.restored_count;
-                        self.withheld_count += head_walk.withheld_count;
-                        append_preview(&mut self.vendor_preview, &intact_walk.vendor_preview);
-                        append_preview(&mut self.local_preview, &head_walk.local_preview);
                         if self.try_hold(flags, intact_restored, trimmed_restored, trailing_prefix, compressed) {
+                            self.restored_count += head_walk.restored_count;
+                            self.withheld_count += head_walk.withheld_count;
+                            append_preview(&mut self.vendor_preview, &intact_walk.vendor_preview);
+                            append_preview(&mut self.local_preview, &head_walk.local_preview);
                             continue;
                         }
                     }
@@ -1525,9 +1541,20 @@ impl GrpcStreamDesensitizer {
                     None => raw_frame.to_vec(),
                 };
             out.extend_from_slice(&transformed);
+            const MAX_STREAM_FINDINGS: usize = 256;
             let mut m = self.metrics.lock();
             m.mutated |= st.mutated;
-            m.findings.extend(st.findings);
+            for f in st.findings {
+                if let Some(ex) = m
+                    .findings
+                    .iter_mut()
+                    .find(|e| e.replacement_token == f.replacement_token)
+                {
+                    ex.count = ex.count.saturating_add(f.count);
+                } else if m.findings.len() < MAX_STREAM_FINDINGS {
+                    m.findings.push(f);
+                }
+            }
             append_preview(&mut m.local_preview, &st.local_preview);
             append_preview(&mut m.vendor_preview, &st.vendor_preview);
         }
@@ -1944,5 +1971,39 @@ mod tests {
             panic!("expected LenDelim")
         };
         assert!(std::str::from_utf8(inner_bytes).unwrap().starts_with(": sk-"));
+    }
+
+    #[test]
+    fn outbound_protobuf_fails_closed_on_unsupported_compression_and_handles_multi_member_gzip() {
+        let cfg = HideConfig::default();
+        let vault = PrivacyVault::new();
+        let res = transform_protobuf_outbound(
+            ProtobufFraming::Unary,
+            b"opaque-zstd-bytes",
+            Some("zstd"),
+            None,
+            TrafficCategory::InteractivePrompt,
+            &cfg,
+            &vault,
+            None,
+        );
+        assert!(res.uninspectable_error.is_some());
+
+        let mut member1 = Vec::new();
+        {
+            let mut enc = flate2::write::GzEncoder::new(&mut member1, flate2::Compression::default());
+            std::io::Write::write_all(&mut enc, &encode_string_field(1, "part1")).unwrap();
+            enc.finish().unwrap();
+        }
+        let mut member2 = Vec::new();
+        {
+            let mut enc = flate2::write::GzEncoder::new(&mut member2, flate2::Compression::default());
+            std::io::Write::write_all(&mut enc, &encode_string_field(2, "part2")).unwrap();
+            enc.finish().unwrap();
+        }
+        member1.extend_from_slice(&member2);
+        let decoded = decompress_http_encoding("gzip", &member1, 64 * 1024).unwrap();
+        let fields = parse_pb_message(&decoded).unwrap();
+        assert_eq!(fields.len(), 2);
     }
 }
