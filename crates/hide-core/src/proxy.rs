@@ -405,6 +405,19 @@ impl GatewayState {
         if is_loopback || self.allow_loopback_for_tests || !self.use_system_upstream_proxy {
             return (direct, None);
         }
+        if allow_operator_private {
+            let norm = target_host.trim().trim_matches(['[', ']']).to_ascii_lowercase();
+            let is_private_host = !norm.contains('.')
+                || norm.ends_with(".local")
+                || norm.ends_with(".lan")
+                || norm.ends_with(".internal")
+                || norm
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(crate::connect::is_non_public_ip);
+            if is_private_host {
+                return (direct, None);
+            }
+        }
         if let Some(proxy_url) = detect_upstream_proxy_for_host(self.bound_port(), Some(target_host)) {
             if let Some(proxied) = self.cached_upstream_proxy_client(&proxy_url) {
                 return (proxied, Some(direct));
@@ -1957,8 +1970,13 @@ async fn fetch_latest_release_with_zh_fallback(
         .unwrap_or((None, None));
     let update_available = is_newer_version(current_version, &latest_version);
     if release_notes_zh.is_none() && update_available {
+        let safe_tag = !raw_tag.is_empty()
+            && !raw_tag.contains("..")
+            && raw_tag
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-'));
         let fallback_url = zh_changelog_url_override.map(str::to_owned).or_else(|| {
-            url.starts_with("https://api.github.com/")
+            (safe_tag && url.starts_with("https://api.github.com/"))
                 .then(|| format!("{UPDATE_ZH_CHANGELOG_RAW_BASE}/{raw_tag}/CHANGELOG.zh-CN.md"))
         });
         if let Some(zh_url) = fallback_url {
@@ -2199,7 +2217,10 @@ async fn download_update_artifact_to_dir(
     }
     let part_path = dest_dir.join(format!(".{asset_name}.{}.part", Uuid::new_v4().simple()));
     let mut part_guard = TempPartGuard(Some(part_path.clone()));
-    let mut file = std::fs::File::create(&part_path)
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&part_path)
         .map_err(|e| UpdateFetchError::non_transport(format!("failed to create download file: {e}")))?;
 
     let (mut hasher, mut total_bytes) = (Sha256::new(), 0u64);
@@ -2214,7 +2235,7 @@ async fn download_update_artifact_to_dir(
         file.write_all(&chunk)
             .map_err(|e| UpdateFetchError::non_transport(format!("failed to write update file: {e}")))?;
     }
-    file.flush()
+    file.sync_all()
         .map_err(|e| UpdateFetchError::non_transport(format!("failed to flush update file: {e}")))?;
     drop(file);
 
@@ -2224,11 +2245,24 @@ async fn download_update_artifact_to_dir(
             "SHA-256 verification failed for v{version} (expected {expected_sha}, got {actual_sha})"
         )));
     }
-    if final_path.exists() {
-        let _ = std::fs::remove_file(&final_path);
+    if let Err(err) = std::fs::rename(&part_path, &final_path) {
+        #[cfg(windows)]
+        {
+            if final_path.exists() {
+                let _ = std::fs::remove_file(&final_path);
+                std::fs::rename(&part_path, &final_path)
+                    .map_err(|e| UpdateFetchError::non_transport(format!("failed to finalize update file: {e}")))?;
+            } else {
+                return Err(UpdateFetchError::non_transport(format!(
+                    "failed to finalize update file: {err}"
+                )));
+            }
+        }
+        #[cfg(not(windows))]
+        return Err(UpdateFetchError::non_transport(format!(
+            "failed to finalize update file: {err}"
+        )));
     }
-    std::fs::rename(&part_path, &final_path)
-        .map_err(|e| UpdateFetchError::non_transport(format!("failed to finalize update file: {e}")))?;
     part_guard.0 = None;
     Ok((final_path, total_bytes, actual_sha, true))
 }
@@ -2647,12 +2681,10 @@ async fn api_ca_trust_action(state: GatewayState, install: bool) -> Response {
     };
     match tokio::task::spawn_blocking(move || if install { ca.install_trust() } else { ca.remove_trust() }).await {
         Ok(Ok(status)) => {
-            let (enabled, port) = {
-                let cfg = state.config.read();
-                (cfg.system_proxy_chain, cfg.proxy_port)
-            };
+            let enabled = state.config.read().system_proxy_chain;
+            let port = state.bound_port();
             if enabled && state.use_system_upstream_proxy && !state.allow_loopback_for_tests {
-                sync_system_proxy_runtime(true, port);
+                let _ = tokio::task::spawn_blocking(move || sync_system_proxy_runtime(true, port)).await;
             }
             Json(status).into_response()
         }
@@ -2687,8 +2719,9 @@ async fn api_mitm_hosts(State(state): State<GatewayState>) -> Json<MitmHostsResp
     let mut observed: Vec<ObservedConnectHost> = state.observed_connect_hosts.read().values().cloned().collect();
     observed.sort_by_key(|b| std::cmp::Reverse(b.last_seq));
     let system_proxy_supported = cfg!(windows);
-    let system_proxy_active =
-        system_proxy_supported && !state.allow_loopback_for_tests && is_system_proxy_active_for_port(cfg.proxy_port);
+    let system_proxy_active = system_proxy_supported
+        && !state.allow_loopback_for_tests
+        && is_system_proxy_active_for_port(state.bound_port());
     Json(MitmHostsResponse {
         mitm_extra_hosts: cfg.mitm_extra_hosts,
         mitm_bypass_hosts: cfg.mitm_bypass_hosts,
@@ -2988,7 +3021,15 @@ pub(crate) async fn handle_mitm_streaming_rpc_request(
         .clone()
         .or_else(|| target_url.host_str().map(str::to_string));
     let idle_timeout = cfg.effective_upstream_idle_timeout();
-    let (client, _) = state.resolve_http_clients(host, allow_loopback && is_loopback_host_str(host), false);
+    let is_lo = allow_loopback && is_loopback_host_str(host);
+    let (client, fallback_client) = state.resolve_http_clients(host, is_lo, false);
+    if fallback_client.is_some() && !is_lo {
+        if let Err(msg) =
+            crate::connect::check_proxied_host_dns_policy(host, port, state.bound_port(), allow_loopback).await
+        {
+            return json_error(StatusCode::FORBIDDEN, "forbidden_target", msg);
+        }
+    }
 
     let req_ct_str = header_str(&headers, header::CONTENT_TYPE)
         .unwrap_or("application/grpc")
@@ -3748,6 +3789,14 @@ async fn execute_proxy_forward(
         };
     }
 
+    if fallback_client.is_some() && !allow_operator_private_upstream && !is_loopback {
+        if let Err(msg) =
+            crate::connect::check_proxied_host_dns_policy(target_host, target_port, own_port, allow_loopback).await
+        {
+            return json_error(StatusCode::FORBIDDEN, "forbidden_target", msg);
+        }
+    }
+
     let vault_scope = upstream_vendor
         .clone()
         .or_else(|| target_url.host_str().map(str::to_string));
@@ -3883,6 +3932,26 @@ async fn execute_proxy_forward(
     });
     if cfg.mode != PrivacyMode::AuditOnly && inspectable_text.is_none() && !body.is_empty() {
         let msg = "请求体经过不受支持的压缩或不是 UTF-8 文本，Hide-Go 无法检查其中的敏感数据，已拒绝转发。可切换到“仅审计”模式直通。";
+        let rej_host = target_url.host_str().map(str::to_string);
+        let rej_verdict = analyze_http_request(
+            method.as_str(),
+            rej_host.as_deref(),
+            &telemetry_path,
+            req_ct,
+            request_encoding,
+            Some(&headers),
+            body.as_ref(),
+            None,
+            category,
+            0,
+            state.endpoint_repeat_count(&endpoint_label),
+        );
+        let rej_note = format_binary_upload_manifest_note(
+            req_ct.unwrap_or("binary"),
+            body.len(),
+            &rej_verdict.uploaded_files,
+            rej_verdict.uploaded_file_total,
+        );
         state.push_record(build_record(RecordInput {
             harness,
             category,
@@ -3892,8 +3961,11 @@ async fn execute_proxy_forward(
             action_taken: "rejected+uninspectable_request_body".to_string(),
             status: StatusCode::UNSUPPORTED_MEDIA_TYPE.as_u16(),
             start,
+            local_request: &rej_note,
             local_response: msg,
             upstream_vendor,
+            precomputed_verdict: Some(rej_verdict),
+            request_bytes_override: Some(body.len()),
             client_process,
             ..RecordInput::base()
         }));
@@ -4368,6 +4440,30 @@ async fn execute_protobuf_forward(state: &GatewayState, input: ProtobufForwardIn
         }
     };
 
+    if let Some(err_msg) = transformed.uninspectable_error {
+        state.push_record(build_record(RecordInput {
+            harness,
+            category,
+            method: method.to_string(),
+            endpoint: endpoint_label,
+            mode: cfg.mode,
+            action_taken: "rejected+uninspectable_request_body".to_string(),
+            status: StatusCode::UNSUPPORTED_MEDIA_TYPE.as_u16(),
+            start,
+            local_request: &format!("[{req_ct_str}, {raw_req_len} bytes]"),
+            local_response: &err_msg,
+            upstream_vendor,
+            request_bytes_override: Some(raw_req_len),
+            client_process,
+            ..RecordInput::base()
+        }));
+        return json_error(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "uninspectable_request_body",
+            err_msg,
+        );
+    }
+
     let local_req_preview = if transformed.local_preview.is_empty() {
         format!("[{req_ct_str}, {raw_req_len} bytes]")
     } else {
@@ -4566,7 +4662,7 @@ async fn build_protobuf_upstream_response(
                     }
                     return Some((Ok::<Frame<Bytes>, std::io::Error>(Frame::trailers(trailers)), st));
                 }
-                if st.eof_flushed {
+                if st.eof_flushed || st.flushed {
                     if !st.flushed {
                         st.finish_record(false);
                     }
@@ -4598,6 +4694,7 @@ async fn build_protobuf_upstream_response(
                         }
                     },
                     Ok(Some(Err(err))) => {
+                        st.eof_flushed = true;
                         st.finish_record(true);
                         return Some((
                             Err(std::io::Error::other(format!(
@@ -4617,6 +4714,7 @@ async fn build_protobuf_upstream_response(
                         return None;
                     }
                     Err(_) => {
+                        st.eof_flushed = true;
                         st.finish_record(true);
                         return Some((
                             Err(std::io::Error::new(

@@ -264,11 +264,15 @@ fn find_kv_in_sqlite_leaf_page(page: &[u8], is_page_one: bool, target_key: &str)
         let Some((_, n2)) = read_sqlite_varint(&page[off + n1..]) else {
             continue;
         };
-        let (start, plen) = (off + n1 + n2, plen as usize);
-        if plen == 0 || start + plen > page.len() {
+        let Some(end) = usize::try_from(plen)
+            .ok()
+            .filter(|&p| p > 0)
+            .and_then(|p| (off + n1 + n2).checked_add(p))
+            .filter(|&e| e <= page.len())
+        else {
             continue;
-        }
-        let rec = &page[start..start + plen];
+        };
+        let rec = &page[off + n1 + n2..end];
         let Some((rh_len, nh)) = read_sqlite_varint(rec) else {
             continue;
         };
