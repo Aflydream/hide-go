@@ -664,7 +664,24 @@ pub fn terminate_other_hide_go_processes() -> usize {
         } else {
             "kill"
         };
-        let Ok(out) = Command::new(ps_bin).args(["-eo", "pid=,comm="]).output() else {
+        let uid = Command::new(if Path::new("/usr/bin/id").is_file() {
+            "/usr/bin/id"
+        } else {
+            "id"
+        })
+        .arg("-u")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()));
+        let mut ps_cmd = Command::new(ps_bin);
+        if let Some(u) = uid {
+            ps_cmd.args(["-u", &u, "-o", "pid=,comm="]);
+        } else {
+            ps_cmd.args(["-eo", "pid=,comm="]);
+        }
+        let Ok(out) = ps_cmd.output() else {
             return 0;
         };
         let pids: Vec<String> = String::from_utf8_lossy(&out.stdout)

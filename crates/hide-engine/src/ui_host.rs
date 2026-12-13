@@ -122,7 +122,15 @@ pub fn default_webview_data_dir() -> Option<PathBuf> {
 pub fn temp_webview_data_dir(prefix: &str, fallback_name: &str) -> (PathBuf, Option<PathBuf>) {
     match create_private_temp_dir(prefix) {
         Ok(dir) => (dir.clone(), Some(dir)),
-        Err(_) => (std::env::temp_dir().join(fallback_name), None),
+        Err(_) => {
+            let dir = std::env::temp_dir().join(format!(
+                "{fallback_name}-{}-{}",
+                std::process::id(),
+                crate::chrome_bridge::generate_csp_nonce()
+            ));
+            let _ = std::fs::create_dir_all(&dir);
+            (dir.clone(), Some(dir))
+        }
     }
 }
 

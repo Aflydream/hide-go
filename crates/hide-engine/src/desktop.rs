@@ -177,14 +177,23 @@ impl DesktopBridge {
 
     pub async fn run_desktop_app(&self) -> Result<(), Box<dyn std::error::Error>> {
         let stopped = terminate_existing_if_enabled(self.chrome.as_ref());
-        let listener = bind_loopback_with_retry(
+        let listener = match bind_loopback_with_retry(
             resolve_listen_port(&self.state),
             stopped > 0,
             self.chrome.detect_system_locale(),
         )
         .await
-        .map_err(std::io::Error::other)?;
+        {
+            Ok(l) => l,
+            Err(e) => {
+                if stopped > 0 {
+                    let _ = hide_core::system_proxy::restore_system_proxy();
+                }
+                return Err(Box::new(std::io::Error::other(e)));
+            }
+        };
         let addr = listener.local_addr()?;
+        self.state.set_bound_port(addr.port());
         self.state.config.write().proxy_port = addr.port();
         let _sys_proxy_guard = hide_core::system_proxy::SystemProxyRuntimeGuard::start(
             self.state.get_config().system_proxy_chain,
@@ -265,10 +274,21 @@ impl DesktopBridge {
             });
         });
 
-        let ui_url = rx
-            .recv()
-            .map_err(|e| format!("desktop server startup channel closed: {e}"))?
-            .map_err(|e| format!("failed to start desktop server: {e}"))?;
+        let ui_url = match rx.recv() {
+            Ok(Ok(url)) => url,
+            Ok(Err(e)) => {
+                if stopped > 0 {
+                    let _ = hide_core::system_proxy::restore_system_proxy();
+                }
+                return Err(format!("failed to start desktop server: {e}").into());
+            }
+            Err(e) => {
+                if stopped > 0 {
+                    let _ = hide_core::system_proxy::restore_system_proxy();
+                }
+                return Err(format!("desktop server startup channel closed: {e}").into());
+            }
+        };
 
         let (webview_dir, temp_webview_dir) = default_webview_data_dir()
             .map(|d| (d, None))
@@ -285,8 +305,9 @@ impl DesktopBridge {
             user_data_dir: Some(webview_dir),
         });
         if window_res.is_err() {
+            let safe_url = ui_url.split('?').next().unwrap_or(&ui_url);
             tracing::warn!(
-                "Desktop UI opened in system browser at {ui_url}; use POST /api/quit or Ctrl+C to stop gateway"
+                "Desktop UI opened in system browser at {safe_url}; use POST /api/quit or Ctrl+C to stop gateway"
             );
             spawn_fallback_watchdog(shutdown, ui_seen);
         } else {

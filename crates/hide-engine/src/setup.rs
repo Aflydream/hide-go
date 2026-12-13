@@ -656,7 +656,8 @@ fn run(
         if win_res.is_ok() {
             shutdown.notify_one();
         } else {
-            tracing::warn!("Hide-Go Setup opened in system browser at {url}");
+            let safe_url = url.split('?').next().unwrap_or(&url);
+            tracing::warn!("Hide-Go Setup opened in system browser at {safe_url}");
             spawn_fallback_watchdog(shutdown, ui_seen);
         }
         let _ = server_thread.join();
