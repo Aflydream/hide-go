@@ -36,11 +36,13 @@ export function takeBootstrapToken(windowProp: string, storageKey: string, allow
 
 export function createJsonClient(token: string, tokenHeader: string) {
   const etags = new Map<string, string>();
+  const etagGen = new Map<string, number>();
 
   async function rawFetch(path: string, init: RequestInit = {}, conditional = false): Promise<Response | typeof NOT_MODIFIED> {
     const headers = new Headers(init.headers);
     if (token) headers.set(tokenHeader, token);
     if (init.body && !headers.has('Content-Type')) headers.set('Content-Type', 'application/json');
+    const reqGen = conditional ? (etagGen.get(path) ?? 0) : 0;
     if (conditional) {
       const prev = etags.get(path);
       if (prev) headers.set('If-None-Match', prev);
@@ -61,7 +63,7 @@ export function createJsonClient(token: string, tokenHeader: string) {
       if (res.status === 401) message = translate(getActiveLocale(), 'api.invalidToken');
       throw new ApiError(res.status, message);
     }
-    if (conditional) {
+    if (conditional && (etagGen.get(path) ?? 0) === reqGen) {
       const next = res.headers.get('ETag');
       if (next) etags.set(path, next);
     }
@@ -78,6 +80,9 @@ export function createJsonClient(token: string, tokenHeader: string) {
       const res = await rawFetch(path, {}, true);
       return res === NOT_MODIFIED ? NOT_MODIFIED : ((await res.json()) as T);
     },
-    clearEtag: (path: string) => etags.delete(path),
+    clearEtag: (path: string) => {
+      etagGen.set(path, (etagGen.get(path) ?? 0) + 1);
+      etags.delete(path);
+    },
   };
 }

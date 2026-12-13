@@ -9,7 +9,9 @@ export function runViewTransition(update: () => void, onDone?: () => void) {
     return;
   }
   const t = document.startViewTransition(() => flushSync(update));
-  if (onDone) t.finished.finally(onDone);
+  t.ready.catch(() => {});
+  if (onDone) t.finished.then(onDone, () => {});
+  else t.finished.catch(() => {});
 }
 
 /** Persistent localStorage preference synced across tabs. */
@@ -47,6 +49,7 @@ export function usePoll<T>(fetcher: () => Promise<T | typeof NOT_MODIFIED>, inte
   const [error, setError] = useState<Error | null>(null);
   const [loading, setLoading] = useState(true);
   const inFlight = useRef<Promise<T | typeof NOT_MODIFIED> | null>(null);
+  const genRef = useRef(0);
   const mounted = useRef(true);
   const fetcherRef = useRef(fetcher);
   fetcherRef.current = fetcher;
@@ -56,36 +59,41 @@ export function usePoll<T>(fetcher: () => Promise<T | typeof NOT_MODIFIED>, inte
     return () => { mounted.current = false; };
   }, []);
 
-  const refresh = useCallback(async () => {
-    if (inFlight.current) return inFlight.current;
+  const runFetch = useCallback((force: boolean) => {
+    if (!force && inFlight.current) return inFlight.current;
+    const gen = ++genRef.current;
     const p = (async () => {
       try {
         const next = await fetcherRef.current();
-        if (mounted.current) {
+        if (mounted.current && gen === genRef.current) {
           if (next !== NOT_MODIFIED) setData(next);
           setError(null);
         }
         return next;
       } catch (e) {
-        if (mounted.current) setError(e as Error);
+        if (mounted.current && gen === genRef.current) setError(e as Error);
         throw e;
       } finally {
-        inFlight.current = null;
-        if (mounted.current) setLoading(false);
+        if (gen === genRef.current) {
+          inFlight.current = null;
+          if (mounted.current) setLoading(false);
+        }
       }
     })();
     inFlight.current = p;
     return p;
   }, []);
 
+  const refresh = useCallback(() => runFetch(true), [runFetch]);
+
   useEffect(() => {
     if (!enabled) return;
-    refresh().catch(() => {});
-    const tick = () => { if (!document.hidden) refresh().catch(() => {}); };
+    runFetch(false).catch(() => {});
+    const tick = () => { if (!document.hidden) runFetch(false).catch(() => {}); };
     const timer = window.setInterval(tick, intervalMs);
     document.addEventListener('visibilitychange', tick);
     return () => { window.clearInterval(timer); document.removeEventListener('visibilitychange', tick); };
-  }, [enabled, intervalMs, refresh]);
+  }, [enabled, intervalMs, runFetch]);
 
   return { data, error, loading, refresh, setData };
 }

@@ -64,7 +64,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const [downloadingUpdate, setDownloadingUpdate] = useState(false);
   const [downloadedUpdate, setDownloadedUpdate] = useState<UpdateDownloadResult | null>(null);
   const [downloadUpdateError, setDownloadUpdateError] = useState<string | null>(null);
-  const saveSeq = useRef(0), confirmedConfig = useRef<HideConfig | null>(null), syncedLang = useRef(false), autoCheckDone = useRef(false);
+  const confirmedConfig = useRef<HideConfig | null>(null), syncedLang = useRef(false), autoCheckDone = useRef(false);
+  const saveChain = useRef<Promise<unknown>>(Promise.resolve()), pendingSaveCount = useRef(0);
 
   const openSimulator = useCallback(() => setSimulatorOpen(true), []);
   const closeSimulator = useCallback(() => setSimulatorOpen(false), []);
@@ -74,7 +75,13 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     setUpdateError(null);
     try {
       const res = await api.checkUpdates(force);
-      setUpdateInfo(res);
+      setUpdateInfo((prev) => {
+        if (prev?.latestVersion !== res.latestVersion || !res.updateAvailable) {
+          setDownloadedUpdate(null);
+          setDownloadUpdateError(null);
+        }
+        return res;
+      });
       if (force) {
         toast.push({
           tone: 'brand',
@@ -95,6 +102,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const downloadUpdate = useCallback(async () => {
     setDownloadingUpdate(true);
     setDownloadUpdateError(null);
+    setDownloadedUpdate(null);
     try {
       const res = await api.downloadUpdate(false, true);
       setDownloadedUpdate(res);
@@ -120,6 +128,9 @@ export function StoreProvider({ children }: { children: ReactNode }) {
   const vault = usePoll(api.vaultIfChanged, 5000, route === 'vault' || route === 'traffic');
   const runtimeHealth = usePoll(api.runtimeHealth, 8000);
 
+  const { refresh: refreshStatus } = status;
+  const { refresh: refreshRuntimeHealth } = runtimeHealth;
+
   const refreshConfig = useCallback(async () => {
     try {
       const next = await api.config();
@@ -133,8 +144,8 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     try {
       const res = await api.resolveConflict(conflictId, action);
       if (action === 'switch-hidego-audit') await refreshConfig();
-      void runtimeHealth.refresh().catch(() => {});
-      void status.refresh().catch(() => {});
+      void refreshRuntimeHealth().catch(() => {});
+      void refreshStatus().catch(() => {});
       if (action !== 'dismiss') {
         toast.push({
           tone: res.ok ? 'brand' : 'warn',
@@ -147,7 +158,7 @@ export function StoreProvider({ children }: { children: ReactNode }) {
       toast.push({ tone: 'danger', title: t('conflict.toastFailed'), body: (e as Error).message });
       return false;
     }
-  }, [refreshConfig, runtimeHealth, status, toast, t]);
+  }, [refreshConfig, refreshRuntimeHealth, refreshStatus, toast, t]);
 
   useEffect(() => {
     let cancelled = false, timerId: number | undefined;
@@ -169,24 +180,30 @@ export function StoreProvider({ children }: { children: ReactNode }) {
     }
   }, [config, checkForUpdates]);
 
-  const saveConfig = useCallback(async (next: HideConfig, successMessage?: string) => {
-    const seq = ++saveSeq.current;
+  const saveConfig = useCallback((next: HideConfig, successMessage?: string): Promise<boolean> => {
+    pendingSaveCount.current += 1;
     setConfig(next);
     setSaving(true);
-    try {
-      const saved = await api.saveConfig(next);
-      if (seq === saveSeq.current) { confirmedConfig.current = saved; setConfig(saved); }
-      void status.refresh().catch(() => {});
-      toast.push({ tone: 'brand', title: successMessage ?? t('store.saved') });
-      return true;
-    } catch (e) {
-      if (seq === saveSeq.current) setConfig(confirmedConfig.current);
-      toast.push({ tone: 'danger', title: t('store.saveFailed'), body: (e as Error).message });
-      return false;
-    } finally {
-      if (seq === saveSeq.current) setSaving(false);
-    }
-  }, [status, toast, t]);
+    const task = saveChain.current.catch(() => {}).then(async () => {
+      try {
+        const saved = await api.saveConfig(next);
+        confirmedConfig.current = saved;
+        if (pendingSaveCount.current === 1) setConfig(saved);
+        void refreshStatus().catch(() => {});
+        toast.push({ tone: 'brand', title: successMessage ?? t('store.saved') });
+        return true;
+      } catch (e) {
+        if (pendingSaveCount.current === 1) setConfig(confirmedConfig.current);
+        toast.push({ tone: 'danger', title: t('store.saveFailed'), body: (e as Error).message });
+        return false;
+      } finally {
+        pendingSaveCount.current = Math.max(0, pendingSaveCount.current - 1);
+        if (pendingSaveCount.current === 0) setSaving(false);
+      }
+    });
+    saveChain.current = task;
+    return task;
+  }, [refreshStatus, toast, t]);
 
   const value = useMemo<Store>(() => ({
     config, refreshConfig, saveConfig, saving, status: status.data, statusError: status.error,

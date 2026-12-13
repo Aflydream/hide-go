@@ -20,7 +20,7 @@ export const api = {
   logs: () => http.request<TrafficSummary[]>('/api/logs'),
   logsIfChanged: () => http.conditional<TrafficSummary[]>('/api/logs'),
   log: (id: string) => http.request<TrafficAuditRecord>(`/api/logs/${encodeURIComponent(id)}`),
-  clearLogs: async () => { http.clearEtag('/api/logs'); await http.request<void>('/api/logs', { method: 'DELETE' }); },
+  clearLogs: async () => { await http.request<void>('/api/logs', { method: 'DELETE' }); http.clearEtag('/api/logs'); },
   harnesses: () => http.request<HarnessProfile[]>('/api/harnesses'),
   connectHarness: (kind: HarnessKind) => post<HarnessActionResult>(`/api/harnesses/${encodeURIComponent(kind)}/connect`),
   disconnectHarness: (kind: HarnessKind) => post<HarnessActionResult>(`/api/harnesses/${encodeURIComponent(kind)}/disconnect`),
@@ -32,7 +32,7 @@ export const api = {
   getMitmHosts: () => http.request<MitmHostsResponse>('/api/mitm/hosts'),
   vault: () => http.request<VaultEntry[]>('/api/vault'),
   vaultIfChanged: () => http.conditional<VaultEntry[]>('/api/vault'),
-  clearVault: async () => { http.clearEtag('/api/vault'); await http.request<void>('/api/vault', { method: 'DELETE' }); },
+  clearVault: async () => { await http.request<void>('/api/vault', { method: 'DELETE' }); http.clearEtag('/api/vault'); },
   simulate: (harness: HarnessKind, category: TrafficCategory, customPayload?: string) =>
     post<TrafficAuditRecord>('/api/simulate', { harness, category, customPayload: customPayload || null }),
   validateRule: (pattern: string, sample?: string) => post<RuleValidation>('/api/rules/validate', { pattern, sample }),
