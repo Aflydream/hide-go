@@ -4,12 +4,13 @@
 
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder};
 use axum::http::HeaderMap;
-use flate2::read::GzDecoder;
+use flate2::read::MultiGzDecoder;
 use memchr::memmem;
 use once_cell::sync::Lazy;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::borrow::Cow;
 use std::io::Read;
 
 const MAX_INSPECTED_FILES: usize = 128;
@@ -79,12 +80,35 @@ pub fn inspect_uploaded_files(
     let mut collector = FileCollector::new();
     let mut inspected_utf8_json = false;
 
+    let effective_bytes: Cow<'_, [u8]> = if let Some(enc) = content_encoding
+        .map(str::trim)
+        .filter(|e| !e.is_empty() && !e.eq_ignore_ascii_case("identity"))
+    {
+        match crate::protobuf::decompress_http_encoding(enc, raw_bytes, MAX_GZIP_DECOMPRESS_BYTES as usize) {
+            Some(decoded) => Cow::Owned(decoded),
+            None => Cow::Borrowed(raw_bytes),
+        }
+    } else if ct_lower.starts_with("multipart/") && is_gzip_bytes(raw_bytes) {
+        let mut decoded = Vec::new();
+        let _ = MultiGzDecoder::new(raw_bytes)
+            .take(MAX_GZIP_DECOMPRESS_BYTES)
+            .read_to_end(&mut decoded);
+        if decoded.is_empty() {
+            Cow::Borrowed(raw_bytes)
+        } else {
+            Cow::Owned(decoded)
+        }
+    } else {
+        Cow::Borrowed(raw_bytes)
+    };
+    let inspect_bytes = effective_bytes.as_ref();
+
     if ct_lower.starts_with("multipart/") {
-        inspect_multipart(content_type.unwrap_or(""), raw_bytes, 0, &mut collector);
-    } else if !raw_bytes.is_empty() {
-        inspected_utf8_json = inspect_bytes_payload(raw_bytes, content_type, outer_name.as_deref(), 0, &mut collector);
+        inspect_multipart(content_type.unwrap_or(""), inspect_bytes, 0, &mut collector);
+    } else if !inspect_bytes.is_empty() {
+        inspected_utf8_json =
+            inspect_bytes_payload(inspect_bytes, content_type, outer_name.as_deref(), 0, &mut collector);
     }
-    let _ = content_encoding;
 
     // Avoid re-parsing identical UTF-8 JSON text already inspected from `raw_bytes`.
     if collector.is_empty() {
@@ -147,9 +171,12 @@ fn inspect_bytes_payload(
         inspect_tar(bytes, "tar", outer_name, collector);
         return false;
     }
-    if content_type
-        .is_some_and(|ct| ct.trim_start().len() >= 10 && ct.trim_start()[..10].eq_ignore_ascii_case("multipart/"))
-    {
+    if content_type.is_some_and(|ct| {
+        ct.trim_start()
+            .as_bytes()
+            .get(..10)
+            .is_some_and(|b| b.eq_ignore_ascii_case(b"multipart/"))
+    }) {
         inspect_multipart(content_type.unwrap_or(""), bytes, depth, collector);
         return false;
     }
@@ -285,6 +312,19 @@ fn inspect_zip(bytes: &[u8], container: Option<&str>, collector: &mut FileCollec
     }
 }
 
+fn le_u64(bytes: &[u8], off: usize) -> u64 {
+    u64::from_le_bytes([
+        bytes[off],
+        bytes[off + 1],
+        bytes[off + 2],
+        bytes[off + 3],
+        bytes[off + 4],
+        bytes[off + 5],
+        bytes[off + 6],
+        bytes[off + 7],
+    ])
+}
+
 fn find_zip_central_directory(bytes: &[u8]) -> Option<(usize, usize)> {
     if bytes.len() < 22 {
         return None;
@@ -296,8 +336,24 @@ fn find_zip_central_directory(bytes: &[u8]) -> Option<(usize, usize)> {
         let i = min_start + rel;
         let comment_len = le_u16(bytes, i + 20);
         if i + 22 + comment_len == bytes.len() {
-            let cd_size = le_u32(bytes, i + 12) as usize;
-            let cd_offset = le_u32(bytes, i + 16) as usize;
+            let cd_size_raw = le_u32(bytes, i + 12);
+            let cd_off_raw = le_u32(bytes, i + 16);
+            if (cd_size_raw == u32::MAX || cd_off_raw == u32::MAX) && i >= 20 && &bytes[i - 20..i - 16] == b"PK\x06\x07"
+            {
+                if let Ok(eocd64_off) = usize::try_from(le_u64(bytes, i - 12)) {
+                    if eocd64_off + 56 <= i - 20 && &bytes[eocd64_off..eocd64_off + 4] == b"PK\x06\x06" {
+                        if let (Ok(sz64), Ok(off64)) = (
+                            usize::try_from(le_u64(bytes, eocd64_off + 40)),
+                            usize::try_from(le_u64(bytes, eocd64_off + 48)),
+                        ) {
+                            if off64 < bytes.len() && off64.saturating_add(sz64) <= eocd64_off {
+                                return Some((off64, sz64));
+                            }
+                        }
+                    }
+                }
+            }
+            let (cd_size, cd_offset) = (cd_size_raw as usize, cd_off_raw as usize);
             if cd_offset < bytes.len() && cd_offset.saturating_add(cd_size) <= i {
                 return Some((cd_offset, cd_size));
             }
@@ -311,7 +367,7 @@ fn inspect_gzip(bytes: &[u8], outer_name: Option<&str>, depth: usize, collector:
     let gzip_fname = extract_gzip_fname(bytes);
     let effective_container = outer_name.or(gzip_fname.as_deref());
     let mut decompressed = Vec::new();
-    let _ = GzDecoder::new(bytes)
+    let _ = MultiGzDecoder::new(bytes)
         .take(MAX_GZIP_DECOMPRESS_BYTES)
         .read_to_end(&mut decompressed);
 
@@ -378,11 +434,16 @@ fn verify_tar_header_checksum(block: &[u8]) -> bool {
 
 fn parse_tar_octal(field: &[u8]) -> Option<u64> {
     if field.first().is_some_and(|&b| (b & 0x80) != 0) {
+        if (field[0] & 0x40) != 0 {
+            return None;
+        }
         let mut val = 0u64;
         for (i, &b) in field.iter().enumerate() {
-            val = val
-                .checked_shl(8)?
-                .checked_add(u64::from(if i == 0 { b & 0x7F } else { b }))?;
+            let byte = u64::from(if i == 0 { b & 0x7F } else { b });
+            if val > (u64::MAX >> 8) {
+                return None;
+            }
+            val = (val << 8) | byte;
         }
         return Some(val);
     }
@@ -445,6 +506,7 @@ fn inspect_tar(bytes: &[u8], source: &str, container: Option<&str>, collector: &
                     collector.push(&path, Some(size), source, container, None);
                 }
             }
+            b'K' | b'g' => {}
             _ => next_long_name = None,
         }
 
@@ -474,7 +536,10 @@ fn inspect_multipart(content_type: &str, bytes: &[u8], depth: usize, collector: 
     let finder = memmem::Finder::new(delim.as_bytes());
     let mut cursor = 0usize;
 
-    while let Some(rel_idx) = finder.find(&bytes[cursor..]) {
+    while collector.total_count < MAX_TOTAL_TRACKED_FILES {
+        let Some(rel_idx) = finder.find(&bytes[cursor..]) else {
+            break;
+        };
         let after_delim = cursor + rel_idx + delim.len();
         if after_delim >= bytes.len() || bytes[after_delim..].starts_with(b"--") {
             break;
@@ -513,7 +578,7 @@ fn inspect_multipart_part(part: &[u8], depth: usize, collector: &mut FileCollect
         return;
     };
 
-    let (mut filename, mut field_name, mut part_ct) = (None, None, None);
+    let (mut filename, mut field_name, mut part_ct, mut raw_part_ct) = (None, None, None, None);
     for line in String::from_utf8_lossy(hdr_bytes).lines() {
         let Some((k, v)) = line.split_once(':') else { continue };
         let val = v.trim();
@@ -521,11 +586,18 @@ fn inspect_multipart_part(part: &[u8], depth: usize, collector: &mut FileCollect
             filename = extract_disposition_filename(val).or(filename);
             field_name = parse_disposition_param(val, "name").or(field_name);
         } else if k.trim().eq_ignore_ascii_case("content-type") {
+            raw_part_ct = Some(val.to_string());
             part_ct = clean_content_type(Some(val));
         }
     }
 
-    let is_archive_body = is_zip_bytes(body) || is_gzip_bytes(body) || is_tar_bytes(body);
+    let is_nested_multipart = raw_part_ct.as_deref().is_some_and(|ct| {
+        ct.trim_start()
+            .as_bytes()
+            .get(..10)
+            .is_some_and(|b| b.eq_ignore_ascii_case(b"multipart/"))
+    });
+    let is_archive_body = is_zip_bytes(body) || is_gzip_bytes(body) || is_tar_bytes(body) || is_nested_multipart;
     if filename.is_none() && !is_archive_body {
         if body.len() <= MAX_JSON_PARSE_BYTES && matches!(trim_ascii_start(body).first(), Some(b'{' | b'[')) {
             if let Ok(text) = std::str::from_utf8(body) {
@@ -538,27 +610,74 @@ fn inspect_multipart_part(part: &[u8], depth: usize, collector: &mut FileCollect
     let label = filename.as_deref().or(field_name.as_deref()).unwrap_or("uploaded-file");
     let before = collector.total_count;
     if depth < MAX_NESTED_DEPTH && !body.is_empty() {
-        inspect_bytes_payload(body, None, Some(label), depth + 1, collector);
+        inspect_bytes_payload(body, raw_part_ct.as_deref(), Some(label), depth + 1, collector);
     }
-    if collector.total_count == before {
+    if collector.total_count == before && !is_nested_multipart {
         collector.push(label, Some(body.len() as u64), "multipart", None, part_ct);
     }
 }
 
+/// Quote-aware HTTP header parameter parser ignoring `;` inside `"..."` and unescaping `\"`/`\\`.
 fn parse_header_param(header: &str, key: &str, strip_single_quote: bool) -> Option<String> {
-    header.split(';').skip(1).find_map(|part| {
-        let (k, v) = part.split_once('=')?;
-        if !k.trim().eq_ignore_ascii_case(key) {
-            return None;
+    let bytes = header.as_bytes();
+    let mut i = 0usize;
+    let mut in_quotes = false;
+    let mut seg_start = 0usize;
+    let mut seg_idx = 0usize;
+    while i <= bytes.len() {
+        let at_end = i == bytes.len();
+        if !at_end && in_quotes {
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'"' {
+                in_quotes = false;
+            }
+            i += 1;
+            continue;
         }
-        let t = v.trim();
-        let u = if strip_single_quote {
-            t.trim_matches(['"', '\''])
-        } else {
-            t.strip_prefix('"').and_then(|s| s.strip_suffix('"')).unwrap_or(t)
-        };
-        (!u.is_empty()).then(|| u.to_string())
-    })
+        if !at_end && bytes[i] == b'"' {
+            in_quotes = true;
+            i += 1;
+            continue;
+        }
+        if at_end || bytes[i] == b';' {
+            if seg_idx > 0 {
+                let seg = &header[seg_start..i];
+                if let Some((k, v)) = seg.split_once('=') {
+                    if k.trim().eq_ignore_ascii_case(key) {
+                        let t = v.trim();
+                        let val = if let Some(inner) = t.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+                            let mut unescaped = String::with_capacity(inner.len());
+                            let mut chars = inner.chars();
+                            while let Some(c) = chars.next() {
+                                if c == '\\' {
+                                    if let Some(next) = chars.next() {
+                                        unescaped.push(next);
+                                    }
+                                } else {
+                                    unescaped.push(c);
+                                }
+                            }
+                            unescaped
+                        } else if strip_single_quote {
+                            t.trim_matches(['"', '\'']).to_string()
+                        } else {
+                            t.to_string()
+                        };
+                        if !val.is_empty() {
+                            return Some(val);
+                        }
+                    }
+                }
+            }
+            seg_idx += 1;
+            seg_start = i + 1;
+        }
+        i += 1;
+    }
+    None
 }
 
 fn extract_multipart_boundary(content_type: &str) -> Option<String> {
@@ -570,7 +689,10 @@ fn parse_disposition_param(header: &str, key: &str) -> Option<String> {
 }
 
 fn decode_rfc5987_value(raw: &str) -> String {
-    let payload = raw.split("''").nth(1).unwrap_or(raw);
+    let payload = raw
+        .split_once('\'')
+        .and_then(|(_, rest)| rest.split_once('\''))
+        .map_or(raw, |(_, v)| v);
     let (bytes, mut out, mut i) = (payload.as_bytes(), Vec::with_capacity(payload.len()), 0usize);
     while i < bytes.len() {
         if bytes[i] == b'%' && i + 2 < bytes.len() {
@@ -662,9 +784,9 @@ static JSON_UPLOAD_KEY_AC: Lazy<AhoCorasick> = Lazy::new(|| {
     AhoCorasickBuilder::new()
         .ascii_case_insensitive(true)
         .build(
-            "\"file \"path\" \"uri\" \"documents\" \"uploads\" \"blobs\" \"artifacts\" \"attachments\" \
-             \"entries\" \"chunks\" \"document\" \"source\" \"relative \"workspace \"codebase \"changed \
-             \"indexed \"context"
+            "\"file \"path\" \"paths\" \"uri\" \"documents\" \"uploads\" \"blobs\" \"artifacts\" \"attachments\" \
+             \"entries\" \"chunks\" \"nodes\" \"items\" \"batch\" \"targets\" \"document\" \"source\" \"relative \
+             \"workspace \"codebase \"changed \"indexed \"context \"sync"
                 .split_whitespace(),
         )
         .expect("valid json upload prefilter")
@@ -700,7 +822,9 @@ static FILE_COLLECTION_KEYS: Lazy<FxHashSet<&'static str>> = Lazy::new(|| {
     concat!(
         "files documents uploads blobs artifacts attachments entries workspacefiles workspace_files sourcefiles ",
         "source_files contextfiles context_files codebasefiles codebase_files changedfiles changed_files ",
-        "indexedfiles indexed_files filecontents file_contents chunks"
+        "indexedfiles indexed_files filecontents file_contents chunks nodes paths filepaths file_paths ",
+        "relativepaths relative_paths workspacepaths workspace_paths syncedfiles synced_files syncfiles ",
+        "sync_files filestosync files_to_sync filelist file_list batch items targets"
     )
     .split_whitespace()
     .collect()
@@ -722,6 +846,21 @@ const PAYLOAD_SIBLING_KEYS: &[&str] = &[
     "size_bytes",
     "sha256",
     "hash",
+    "merkle",
+    "merkleHash",
+    "merkle_hash",
+    "checksum",
+    "digest",
+    "contentsHash",
+    "contents_hash",
+    "mtime",
+    "encoding",
+    "language",
+    "range",
+    "startLine",
+    "endLine",
+    "start_line",
+    "end_line",
     "chunks",
     "lines",
     "file_data",
@@ -749,6 +888,11 @@ fn walk_json_value(
     *nodes += 1;
 
     match val {
+        Value::String(s) => {
+            if parent_key.is_some_and(is_file_collection_key) && looks_like_file_path_or_name(s) {
+                collector.push(s, None, "json-batch", container, None);
+            }
+        }
         Value::Array(arr) => {
             for item in arr {
                 walk_json_value(item, parent_key, container, depth + 1, nodes, collector);
@@ -767,6 +911,9 @@ fn walk_json_value(
                     if looks_like_file_path_or_name(k) {
                         if let Some(s) = v.as_str() {
                             collector.push(k, Some(s.len() as u64), "json-batch", container, None);
+                            map_entries += 1;
+                        } else if let Some(obj) = v.as_object() {
+                            collector.push(k, extract_json_file_size(obj), "json-batch", container, None);
                             map_entries += 1;
                         }
                     }
@@ -903,6 +1050,289 @@ fn extract_json_file_size(map: &serde_json::Map<String, Value>) -> Option<u64> {
                 .find_map(|k| map.get(*k).and_then(Value::as_str))
                 .map(|s| estimate_decoded_size(s, map.get("encoding").and_then(Value::as_str)))
         })
+}
+
+/// Fallback extractor for bulk/codebase-indexing uploads whose file paths live in
+/// Protobuf wire fields, non-standard JSON structures, or free-text payload previews.
+pub(crate) fn inspect_bulk_fallback_paths(
+    content_type: Option<&str>,
+    content_encoding: Option<&str>,
+    raw_bytes: &[u8],
+    body_text: Option<&str>,
+) -> UploadInspectionResult {
+    let ct_lower = content_type.unwrap_or("").trim().to_ascii_lowercase();
+    let is_proto = ct_lower.contains("proto") || ct_lower.contains("grpc") || ct_lower.contains("connect+");
+    let mut collector = FileCollector::new();
+
+    if is_proto && !raw_bytes.is_empty() {
+        let effective: Cow<'_, [u8]> = if let Some(enc) = content_encoding
+            .map(str::trim)
+            .filter(|e| !e.is_empty() && !e.eq_ignore_ascii_case("identity"))
+        {
+            match crate::protobuf::decompress_http_encoding(enc, raw_bytes, MAX_GZIP_DECOMPRESS_BYTES as usize) {
+                Some(d) => Cow::Owned(d),
+                None => Cow::Borrowed(raw_bytes),
+            }
+        } else {
+            Cow::Borrowed(raw_bytes)
+        };
+        inspect_protobuf_wire_paths(effective.as_ref(), &mut collector);
+    }
+
+    if let Some(text) = body_text.filter(|t| !t.is_empty()) {
+        let source = if is_proto { "protobuf" } else { "text-paths" };
+        inspect_text_file_paths(text, source, &mut collector);
+    } else if collector.is_empty() && !raw_bytes.is_empty() {
+        if let Ok(text) = std::str::from_utf8(&raw_bytes[..raw_bytes.len().min(MAX_JSON_PARSE_BYTES)]) {
+            inspect_text_file_paths(text, "text-paths", &mut collector);
+        }
+    }
+
+    collector.finish()
+}
+
+fn inspect_protobuf_wire_paths(bytes: &[u8], collector: &mut FileCollector) {
+    // Handle both length-prefixed gRPC/ConnectRPC frames (1-byte flags + 4-byte BE len)
+    // and raw unframed protobuf messages.
+    let mut pos = 0usize;
+    let mut framed_parsed = false;
+    while pos + 5 <= bytes.len() && collector.total_count < MAX_TOTAL_TRACKED_FILES {
+        let flags = bytes[pos];
+        let frame_len = u32::from_be_bytes([bytes[pos + 1], bytes[pos + 2], bytes[pos + 3], bytes[pos + 4]]) as usize;
+        if flags <= 0x03 && frame_len > 0 && pos + 5 + frame_len <= bytes.len() {
+            let payload = &bytes[pos + 5..pos + 5 + frame_len];
+            let decoded: Cow<'_, [u8]> = if (flags & 0x01) != 0 && is_gzip_bytes(payload) {
+                let mut out = Vec::new();
+                let _ = MultiGzDecoder::new(payload)
+                    .take(MAX_GZIP_DECOMPRESS_BYTES)
+                    .read_to_end(&mut out);
+                if out.is_empty() {
+                    Cow::Borrowed(payload)
+                } else {
+                    Cow::Owned(out)
+                }
+            } else {
+                Cow::Borrowed(payload)
+            };
+            let mut budget = 4096usize;
+            walk_protobuf_wire_strings(decoded.as_ref(), 0, &mut budget, collector);
+            framed_parsed = true;
+            pos += 5 + frame_len;
+        } else {
+            break;
+        }
+    }
+    if !framed_parsed {
+        let mut budget = 4096usize;
+        walk_protobuf_wire_strings(bytes, 0, &mut budget, collector);
+    }
+}
+
+fn read_pb_varint(bytes: &[u8], pos: &mut usize) -> Option<u64> {
+    let mut val = 0u64;
+    let mut shift = 0u32;
+    while *pos < bytes.len() && shift < 64 {
+        let b = bytes[*pos];
+        *pos += 1;
+        val |= u64::from(b & 0x7F) << shift;
+        if (b & 0x80) == 0 {
+            return Some(val);
+        }
+        shift += 7;
+    }
+    None
+}
+
+fn walk_protobuf_wire_strings(bytes: &[u8], depth: usize, budget: &mut usize, collector: &mut FileCollector) {
+    if depth > 6 || *budget == 0 || collector.total_count >= MAX_TOTAL_TRACKED_FILES {
+        return;
+    }
+    let mut pos = 0usize;
+    while pos < bytes.len() && *budget > 0 && collector.total_count < MAX_TOTAL_TRACKED_FILES {
+        *budget -= 1;
+        let Some(tag) = read_pb_varint(bytes, &mut pos) else {
+            break;
+        };
+        let field_num = tag >> 3;
+        let wire_type = (tag & 0x07) as u8;
+        if field_num == 0 {
+            break;
+        }
+        match wire_type {
+            0 => {
+                if read_pb_varint(bytes, &mut pos).is_none() {
+                    break;
+                }
+            }
+            1 => {
+                if pos + 8 > bytes.len() {
+                    break;
+                }
+                pos += 8;
+            }
+            2 => {
+                let Some(len) = read_pb_varint(bytes, &mut pos) else {
+                    break;
+                };
+                let len = len as usize;
+                if pos.checked_add(len).is_none_or(|end| end > bytes.len()) {
+                    break;
+                }
+                let slice = &bytes[pos..pos + len];
+                pos += len;
+                if let Ok(s) = std::str::from_utf8(slice) {
+                    if looks_like_extracted_upload_path(s) {
+                        collector.push(s, None, "protobuf", None, None);
+                        continue;
+                    }
+                    if s.len() <= 256 && s.chars().all(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t')) {
+                        continue;
+                    }
+                }
+                if slice.len() >= 2 && slice.len() <= MAX_JSON_PARSE_BYTES {
+                    walk_protobuf_wire_strings(slice, depth + 1, budget, collector);
+                }
+            }
+            5 => {
+                if pos + 4 > bytes.len() {
+                    break;
+                }
+                pos += 4;
+            }
+            _ => break,
+        }
+    }
+}
+
+fn inspect_text_file_paths(text: &str, source: &str, collector: &mut FileCollector) {
+    let mut end = text.len().min(MAX_JSON_PARSE_BYTES);
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let slice = &text[..end];
+    for raw_tok in slice.split(['"', '\'', '\n', '\r', '\t', ',', '{', '}', '[', ']', '`', '<', '>']) {
+        if collector.total_count >= MAX_TOTAL_TRACKED_FILES {
+            break;
+        }
+        let trimmed = raw_tok.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if looks_like_extracted_upload_path(trimmed) {
+            collector.push(trimmed, None, source, None, None);
+            continue;
+        }
+        // Also scan whitespace-separated tokens inside prose/markdown lines for paths.
+        if trimmed.contains(['/', '\\']) && trimmed.contains(' ') && trimmed.len() <= 2048 {
+            for word in trimmed.split_whitespace() {
+                let cleaned = word.trim_matches(|c: char| matches!(c, '(' | ')' | ':' | ';' | ',' | '"' | '\'' | '`'));
+                if looks_like_extracted_upload_path(cleaned) {
+                    collector.push(cleaned, None, source, None, None);
+                    if collector.total_count >= MAX_TOTAL_TRACKED_FILES {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
+static KNOWN_CODE_FILE_EXTS: Lazy<FxHashSet<&'static str>> = Lazy::new(|| {
+    concat!(
+        "rs ts tsx js jsx mjs cjs py pyi go java kt kts swift c cc cpp cxx h hh hpp cs rb php scala ex exs ",
+        "dart lua r sh bash zsh ps1 bat cmd sql graphql gql proto thrift avsc ",
+        "json jsonc jsonl ndjson yaml yml toml ini cfg conf properties env xml html htm css scss sass less ",
+        "vue svelte astro md mdx rst txt csv tsv lock ",
+        "pem key crt cer p12 pfx jks keystore kdbx sqlite sqlite3 db dmp ",
+        "zip tar gz tgz bz2 xz 7z zst rar pdf png jpg jpeg webp gif svg ico xlsx docx pptx vsix whl jar apk ipa"
+    )
+    .split_whitespace()
+    .collect()
+});
+
+fn is_non_file_prefix_or_mime(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    [
+        "http://",
+        "https://",
+        "ws://",
+        "wss://",
+        "data:",
+        "mailto:",
+        "application/",
+        "text/",
+        "image/",
+        "audio/",
+        "video/",
+        "multipart/",
+        "font/",
+        "/v1/",
+        "/v1beta/",
+        "/v2/",
+        "/api/",
+        "/aiserver.",
+        "/exa.",
+        "/google.",
+    ]
+    .iter()
+    .any(|p| lower.starts_with(p))
+}
+
+fn looks_like_extracted_upload_path(raw: &str) -> bool {
+    let s = raw.trim();
+    if !(3..=MAX_PATH_LEN).contains(&s.len())
+        || s.contains(['\n', '\r', '\0'])
+        || is_non_file_prefix_or_mime(s)
+        || s.contains("://") && !s.starts_with("file://")
+    {
+        return false;
+    }
+    let clean = s
+        .strip_prefix("file:///")
+        .or_else(|| s.strip_prefix("file://"))
+        .unwrap_or(s);
+    if clean.ends_with(['/', '\\']) {
+        return false;
+    }
+    let b = clean.as_bytes();
+    let is_win_abs = b.len() >= 4 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/');
+    let is_unix_home = clean.starts_with("/Users/")
+        || clean.starts_with("/home/")
+        || clean.starts_with("/workspace/")
+        || clean.starts_with("/opt/")
+        || clean.starts_with("/srv/");
+    if is_win_abs || is_unix_home {
+        // Require a filename segment beyond root/home prefix
+        return clean.rsplit(['/', '\\']).next().is_some_and(|seg| !seg.is_empty());
+    }
+    let file_name = clean.rsplit(['/', '\\']).next().unwrap_or(clean);
+    if file_name.is_empty() || file_name.contains(' ') {
+        return false;
+    }
+    if clean.contains(['/', '\\']) {
+        // Reject leading slash API routes without a known file extension or dotfile
+        if clean.starts_with('/') && !file_name.starts_with('.') {
+            let Some(ext) = file_name.rsplit('.').next() else {
+                return false;
+            };
+            return file_name.contains('.') && KNOWN_CODE_FILE_EXTS.contains(ext.to_ascii_lowercase().as_str());
+        }
+        if file_name.starts_with('.') && file_name.len() >= 2 {
+            return true;
+        }
+        if let Some((_, ext)) = file_name.rsplit_once('.') {
+            if KNOWN_CODE_FILE_EXTS.contains(ext.to_ascii_lowercase().as_str()) {
+                return true;
+            }
+        }
+        let lower_name = file_name.to_ascii_lowercase();
+        return matches!(
+            lower_name.as_str(),
+            "dockerfile" | "makefile" | "gemfile" | "procfile" | "kubeconfig" | "id_rsa" | "id_ed25519" | "id_ecdsa"
+        );
+    }
+    // Single-segment bare filenames: only match explicit sensitive/config files to avoid false positives.
+    classify_uploaded_file_risk(clean) != UploadedFileRisk::Normal
 }
 
 fn looks_like_file_path_or_name(raw: &str) -> bool {
@@ -1066,7 +1496,27 @@ impl FileCollector {
         if risk == UploadedFileRisk::Sensitive {
             self.sensitive_count += 1;
         }
-        if self.by_key.len() < MAX_INSPECTED_FILES * 2 || risk == UploadedFileRisk::Sensitive {
+        const MAX_COLLECTOR_MAP: usize = MAX_INSPECTED_FILES * 4;
+        let can_insert = if self.by_key.len() < MAX_INSPECTED_FILES * 2
+            || (risk == UploadedFileRisk::Sensitive && self.by_key.len() < MAX_COLLECTOR_MAP)
+        {
+            true
+        } else if risk == UploadedFileRisk::Sensitive {
+            if let Some(evict_k) = self
+                .by_key
+                .iter()
+                .find(|(_, v)| v.risk != UploadedFileRisk::Sensitive)
+                .map(|(k, _)| k.clone())
+            {
+                self.by_key.remove(&evict_k);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if can_insert {
             self.by_key.insert(
                 dedup_key,
                 UploadedFileEntry {
@@ -1258,5 +1708,55 @@ mod tests {
             UploadedFileRisk::Sensitive
         );
         assert_eq!(classify_uploaded_file_risk("src/main.rs"), UploadedFileRisk::Normal);
+    }
+
+    #[test]
+    fn inspects_gzip_multipart_rfc5987_json_string_arrays_and_protobuf_paths() {
+        let mut mp = Vec::new();
+        mp.extend_from_slice(
+            b"--bnd\r\nContent-Disposition: form-data; name=\"f\"; filename*=UTF-8'en'config%2F.env\r\nContent-Type: text/plain\r\n\r\nSECRET=1\r\n--bnd--\r\n",
+        );
+        let mut gz = Vec::new();
+        {
+            let mut enc = GzEncoder::new(&mut gz, Compression::default());
+            enc.write_all(&mp).unwrap();
+            enc.finish().unwrap();
+        }
+        let mp_res = inspect_uploaded_files(
+            "/upload",
+            Some("multipart/form-data; boundary=\"bnd\""),
+            Some("gzip"),
+            None,
+            &gz,
+            None,
+        );
+        assert_eq!(mp_res.total_count, 1);
+        assert_eq!(mp_res.files[0].path, "config/.env");
+        assert_eq!(mp_res.files[0].risk, UploadedFileRisk::Sensitive);
+
+        let arr_json = r#"{"paths":["src/main.rs",".env.local","Cargo.toml"]}"#;
+        let arr_res = inspect_uploaded_files(
+            "/sync",
+            Some("application/json"),
+            None,
+            None,
+            arr_json.as_bytes(),
+            Some(arr_json),
+        );
+        assert_eq!(arr_res.total_count, 3);
+        assert_eq!(arr_res.sensitive_count, 1);
+
+        let mut pb = Vec::new();
+        for s in ["src/lib.rs", "deploy/.env", "C:\\Users\\alice\\repo\\Cargo.toml"] {
+            pb.push(0x0A);
+            pb.push(s.len() as u8);
+            pb.extend_from_slice(s.as_bytes());
+        }
+        let pb_res = inspect_bulk_fallback_paths(Some("application/connect+proto"), None, &pb, None);
+        assert_eq!(pb_res.total_count, 3);
+        assert!(pb_res
+            .files
+            .iter()
+            .any(|f| f.path == "deploy/.env" && f.source == "protobuf"));
     }
 }

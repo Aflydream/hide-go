@@ -3,7 +3,9 @@
 use crate::classifier::{ClassificationInput, ClassificationResult, RequestClassifier};
 use crate::config::{HarnessKind, TrafficCategory};
 use crate::connect::is_builtin_ai_mitm_host;
-use crate::upload_inspector::{inspect_uploaded_files, UploadInspectionResult, UploadedFileEntry, UploadedFileRisk};
+use crate::upload_inspector::{
+    inspect_bulk_fallback_paths, inspect_uploaded_files, UploadInspectionResult, UploadedFileEntry, UploadedFileRisk,
+};
 use axum::http::HeaderMap;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -245,7 +247,19 @@ pub fn analyze_http_request(
         },
         findings_count,
     );
-    let uploaded = inspect_uploaded_files(path, content_type, content_encoding, headers, raw_bytes, body_text);
+    let mut uploaded = inspect_uploaded_files(path, content_type, content_encoding, headers, raw_bytes, body_text);
+    let is_bulk_candidate = cls.purpose == RequestPurpose::CodebaseIndexing
+        || cls.purpose == RequestPurpose::FileUpload
+        || category == TrafficCategory::CodebaseIndexing
+        || cls.features.codebase_batch_schema > 0.0
+        || cls.features.distinct_local_paths >= 3
+        || cls.features.archive_magic.is_some()
+        || cls.features.archive_content_type.is_some()
+        || cls.features.is_multipart
+        || cls.bulk_upload_prob >= 0.35;
+    if uploaded.is_empty() && is_bulk_candidate {
+        uploaded = inspect_bulk_fallback_paths(content_type, content_encoding, raw_bytes, body_text);
+    }
     let signals = signals_from_classification(&cls, host, path, category, findings_count, &uploaded);
     let has_packaged_archive = uploaded.files.iter().any(|f| is_packaged_source(&f.source));
     let purpose = if cls.purpose == RequestPurpose::OtherApi && has_packaged_archive {
