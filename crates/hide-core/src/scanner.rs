@@ -741,7 +741,7 @@ pub fn clean_database_url_match(raw: &str) -> &str {
         }
     }
     s = s.trim_end_matches(['"', ',', ';', ')', ']', '}', '.']);
-    if s.ends_with('\\') && !raw.ends_with("\\\\") {
+    if s.ends_with('\\') && !s.ends_with("\\\\") {
         &s[..s.len() - 1]
     } else {
         s

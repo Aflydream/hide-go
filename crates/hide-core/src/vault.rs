@@ -183,8 +183,27 @@ struct VaultInner {
     counters: FxHashMap<String, usize>,
     scope_generations: FxHashMap<Option<String>, u64>,
     primary_count: usize,
+    secret_count: usize,
     clear_generation: u64,
     generation: u64,
+}
+
+impl Drop for VaultInner {
+    fn drop(&mut self) {
+        for rec in self.token_to_real.values_mut() {
+            zeroize_string(&mut rec.entry.original_raw);
+        }
+        for (mut key, _) in self.source_to_token.drain() {
+            zeroize_registration_key(&mut key);
+        }
+    }
+}
+
+fn zeroize_registration_key(key: &mut RegistrationKey) {
+    match key {
+        RegistrationKey::Original(_, raw) | RegistrationKey::Json(_, raw) => zeroize_string(raw),
+        RegistrationKey::Derived(_, _, orig, _) => zeroize_string(orig),
+    }
 }
 
 impl std::fmt::Debug for VaultInner {
@@ -422,7 +441,7 @@ pub(crate) fn pct_boundary_ok(bytes: &[u8], cand: usize, end: usize, ends_with_e
     left_ok && right_ok
 }
 
-fn pct_matches_slice(haystack: &[u8], pattern: &[u8]) -> bool {
+pub(crate) fn pct_matches_slice(haystack: &[u8], pattern: &[u8]) -> bool {
     if haystack.len() < pattern.len() {
         return false;
     }
@@ -450,6 +469,33 @@ fn pct_matches_slice(haystack: &[u8], pattern: &[u8]) -> bool {
 pub(crate) fn has_pct_escape(bytes: &[u8]) -> bool {
     memchr::memchr_iter(b'%', bytes)
         .any(|i| i + 2 < bytes.len() && bytes[i + 1].is_ascii_hexdigit() && bytes[i + 2].is_ascii_hexdigit())
+}
+
+pub(crate) fn shift_and_merge_ranges(
+    existing: &[(usize, usize)],
+    edits: &[(usize, usize, usize)],
+) -> Vec<(usize, usize)> {
+    let mut out = Vec::with_capacity(existing.len() + edits.len());
+    let (mut ei, mut delta) = (0usize, 0isize);
+    for &(orig_s, orig_e, new_len) in edits {
+        while ei < existing.len() && existing[ei].1 <= orig_s {
+            let (s, e) = existing[ei];
+            out.push(((s as isize + delta) as usize, (e as isize + delta) as usize));
+            ei += 1;
+        }
+        let new_s = (orig_s as isize + delta) as usize;
+        out.push((new_s, new_s + new_len));
+        delta += new_len as isize - (orig_e - orig_s) as isize;
+        while ei < existing.len() && existing[ei].0 < orig_e {
+            ei += 1;
+        }
+    }
+    while ei < existing.len() {
+        let (s, e) = existing[ei];
+        out.push(((s as isize + delta) as usize, (e as isize + delta) as usize));
+        ei += 1;
+    }
+    out
 }
 
 fn build_ac<I, P>(patterns: I, kind: MatchKind, ascii_ci: bool, count: usize) -> Option<AhoCorasick>
@@ -1021,7 +1067,7 @@ impl Matcher {
         text: &str,
         existing_ranges: &[(usize, usize)],
     ) -> (String, Vec<(String, String, usize)>) {
-        let (out, stats) = self.remask_secrets_lazy(text, Some(existing_ranges));
+        let (out, stats, _) = self.remask_secrets_lazy(text, Some(existing_ranges));
         (out.into_owned(), stats)
     }
 
@@ -1029,20 +1075,16 @@ impl Matcher {
         &self,
         text: &'t str,
         existing_ranges: Option<&[(usize, usize)]>,
-    ) -> (Cow<'t, str>, Vec<(String, String, usize)>) {
+    ) -> RawRemaskOut<'t> {
         if self.secret_orig_pairs.is_empty() || text.len() < 6 {
-            return (Cow::Borrowed(text), Vec::new());
+            return (Cow::Borrowed(text), Vec::new(), None);
         }
-        let (first_pass, mut stats, cached_ranges) = self.remask_raw_pass(text, existing_ranges);
+        let (first_pass, mut stats, first_ranges) = self.remask_raw_pass(text, existing_ranges);
         if self.pct_secrets.is_empty() || !has_pct_escape(first_pass.as_bytes()) {
-            return (first_pass, stats);
+            return (first_pass, stats, first_ranges);
         }
-        let pct_ranges = if stats.is_empty() {
-            existing_ranges.or(cached_ranges.as_deref())
-        } else {
-            None
-        };
-        let (second_pass, pct_stats) = self.remask_pct_pass(first_pass.as_ref(), pct_ranges);
+        let pct_in_ranges = first_ranges.as_deref().or(existing_ranges);
+        let (second_pass, pct_stats, second_ranges) = self.remask_pct_pass(first_pass.as_ref(), pct_in_ranges);
         for (raw, tok, count) in pct_stats {
             if let Some(entry) = stats.iter_mut().find(|e| e.1 == tok) {
                 entry.2 += count;
@@ -1054,7 +1096,7 @@ impl Matcher {
             Cow::Borrowed(_) => first_pass,
             Cow::Owned(s) => Cow::Owned(s),
         };
-        (final_out, stats)
+        (final_out, stats, second_ranges.or(first_ranges))
     }
 
     fn remask_raw_pass<'t>(&self, text: &'t str, existing_ranges: Option<&[(usize, usize)]>) -> RawRemaskOut<'t> {
@@ -1078,6 +1120,7 @@ impl Matcher {
         };
         let mut out: Option<String> = None;
         let mut stats = Vec::new();
+        let mut edits: Vec<(usize, usize, usize)> = Vec::new();
         let mut lazy_ranges: Option<Vec<(usize, usize)>> = None;
         let (mut pos, mut copied) = (0usize, 0usize);
         while pos < text.len() {
@@ -1110,12 +1153,20 @@ impl Matcher {
                 buf.push_str(&text[copied..cand]);
                 buf.push_str(&hit.token);
                 record_remask_hit(&mut stats, &hit.original, &hit.token);
-                pos = cand + hit.original.len();
+                let orig_end = cand + hit.original.len();
+                edits.push((cand, orig_end, hit.token.len()));
+                pos = orig_end;
                 copied = pos;
             } else {
                 pos = next_char_boundary(text, cand);
             }
         }
+        let next_ranges = if edits.is_empty() {
+            lazy_ranges
+        } else {
+            let base = existing_ranges.or(lazy_ranges.as_deref()).unwrap_or(&[]);
+            Some(shift_and_merge_ranges(base, &edits))
+        };
         let res = match out {
             None => Cow::Borrowed(text),
             Some(mut buf) => {
@@ -1123,20 +1174,17 @@ impl Matcher {
                 Cow::Owned(buf)
             }
         };
-        (res, stats, lazy_ranges)
+        (res, stats, next_ranges)
     }
 
-    fn remask_pct_pass<'t>(
-        &self,
-        text: &'t str,
-        existing_ranges: Option<&[(usize, usize)]>,
-    ) -> (Cow<'t, str>, Vec<(String, String, usize)>) {
+    fn remask_pct_pass<'t>(&self, text: &'t str, existing_ranges: Option<&[(usize, usize)]>) -> RawRemaskOut<'t> {
         let Some(ac) = self.pct_secret_ac() else {
-            return (Cow::Borrowed(text), Vec::new());
+            return (Cow::Borrowed(text), Vec::new(), None);
         };
         let bytes = text.as_bytes();
         let mut out: Option<String> = None;
         let mut stats = Vec::new();
+        let mut edits: Vec<(usize, usize, usize)> = Vec::new();
         let mut lazy_ranges: Option<Vec<(usize, usize)>> = None;
         let (mut pos, mut copied) = (0usize, 0usize);
         while pos < text.len() {
@@ -1166,17 +1214,25 @@ impl Matcher {
                 buf.push_str(&text[copied..cand]);
                 buf.push_str(&p.token);
                 record_remask_hit(&mut stats, &p.original, &p.token);
-                pos = cand + match_len;
+                let orig_end = cand + match_len;
+                edits.push((cand, orig_end, p.token.len()));
+                pos = orig_end;
                 copied = pos;
             } else {
                 pos = next_char_boundary(text, cand);
             }
         }
+        let next_ranges = if edits.is_empty() {
+            lazy_ranges
+        } else {
+            let base = existing_ranges.or(lazy_ranges.as_deref()).unwrap_or(&[]);
+            Some(shift_and_merge_ranges(base, &edits))
+        };
         match out {
-            None => (Cow::Borrowed(text), stats),
+            None => (Cow::Borrowed(text), stats, next_ranges),
             Some(mut buf) => {
                 buf.push_str(&text[copied..]);
-                (Cow::Owned(buf), stats)
+                (Cow::Owned(buf), stats, next_ranges)
             }
         }
     }
@@ -1186,12 +1242,22 @@ impl Matcher {
         if self.pairs.is_empty() {
             return 0;
         }
-        self.restore_json_value_depth(value, allow_secret, 0)
+        let mut touched_secret = false;
+        self.restore_json_value_depth(value, allow_secret, 0, &mut touched_secret)
     }
 
-    fn restore_json_value_depth(&self, value: &mut Value, allow_secret: bool, depth: usize) -> usize {
+    fn restore_json_value_depth(
+        &self,
+        value: &mut Value,
+        allow_secret: bool,
+        depth: usize,
+        touched_secret: &mut bool,
+    ) -> usize {
         if depth >= MAX_JSON_DEPTH {
             if let Value::String(text) = value {
+                if !*touched_secret && self.contains_secret_token(text) {
+                    *touched_secret = true;
+                }
                 let (restored, n, _) = self.restore(text, None, allow_secret);
                 if n > 0 {
                     *text = restored;
@@ -1206,13 +1272,16 @@ impl Matcher {
                 let mut renamed: Vec<(String, String)> = Vec::new();
                 for (orig_key, item) in map.iter_mut() {
                     if self.contains_any_token(orig_key) {
+                        if !*touched_secret && self.contains_secret_token(orig_key) {
+                            *touched_secret = true;
+                        }
                         let (restored_key, n, _) = self.restore(orig_key, None, allow_secret);
                         count += n;
                         if restored_key != *orig_key {
                             renamed.push((orig_key.clone(), restored_key));
                         }
                     }
-                    count += self.restore_json_value_depth(item, allow_secret, depth + 1);
+                    count += self.restore_json_value_depth(item, allow_secret, depth + 1, touched_secret);
                 }
                 for (orig_key, restored_key) in renamed {
                     if !map.contains_key(&restored_key) {
@@ -1225,11 +1294,14 @@ impl Matcher {
             }
             Value::Array(items) => items
                 .iter_mut()
-                .map(|v| self.restore_json_value_depth(v, allow_secret, depth + 1))
+                .map(|v| self.restore_json_value_depth(v, allow_secret, depth + 1, touched_secret))
                 .sum(),
             Value::String(text) => {
                 if allow_secret {
                     if let Some(original) = self.json_values.get(text.as_str()) {
+                        if !*touched_secret && self.contains_secret_token(text) {
+                            *touched_secret = true;
+                        }
                         *value = original.clone();
                         return 1;
                     }
@@ -1237,12 +1309,15 @@ impl Matcher {
                 let trimmed = text.trim_start();
                 if depth + 1 < MAX_JSON_DEPTH && (trimmed.starts_with('{') || trimmed.starts_with('[')) {
                     if let Ok(mut inner) = serde_json::from_str::<Value>(text) {
-                        let n = self.restore_json_value_depth(&mut inner, allow_secret, depth + 1);
+                        let n = self.restore_json_value_depth(&mut inner, allow_secret, depth + 1, touched_secret);
                         if n > 0 {
                             *text = reserialize_like(text, &inner);
                         }
                         return n;
                     }
+                }
+                if !*touched_secret && self.contains_secret_token(text) {
+                    *touched_secret = true;
                 }
                 let (restored, n, _) = self.restore(text, None, allow_secret);
                 if n > 0 {
@@ -1254,23 +1329,30 @@ impl Matcher {
         }
     }
 
-    /// JSON-aware restore of a full document, falling back to plain text.
-    pub fn restore_document(&self, text: &str, allow_secret: bool) -> (String, usize) {
+    fn restore_document_with_secret_flag(&self, text: &str, allow_secret: bool) -> (String, usize, bool) {
         if text.is_empty() || self.pairs.is_empty() {
-            return (text.to_string(), 0);
+            return (text.to_string(), 0, false);
         }
         let trimmed = text.trim_start();
         if trimmed.starts_with(['{', '[', '"']) {
             if let Ok(mut value) = serde_json::from_str::<Value>(text) {
-                let count = self.restore_json_value(&mut value, allow_secret);
+                let mut touched_secret = false;
+                let count = self.restore_json_value_depth(&mut value, allow_secret, 0, &mut touched_secret);
                 if count == 0 {
-                    return (text.to_string(), 0);
+                    return (text.to_string(), 0, touched_secret);
                 }
-                return (reserialize_like(text, &value), count);
+                return (reserialize_like(text, &value), count, touched_secret);
             }
         }
+        let touched_secret = self.contains_secret_token(text);
         let (out, n, _) = self.restore(text, None, allow_secret);
-        (out, n)
+        (out, n, touched_secret)
+    }
+
+    /// JSON-aware restore of a full document, falling back to plain text.
+    pub fn restore_document(&self, text: &str, allow_secret: bool) -> (String, usize) {
+        let (out, count, _) = self.restore_document_with_secret_flag(text, allow_secret);
+        (out, count)
     }
 }
 
@@ -1746,13 +1828,17 @@ impl PrivacyVault {
                 alias: false,
             }),
         );
+        let was_secret = prev.as_ref().is_some_and(|p| p.entry.secret);
         if prev.is_none_or(|p| p.entry.alias) {
             guard.primary_count += 1;
         }
-        self.bump_generation(guard, spec.scope);
-        if guard.token_to_real.len() > MAX_VAULT_ENTRIES {
-            evict_least_recent(guard, &token, &self.generation_atomic);
+        if spec.secret && !was_secret {
+            guard.secret_count += 1;
+        } else if !spec.secret && was_secret {
+            guard.secret_count = guard.secret_count.saturating_sub(1);
         }
+        self.bump_generation(guard, spec.scope);
+        maybe_evict(guard, &token, &self.generation_atomic);
     }
 
     pub fn restore_text(&self, text: &str) -> (String, usize) {
@@ -1820,6 +1906,7 @@ impl PrivacyVault {
         }
         let tick = self.tick_atomic.fetch_add(1, Ordering::Relaxed) + 1;
         let owned_scope = scope.map(str::to_string);
+        let is_secret = is_secret_category(category);
         guard.token_to_real.insert(
             alias_token.to_string(),
             VaultRecord::new(VaultEntry {
@@ -1828,16 +1915,17 @@ impl PrivacyVault {
                 original_raw: real_value.to_string(),
                 category: category.to_string(),
                 hit_count: 1,
-                secret: is_secret_category(category),
+                secret: is_secret,
                 last_used: tick,
                 scope: owned_scope.clone(),
                 alias: true,
             }),
         );
-        self.bump_generation(&mut guard, owned_scope);
-        if guard.token_to_real.len() > MAX_VAULT_ENTRIES {
-            evict_least_recent(&mut guard, alias_token, &self.generation_atomic);
+        if is_secret {
+            guard.secret_count += 1;
         }
+        self.bump_generation(&mut guard, owned_scope);
+        maybe_evict(&mut guard, alias_token, &self.generation_atomic);
         true
     }
 
@@ -1846,11 +1934,14 @@ impl PrivacyVault {
         for rec in guard.token_to_real.values_mut() {
             zeroize_string(&mut rec.entry.original_raw);
         }
-        guard.source_to_token.clear();
+        for (mut key, _) in guard.source_to_token.drain() {
+            zeroize_registration_key(&mut key);
+        }
         guard.token_to_real.clear();
         guard.json_values.clear();
         guard.counters.clear();
         guard.primary_count = 0;
+        guard.secret_count = 0;
         {
             let mut key_guard = self.secret_key.write();
             zeroize_bytes(&mut key_guard.bytes);
@@ -1877,10 +1968,15 @@ fn prepare_derived(
         && ((matches!(context, DerivedContext::JsonPayload) && transformed_value.as_bytes().contains(&b'\\'))
             || matcher.has_any_token(transformed_value));
     let (folds_secret, original, json_value) = if may_have_token {
-        let folds = matcher.contains_secret_token(transformed_value);
-        let orig = match context {
-            DerivedContext::PlainText => matcher.restore(transformed_value, None, true).0,
-            DerivedContext::JsonPayload => matcher.restore_document(transformed_value, true).0,
+        let (orig, folds) = match context {
+            DerivedContext::PlainText => (
+                matcher.restore(transformed_value, None, true).0,
+                matcher.contains_secret_token(transformed_value),
+            ),
+            DerivedContext::JsonPayload => {
+                let (o, _, touched) = matcher.restore_document_with_secret_flag(transformed_value, true);
+                (o, touched || matcher.contains_secret_token(transformed_value))
+            }
         };
         let jv = matcher.json_values.get(transformed_value).cloned();
         (folds, orig, jv)
@@ -1923,6 +2019,17 @@ fn select_oldest_tokens<'a>(candidates: impl Iterator<Item = (u64, &'a str)>, li
     items.into_iter().map(|(_, t)| t.to_string()).collect()
 }
 
+fn maybe_evict(guard: &mut VaultInner, keep: &str, gen_atomic: &AtomicU64) {
+    let total = guard.token_to_real.len();
+    if total <= MAX_VAULT_ENTRIES {
+        return;
+    }
+    let non_secret = total.saturating_sub(guard.secret_count);
+    if total > HARD_MAX_VAULT_ENTRIES || non_secret >= EVICT_BATCH || non_secret > MAX_VAULT_ENTRIES {
+        evict_least_recent(guard, keep, gen_atomic);
+    }
+}
+
 fn evict_least_recent(guard: &mut VaultInner, keep: &str, gen_atomic: &AtomicU64) {
     let over_hard = guard.token_to_real.len() > HARD_MAX_VAULT_ENTRIES;
     let mut evicted: FxHashSet<String> = select_oldest_tokens(
@@ -1958,6 +2065,9 @@ fn evict_least_recent(guard: &mut VaultInner, keep: &str, gen_atomic: &AtomicU64
             if !rec.entry.alias {
                 guard.primary_count = guard.primary_count.saturating_sub(1);
             }
+            if rec.entry.secret {
+                guard.secret_count = guard.secret_count.saturating_sub(1);
+            }
             zeroize_string(&mut rec.entry.original_raw);
             if !touched_scopes.contains(&rec.entry.scope) {
                 touched_scopes.push(rec.entry.scope);
@@ -1965,7 +2075,15 @@ fn evict_least_recent(guard: &mut VaultInner, keep: &str, gen_atomic: &AtomicU64
         }
     }
     guard.json_values.retain(|t, _| !evicted.contains(t));
-    guard.source_to_token.retain(|_, t| !evicted.contains(t));
+    let mut kept_sources = FxHashMap::with_capacity_and_hasher(guard.source_to_token.len(), Default::default());
+    for (mut k, v) in guard.source_to_token.drain() {
+        if evicted.contains(&v) {
+            zeroize_registration_key(&mut k);
+        } else {
+            kept_sources.insert(k, v);
+        }
+    }
+    guard.source_to_token = kept_sources;
     guard.generation += 1;
     let next_gen = guard.generation;
     for sc in touched_scopes {
