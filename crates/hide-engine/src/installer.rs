@@ -297,7 +297,8 @@ pub fn validate_install_dir(dir: &Path) -> Result<(), String> {
         cur = parent;
     }
     if cur.exists() {
-        if let Ok(mut resolved) = std::fs::canonicalize(cur) {
+        if let Ok(resolved) = std::fs::canonicalize(cur) {
+            let mut resolved = strip_windows_verbatim_prefix(&resolved);
             for part in suffix.into_iter().rev() {
                 resolved.push(part);
             }
@@ -331,6 +332,10 @@ pub fn validate_install_dir(dir: &Path) -> Result<(), String> {
         }
     }
     for ancestor in norm.ancestors() {
+        #[cfg(target_os = "macos")]
+        if matches!(ancestor.to_str(), Some("/var" | "/tmp" | "/etc")) {
+            continue;
+        }
         if ancestor.exists() && is_reparse_or_symlink(ancestor) {
             return Err(format!(
                 "安装目录或其祖先路径包含符号链接或目录联接点: {}",
@@ -574,8 +579,25 @@ pub fn detect_existing_install() -> Option<InstallManifest> {
         .find_map(|dir| read_manifest_if_valid(&dir, false))
 }
 
+fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let s = path.to_string_lossy();
+        if let Some(unc) = s.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{unc}"));
+        }
+        if let Some(rest) = s.strip_prefix(r"\\?\") {
+            return PathBuf::from(rest);
+        }
+    }
+    path.to_path_buf()
+}
+
 pub fn same_path(a: &Path, b: &Path) -> bool {
-    let norm = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let norm = |p: &Path| {
+        let p = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        strip_windows_verbatim_prefix(&p)
+    };
     let (na, nb) = (norm(a), norm(b));
     #[cfg(windows)]
     {
@@ -630,8 +652,42 @@ fn installed_icon_path(install_dir: &Path, name: &str) -> PathBuf {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn macos_launch_agent_plist() -> Option<PathBuf> {
+    home_dir().map(|h| h.join("Library/LaunchAgents/com.aflydream.hidego.plist"))
+}
+
+#[cfg(target_os = "macos")]
+fn macos_unload_launch_agent(plist_path: &Path) {
+    if !plist_path.exists() {
+        return;
+    }
+    let uid = std::process::Command::new("/usr/bin/id")
+        .arg("-u")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|s| !s.is_empty());
+    let booted_out = uid.as_deref().is_some_and(|u| {
+        std::process::Command::new("/bin/launchctl")
+            .args(["bootout", &format!("gui/{u}"), &plist_path.to_string_lossy()])
+            .status()
+            .is_ok_and(|s| s.success())
+    });
+    if !booted_out {
+        let _ = std::process::Command::new("/bin/launchctl")
+            .args(["unload", "-w", &plist_path.to_string_lossy()])
+            .status();
+    }
+}
+
 impl SystemOps for RealSystemOps {
     fn stop_running_processes(&self) {
+        #[cfg(target_os = "macos")]
+        if let Some(plist) = macos_launch_agent_plist() {
+            macos_unload_launch_agent(&plist);
+        }
         self.chrome.terminate_other_processes();
         let _ = hide_core::system_proxy::restore_system_proxy();
     }
@@ -809,20 +865,20 @@ impl SystemOps for RealSystemOps {
         }
         #[cfg(target_os = "macos")]
         {
-            let Some(home) = home_dir() else {
+            let Some(plist_path) = macos_launch_agent_plist() else {
                 return Ok(());
             };
-            let plist_path = home.join("Library/LaunchAgents/com.aflydream.hidego.plist");
             if enabled {
                 if let Some(p) = plist_path.parent() {
                     std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
                 }
                 let escaped = xml_escape(&daemon_bin.to_string_lossy())?;
                 let plist = format!(
-                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n<key>Label</key><string>com.aflydream.hidego</string>\n<key>ProgramArguments</key><array><string>{escaped}</string></array>\n<key>RunAtLoad</key><true/>\n<key>KeepAlive</key><true/>\n</dict></plist>\n"
+                    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\"><dict>\n<key>Label</key><string>com.aflydream.hidego</string>\n<key>ProgramArguments</key><array><string>{escaped}</string></array>\n<key>RunAtLoad</key><true/>\n<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>\n</dict></plist>\n"
                 );
                 atomic_write_bytes(&plist_path, plist.as_bytes(), false)?;
             } else if plist_path.exists() && !is_reparse_or_symlink(&plist_path) {
+                macos_unload_launch_agent(&plist_path);
                 std::fs::remove_file(&plist_path).map_err(|e| e.to_string())?;
             }
             Ok(())
@@ -1118,7 +1174,11 @@ fn unix_update_user_path(dir: &Path, add: bool) -> Result<(), String> {
         .filter(|p| p.exists() && !is_reparse_or_symlink(p))
         .collect();
     let targets = if existing_files.is_empty() {
-        vec![home.join(".profile")]
+        if add {
+            vec![home.join(".profile")]
+        } else {
+            Vec::new()
+        }
     } else {
         existing_files
     };
@@ -1127,19 +1187,26 @@ fn unix_update_user_path(dir: &Path, add: bool) -> Result<(), String> {
             continue;
         }
         let existing = std::fs::read_to_string(&path).unwrap_or_default();
-        let (mut kept, mut skipping) = (Vec::new(), false);
+        let (mut kept, mut pending, mut skipping) = (Vec::new(), Vec::new(), false);
         for line in existing.lines() {
-            if line.trim() == start {
+            if !skipping && line.trim() == start {
                 skipping = true;
+                pending.push(line);
                 continue;
             }
             if skipping {
                 if line.trim() == end {
                     skipping = false;
+                    pending.clear();
+                } else {
+                    pending.push(line);
                 }
                 continue;
             }
             kept.push(line);
+        }
+        if skipping {
+            kept.extend(pending);
         }
         let mut next = kept.join("\n");
         if !next.is_empty() && !next.ends_with('\n') {
@@ -1147,6 +1214,9 @@ fn unix_update_user_path(dir: &Path, add: bool) -> Result<(), String> {
         }
         if let Some(quoted) = &quoted_dir {
             next.push_str(&format!("{start}\nexport PATH={quoted}:\"$PATH\"\n{end}\n"));
+        }
+        if next == existing {
+            continue;
         }
         atomic_write_bytes(&path, next.as_bytes(), false)?;
     }
@@ -1566,6 +1636,25 @@ pub fn perform_install_with(
                 .map_err(|e| format!("写入卸载程序 {} 失败: {e}", uninstall_dest.display()))?;
         }
         installed_files_set.insert(uninstall_bin_name().to_string());
+        if let Some(prev_manifest) = existing_manifest.as_ref() {
+            let mut removed_rels = Vec::new();
+            for old_rel in &prev_manifest.installed_files {
+                if installed_files_set.contains(old_rel) {
+                    continue;
+                }
+                if let Ok(parts) = validate_relative_asset_path(old_rel) {
+                    if let Ok(old_path) = resolve_safe_descendant(&install_dir, &parts) {
+                        if old_path.is_file() && !is_reparse_or_symlink(&old_path) {
+                            let _ = std::fs::remove_file(&old_path);
+                            removed_rels.push(old_rel.clone());
+                        }
+                    }
+                }
+            }
+            if !removed_rels.is_empty() {
+                prune_empty_resource_subdirs(&install_dir, &removed_rels);
+            }
+        }
         Ok(())
     })();
     if let Err(e) = bin_res {
