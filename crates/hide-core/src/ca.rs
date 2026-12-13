@@ -441,6 +441,9 @@ impl CaTrustAdapter for RealCaTrustAdapter {
         let _guard = TRUST_CMD_LOCK.lock();
         #[cfg(windows)]
         {
+            if let Some(pem) = windows_native_system_roots_pem() {
+                return Some(pem);
+            }
             const SCRIPT: &str = "$seen=@{};$now=[DateTime]::UtcNow;$sb=New-Object System.Text.StringBuilder;foreach($loc in @('LocalMachine','CurrentUser')){$s=New-Object System.Security.Cryptography.X509Certificates.X509Store('Root',$loc);try{$s.Open('ReadOnly');foreach($c in $s.Certificates){if($c.Subject -like '*Hide-Go Local Privacy CA*' -or $c.NotAfter.ToUniversalTime() -lt $now -or $c.NotBefore.ToUniversalTime() -gt $now -or $seen.ContainsKey($c.Thumbprint)){continue};$seen[$c.Thumbprint]=$true;[void]$sb.AppendLine('-----BEGIN CERTIFICATE-----');[void]$sb.AppendLine([Convert]::ToBase64String($c.RawData,'InsertLineBreaks'));[void]$sb.AppendLine('-----END CERTIFICATE-----')}}finally{$s.Close()}};[Console]::OutputEncoding=[System.Text.Encoding]::UTF8;[Console]::Write($sb.ToString())";
             let mut cmd = hidden_system_command(r"WindowsPowerShell\v1.0\powershell.exe");
             cmd.args(["-NoProfile", "-NonInteractive", "-Command", SCRIPT]);
@@ -471,6 +474,94 @@ impl CaTrustAdapter for RealCaTrustAdapter {
             })
         }
     }
+}
+
+#[cfg(windows)]
+fn windows_native_system_roots_pem() -> Option<String> {
+    use core::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+
+    #[repr(C)]
+    struct CertContext {
+        cert_encoding_type: u32,
+        cert_encoded: *const u8,
+        cert_encoded_len: u32,
+        cert_info: *const c_void,
+        cert_store: *mut c_void,
+    }
+
+    const CERT_STORE_PROV_SYSTEM_W: *const c_void = 10usize as *const c_void;
+    const X509_ASN_ENCODING: u32 = 0x0000_0001;
+    const PKCS_7_ASN_ENCODING: u32 = 0x0001_0000;
+    const CERT_STORE_READONLY_FLAG: u32 = 0x0000_8000;
+    const CERT_SYSTEM_STORE_CURRENT_USER: u32 = 1 << 16;
+    const CERT_SYSTEM_STORE_LOCAL_MACHINE: u32 = 2 << 16;
+
+    #[link(name = "crypt32")]
+    extern "system" {
+        fn CertOpenStore(
+            lpsz_store_provider: *const c_void,
+            encoding_type: u32,
+            h_crypt_prov: usize,
+            flags: u32,
+            pv_para: *const c_void,
+        ) -> *mut c_void;
+        fn CertEnumCertificatesInStore(
+            h_cert_store: *mut c_void,
+            p_prev_cert_context: *const CertContext,
+        ) -> *const CertContext;
+        fn CertCloseStore(h_cert_store: *mut c_void, flags: u32) -> i32;
+    }
+
+    let store_name: Vec<u16> = std::ffi::OsStr::new("ROOT").encode_wide().chain([0]).collect();
+    let now = Utc::now();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out = String::new();
+    for loc in [CERT_SYSTEM_STORE_LOCAL_MACHINE, CERT_SYSTEM_STORE_CURRENT_USER] {
+        let store = unsafe {
+            CertOpenStore(
+                CERT_STORE_PROV_SYSTEM_W,
+                X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
+                0,
+                loc | CERT_STORE_READONLY_FLAG,
+                store_name.as_ptr() as *const c_void,
+            )
+        };
+        if store.is_null() {
+            continue;
+        }
+        let mut prev: *const CertContext = std::ptr::null();
+        loop {
+            let ctx = unsafe { CertEnumCertificatesInStore(store, prev) };
+            if ctx.is_null() {
+                break;
+            }
+            prev = ctx;
+            let (ptr, len) = unsafe { ((*ctx).cert_encoded, (*ctx).cert_encoded_len as usize) };
+            if ptr.is_null() || len == 0 || len > 65_536 {
+                continue;
+            }
+            let der = unsafe { std::slice::from_raw_parts(ptr, len) };
+            if der
+                .windows(CA_COMMON_NAME.len())
+                .any(|w| w == CA_COMMON_NAME.as_bytes())
+            {
+                continue;
+            }
+            if let Ok(tbs) = parse_x509_tbs(der) {
+                if tbs.not_after <= now {
+                    continue;
+                }
+            }
+            if seen.insert(sha1_hex(der)) {
+                out.push_str(&encode_pem("CERTIFICATE", der));
+            }
+        }
+        unsafe {
+            CertCloseStore(store, 0);
+        }
+    }
+    (!out.is_empty()).then_some(out)
 }
 
 #[cfg(target_os = "macos")]
@@ -718,7 +809,11 @@ impl CaManager {
     fn ensure_bundle_file(&self) {
         let Some(dir) = &self.ca_dir else { return };
         let bp = dir.join(CA_BUNDLE_FILENAME);
-        if bp.is_file() && std::fs::read_to_string(&bp).is_ok_and(|s| s.contains(self.ca_cert_pem.trim())) {
+        if bp.is_file()
+            && std::fs::read_to_string(&bp).is_ok_and(|s| {
+                s.contains(self.ca_cert_pem.trim()) && s.matches("-----BEGIN CERTIFICATE-----").count() >= 2
+            })
+        {
             return;
         }
         self.rebuild_bundle_file();
@@ -1128,6 +1223,9 @@ fn parse_der_x509_time(tag: u8, bytes: &[u8]) -> Result<DateTime<Utc>, String> {
         .map_err(|_| "non-UTF8 X.509 time")?
         .strip_suffix('Z')
         .ok_or("X.509 time missing Z suffix")?;
+    if !s.is_ascii() {
+        return Err("non-ASCII X.509 time".to_string());
+    }
     let (year, rest) = match tag {
         0x17 if s.len() == 12 => {
             let yy: i32 = s[..2].parse().map_err(|_| "invalid UTCTime year")?;
