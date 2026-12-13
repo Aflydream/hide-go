@@ -111,12 +111,18 @@ export function localizeSetupStepLabel(id: string, fallback: string, locale: Loc
 const EXACT_DETAIL_KEYS: Record<string, MessageKey> = {
   完成: 'setup.detail.done', 已完成: 'setup.detail.done', 已清理: 'setup.detail.removed',
   目录不存在: 'setup.detail.dirNotFound', 主程序与后台服务: 'setup.detail.binaries',
+  '主程序、运行库与资源文件': 'setup.detail.binaries',
   失败: 'setup.stepDetailFailed', '处理中…': 'setup.stepDetailWorking',
   等待中: 'setup.stepDetailPending', 已中止: 'setup.stepDetailAborted',
 };
 
 export function localizeSetupStepDetail(detail: string | null | undefined, locale: Locale): string | undefined {
   if (!detail || locale === 'zh-CN') return detail ?? undefined;
+  const keptSuffix = '（已保留目录内其他文件）';
+  if (detail.endsWith(keptSuffix)) {
+    const head = detail.slice(0, -keptSuffix.length);
+    return `${localizeSetupStepDetail(head, locale) ?? head}${translate(locale, 'setup.detail.keptOtherFiles')}`;
+  }
   if (detail in EXACT_DETAIL_KEYS) return translate(locale, EXACT_DETAIL_KEYS[detail]);
   let m = /^发现\s+(\d+)\s+个$/.exec(detail);
   if (m) return translate(locale, 'setup.detail.foundCount', { count: m[1] });

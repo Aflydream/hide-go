@@ -11,6 +11,7 @@ import {
 import { useI18n } from '../lib/i18n';
 import type { AuditSignal, HarnessKind, RequestPurpose, Severity, TrafficAuditRecord, TrafficSummary, UploadedFileEntry } from '../types';
 import { Badge, Button, Callout, ConfirmDialog, CopyButton, EmptyState, IconButton, Skeleton, Switch, Tabs, cx, inputClass, useToast } from '../components/ui';
+import { HarnessIcon } from '../components/HarnessIcon';
 import { CodeView, buildMatcher } from '../components/CodeView';
 
 const severityTone = (s: Severity | null): 'danger' | 'warn' | 'neutral' => (s === 'critical' || s === 'high' ? 'danger' : s === 'medium' ? 'warn' : 'neutral');
@@ -63,6 +64,7 @@ function matchesAction(r: TrafficSummary, filter: ActionFilter) {
 }
 
 const VALID_ACTIONS = new Set<string>(['masked', 'blocked', 'passed', 'telemetry', 'bulk-upload', 'error']);
+const TRAFFIC_HARNESS_OPTIONS: HarnessKind[] = [...HARNESS_ORDER, 'generic'];
 const selectClass = cx(inputClass, 'h-8 cursor-pointer pr-7');
 const isLocatableToken = (tok: string) => Boolean(tok) && !tok.startsWith('<<CHAFF') && !/[一-鿿]/.test(tok);
 
@@ -74,7 +76,7 @@ export function Traffic() {
 
   const [query, setQuery] = useState('');
   const debouncedQuery = useDebounced(query, 120);
-  const [harness, setHarness] = useState<HarnessKind | 'all'>(() => (urlTool && HARNESS_ORDER.includes(urlTool as HarnessKind) ? (urlTool as HarnessKind) : 'all'));
+  const [harness, setHarness] = useState<HarnessKind | 'all'>(() => (urlTool && TRAFFIC_HARNESS_OPTIONS.includes(urlTool as HarnessKind) ? (urlTool as HarnessKind) : 'all'));
   const [purpose, setPurpose] = useState<RequestPurpose | 'all'>(() => (urlPurpose && PURPOSE_ORDER.includes(urlPurpose as RequestPurpose) ? (urlPurpose as RequestPurpose) : 'all'));
   const [action, setAction] = useState<ActionFilter>(() => (urlAction && VALID_ACTIONS.has(urlAction) ? (urlAction as ActionFilter) : 'all'));
   const [hideSimulated, setHideSimulated] = useState(false);
@@ -86,7 +88,7 @@ export function Traffic() {
   const searchRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLTableSectionElement>(null);
 
-  useEffect(() => { if (urlTool && HARNESS_ORDER.includes(urlTool as HarnessKind)) setHarness(urlTool as HarnessKind); }, [urlTool]);
+  useEffect(() => { if (urlTool && TRAFFIC_HARNESS_OPTIONS.includes(urlTool as HarnessKind)) setHarness(urlTool as HarnessKind); }, [urlTool]);
   useEffect(() => { if (urlPurpose && PURPOSE_ORDER.includes(urlPurpose as RequestPurpose)) setPurpose(urlPurpose as RequestPurpose); }, [urlPurpose]);
   useEffect(() => { if (urlAction && VALID_ACTIONS.has(urlAction)) setAction(urlAction as ActionFilter); }, [urlAction]);
 
@@ -100,11 +102,14 @@ export function Traffic() {
   }, [paused, frozenLogs, logs]);
 
   const togglePause = useCallback(() => {
-    setPaused((prev) => {
-      setFrozenLogs(prev ? null : logs);
-      return !prev;
-    });
-  }, [logs]);
+    if (paused) {
+      setPaused(false);
+      setFrozenLogs(null);
+    } else {
+      setFrozenLogs(logs);
+      setPaused(true);
+    }
+  }, [paused, logs]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -132,9 +137,11 @@ export function Traffic() {
   }, [activeLogs, debouncedQuery, harness, purpose, action, hideSimulated, locale]);
 
   const select = useCallback((id: string) => { setPinnedId(id); navigate('traffic', { id }); }, [navigate]);
+  const filtersActive = Boolean(query || harness !== 'all' || purpose !== 'all' || action !== 'all' || hideSimulated);
+  const selectedStillPresent = selectedId !== null && (!filtersActive || rows.some((r) => r.id === selectedId));
   const pinnedStillPresent = pinnedId !== null && rows.some((r) => r.id === pinnedId);
-  const effectiveId = selectedId ?? (pinnedStillPresent ? pinnedId : rows[0]?.id ?? null);
-  useEffect(() => { if (!selectedId && !pinnedStillPresent && rows[0]?.id) setPinnedId(rows[0].id); }, [selectedId, pinnedStillPresent, rows]);
+  const effectiveId = (selectedStillPresent ? selectedId : null) ?? (pinnedStillPresent ? pinnedId : rows[0]?.id ?? null);
+  useEffect(() => { if (!selectedStillPresent && !pinnedStillPresent && rows[0]?.id) setPinnedId(rows[0].id); }, [selectedStillPresent, pinnedStillPresent, rows]);
   const hasSelectedRow = effectiveId !== null && rows.some((r) => r.id === effectiveId);
 
   const onListKey = (e: React.KeyboardEvent) => {
@@ -163,7 +170,6 @@ export function Traffic() {
     setConfirmClear(false);
   };
 
-  const filtersActive = Boolean(query || harness !== 'all' || purpose !== 'all' || action !== 'all' || hideSimulated);
   const hasAuditEvents = (status?.telemetryDetected ?? 0) > 0 || (status?.bulkUploadDetected ?? 0) > 0;
 
   return (
@@ -175,7 +181,7 @@ export function Traffic() {
         </div>
         <select aria-label={t('traffic.filterToolAria')} value={harness} onChange={(e) => setHarness(e.target.value as HarnessKind | 'all')} className={selectClass}>
           <option value="all">{t('traffic.allTools')}</option>
-          {HARNESS_ORDER.map((h) => <option key={h} value={h}>{getHarnessLabel(h, locale)}</option>)}
+          {TRAFFIC_HARNESS_OPTIONS.map((h) => <option key={h} value={h}>{getHarnessLabel(h, locale)}</option>)}
         </select>
         <select aria-label={t('traffic.filterPurposeAria')} value={purpose} onChange={(e) => setPurpose(e.target.value as RequestPurpose | 'all')} className={selectClass}>
           <option value="all">{t('traffic.allPurposes')}</option>
@@ -189,7 +195,7 @@ export function Traffic() {
           {t('traffic.hideSimulated')}
         </label>
         {filtersActive && (
-          <Button size="sm" variant="ghost" onClick={() => { setQuery(''); setHarness('all'); setPurpose('all'); setAction('all'); setHideSimulated(false); }}>
+          <Button size="sm" variant="ghost" onClick={() => { setQuery(''); setHarness('all'); setPurpose('all'); setAction('all'); setHideSimulated(false); navigate('traffic'); }}>
             {t('common.resetFilters')}
           </Button>
         )}
@@ -211,6 +217,7 @@ export function Traffic() {
           </span>
           {status?.harnessAudit?.filter((h) => h.telemetryEvents > 0 || h.bulkUploadEvents > 0 || h.sensitiveExfilEvents > 0).map((h) => (
             <button key={h.harness} type="button" onClick={() => setHarness(h.harness)} className="inline-flex cursor-pointer items-center gap-1 rounded border border-line bg-surface px-2 py-0.5 text-2xs text-fg-muted hover:border-line-strong hover:text-fg">
+              <HarnessIcon kind={h.harness} size={12} />
               <span className="font-medium text-fg">{getHarnessLabel(h.harness, locale)}</span>
               {h.telemetryEvents > 0 && <Badge tone="warn">{t('traffic.actionTelemetry')} {h.telemetryEvents}</Badge>}
               {h.bulkUploadEvents > 0 && <Badge tone="warn">{t('traffic.actionBulkUpload')} {h.bulkUploadEvents}</Badge>}
@@ -254,21 +261,29 @@ export function Traffic() {
                       key={r.id}
                       data-id={r.id}
                       tabIndex={active || (!hasSelectedRow && idx === 0) ? 0 : -1}
-                      aria-selected={active}
+                      aria-current={active ? 'true' : undefined}
                       onClick={() => select(r.id)}
                       onKeyDown={(e) => e.key === 'Enter' && select(r.id)}
                       className={cx('relative cursor-pointer transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-focus', active ? 'bg-surface shadow-[inset_2px_0_0_rgb(var(--fg))]' : 'hover:bg-surface/70')}
                     >
                       <td className="tabular relative py-2.5 pl-4 align-top font-mono text-fg-muted">{r.timestamp.slice(0, 8)}</td>
                       <td className="min-w-0 py-2 pl-2">
-                        <div className="flex items-center gap-1.5">
+                        <div className="flex min-w-0 items-center gap-1.5 overflow-hidden">
+                          <HarnessIcon kind={r.harness} size={14} />
                           <span className="truncate font-medium text-fg">{getHarnessLabel(r.harness, locale)}</span>
-                          <span className="shrink-0 text-2xs text-fg-subtle" title={r.purposeDetail || undefined}>{getPurposeLabel(r.purpose, locale, r.category)}</span>
+                          <span className="truncate text-2xs text-fg-subtle" title={r.purposeDetail || undefined}>{getPurposeLabel(r.purpose, locale, r.category)}</span>
                           {lastSig && <Badge tone={signalTone(lastSig)} className="shrink-0">{getAuditSignalLabel(lastSig.kind, locale)}</Badge>}
                           {(r.uploadedFileCount ?? 0) > 0 && (
-                            <Badge tone={(r.sensitiveFileCount ?? 0) > 0 ? 'danger' : 'warn'} className="tabular shrink-0" title={r.uploadedFilesPreview?.join(', ') || undefined}>
-                              {t('traffic.uploadedFilesBadge', { count: r.uploadedFileCount ?? 0 })}
-                            </Badge>
+                            <button
+                              type="button"
+                              onClick={(e) => { e.stopPropagation(); select(r.id); setTab('files'); }}
+                              className="shrink-0 cursor-pointer"
+                              title={r.uploadedFilesPreview?.join(', ') || undefined}
+                            >
+                              <Badge tone={(r.sensitiveFileCount ?? 0) > 0 ? 'danger' : 'warn'} className="tabular">
+                                {t('traffic.uploadedFilesBadge', { count: r.uploadedFileCount ?? 0 })}
+                              </Badge>
+                            </button>
                           )}
                           {r.simulated && <span className="shrink-0 text-2xs text-info">{t('overview.simulatedTag')}</span>}
                         </div>
@@ -367,10 +382,22 @@ function RecordDetail({ id, vaultTokens, tab, onTabChange }: {
   const findingsTotal = record.findings.reduce((n, f) => n + f.count, 0);
   const uploadedFiles = record.uploadedFiles ?? [];
   const uploadedFileTotal = Math.max(record.uploadedFileTotal ?? 0, uploadedFiles.length);
-  const effectiveTab: DetailTab = tab === 'files' && uploadedFileTotal === 0 ? 'request' : tab;
+  const showFilesTab = uploadedFileTotal > 0 || hasBulkUploadSignal({
+    category: record.category,
+    purpose: record.purpose,
+    auditSignals: record.auditSignals,
+    uploadedFileCount: uploadedFileTotal,
+  });
+  const effectiveTab: DetailTab = tab === 'files' && !showFilesTab ? 'request' : tab;
   const blockedLocally = record.actionTaken === 'telemetry-blocked';
   const summaryStats: Array<[string, React.ReactNode, string?]> = [
-    [t('traffic.labelTool'), getHarnessLabel(record.harness, locale)],
+    [
+      t('traffic.labelTool'),
+      <span className="inline-flex items-center gap-1.5 text-fg-muted">
+        <HarnessIcon kind={record.harness} size={13} />
+        <span>{getHarnessLabel(record.harness, locale)}</span>
+      </span>,
+    ],
     ...(record.clientProcess ? [[t('traffic.labelProcess'), record.clientProcess, 'font-mono'] as [string, React.ReactNode, string]] : []),
     [t('traffic.labelUpstream'), blockedLocally ? t('traffic.blockedLocally') : record.upstreamVendor],
     [t('traffic.labelStatus'), record.status || t('common.none'), cx('tabular font-mono', record.status >= 400 || record.status === 0 ? 'text-danger' : 'text-fg-muted')],
@@ -388,6 +415,14 @@ function RecordDetail({ id, vaultTokens, tab, onTabChange }: {
             {record.purposeConfidence && record.purposeConfidence > 0 ? ` · ${Math.round(record.purposeConfidence * 100)}%` : ''}
           </Badge>
           <Badge>{getModeLabel(record.appliedMode, locale)}</Badge>
+          {uploadedFileTotal > 0 && (
+            <button type="button" onClick={() => onTabChange('files')} className="cursor-pointer">
+              <Badge tone={uploadedFiles.some((f) => f.risk === 'sensitive') ? 'danger' : 'warn'} className="tabular">
+                <FileArchive aria-hidden="true" size={11} />
+                {t('traffic.filesViewLink', { count: uploadedFileTotal })}
+              </Badge>
+            </button>
+          )}
           {record.simulated && <Badge tone="info">{t('overview.simulatedTag')}</Badge>}
           <span className="tabular ml-auto font-mono text-2xs text-fg-subtle">{record.timestamp}</span>
         </div>
@@ -419,7 +454,7 @@ function RecordDetail({ id, vaultTokens, tab, onTabChange }: {
           { value: 'request', label: t('traffic.tabRequest') },
           { value: 'response', label: t('traffic.tabResponse') },
           { value: 'findings', label: t('traffic.tabFindings'), count: findingsTotal },
-          ...(uploadedFileTotal > 0 ? [{ value: 'files' as const, label: t('traffic.tabFiles'), count: uploadedFileTotal }] : []),
+          ...(showFilesTab ? [{ value: 'files' as const, label: t('traffic.tabFiles'), count: uploadedFileTotal }] : []),
           { value: 'meta', label: t('traffic.tabMeta') },
         ]}
       />
@@ -477,6 +512,11 @@ function FindingsTable({ record, onLocate }: { record: TrafficAuditRecord; onLoc
         <tbody className="divide-y divide-line">
           {sorted.map((f, i) => {
             const locatable = isLocatableToken(f.replacementToken);
+            const displayReplacement = f.replacementToken === '未脱敏（仅审计）'
+              ? t('traffic.replacementAuditOnly')
+              : f.replacementToken === '已拦截（未出境）'
+                ? t('traffic.replacementBlocked')
+                : f.replacementToken;
             return (
               <tr key={i} className={cx(locatable && 'cursor-pointer transition-colors hover:bg-surface-2')} onClick={locatable ? () => onLocate(f.replacementToken) : undefined}>
                 <td className="px-4 py-2"><Badge tone={severityTone(f.severity)}>{getSeverityLabel(f.severity, locale)}</Badge></td>
@@ -484,7 +524,7 @@ function FindingsTable({ record, onLocate }: { record: TrafficAuditRecord; onLoc
                 <td className="px-2 py-2 font-mono text-danger">{f.originalPreview}</td>
                 <td className="max-w-[280px] px-2 py-2">
                   <div className="flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
-                    <span className="min-w-0 truncate font-mono text-info" title={f.replacementToken}>{f.replacementToken}</span>
+                    <span className="min-w-0 truncate font-mono text-info" title={displayReplacement}>{displayReplacement}</span>
                     {locatable && (
                       <>
                         <CopyButton compact text={f.replacementToken} label={t('traffic.copyReplacement')} />
@@ -523,7 +563,7 @@ function UploadedFilesTable({ files, total }: { files: UploadedFileEntry[]; tota
         </div>
       )}
       <div className="min-h-0 flex-1 overflow-auto">
-        <table className="w-full text-left text-xs">
+        <table className="w-full table-fixed text-left text-xs">
           <thead className="sticky top-0 bg-surface-2">
             <tr className="border-b border-line text-2xs text-fg-subtle">
               <th scope="col" className="w-24 px-4 py-2 font-medium">{t('traffic.filesColRisk')}</th>
@@ -566,7 +606,13 @@ function MetaList({ record }: { record: TrafficAuditRecord }) {
   const rows: Array<[string, React.ReactNode]> = [
     [t('traffic.metaId'), <code className="font-mono">{record.id}</code>],
     [t('traffic.metaTime'), record.timestamp],
-    [t('traffic.metaTool'), getHarnessLabel(record.harness, locale)],
+    [
+      t('traffic.metaTool'),
+      <span className="inline-flex items-center gap-1.5">
+        <HarnessIcon kind={record.harness} size={13} />
+        <span>{getHarnessLabel(record.harness, locale)}</span>
+      </span>,
+    ],
     ...(record.clientProcess ? [[t('traffic.metaClientProcess'), <code className="font-mono">{record.clientProcess}</code>] as [string, React.ReactNode]] : []),
     [
       t('traffic.metaPurpose'),

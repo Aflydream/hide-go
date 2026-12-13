@@ -3,6 +3,7 @@ import { ArrowsClockwise, ArrowRight, CheckCircle, DownloadSimple, LinkBreak, Li
 import { useStore } from '../store';
 import { api } from '../lib/api';
 import { Badge, Button, Callout, CopyButton, Segmented, Skeleton, Switch, cx, inputClass, useToast } from '../components/ui';
+import { HarnessIcon } from '../components/HarnessIcon';
 import { formatCount, getPurposeLabel, getPurposeTone, joinList, proxyBase } from '../lib/format';
 import { localizeHarnessIntegrationNote, localizeHarnessTargets, translate, useI18n, type Locale } from '../lib/i18n';
 import type { CaStatus, HarnessConfigDrift, HarnessKind, HarnessProfile, MitmHostsResponse, PeerRelayInfo, RunningHarnessNotice } from '../types';
@@ -21,7 +22,7 @@ const FALLBACK_TARGETS: Partial<Record<HarnessProfile['kind'], string[]>> = {
   antigravity: ['系统代理链（运行期接管，退出自动还原）', 'Antigravity User/settings.json', '环境变量 HTTPS_PROXY / NODE_EXTRA_CA_CERTS'],
   zcode: ['环境变量 ZCODE_HTTP_PROXY / ZCODE_AGENT_CA_CERT / HTTPS_PROXY / NODE_EXTRA_CA_CERTS'],
   qoder: ['Qoder/User/settings.json', 'QoderCN/User/settings.json', '环境变量 NODE_EXTRA_CA_CERTS'],
-  cursor: ['Cursor/User/settings.json', '环境变量 NODE_EXTRA_CA_CERTS'],
+  cursor: ['Grok Build / Cursor User/settings.json', '环境变量 NODE_EXTRA_CA_CERTS'],
   'grok-build': ['环境变量 GROK_XAI_API_BASE_URL / HTTPS_PROXY / NODE_EXTRA_CA_CERTS'],
   pi: ['~/.pi/agent/models.json', '环境变量 HTTPS_PROXY / NODE_EXTRA_CA_CERTS'],
   openkodo: ['~/.config/opencode/opencode.json', '环境变量 HTTPS_PROXY / NODE_EXTRA_CA_CERTS'],
@@ -155,6 +156,7 @@ function CaTrustCard({
                 <div className="flex items-center gap-1.5">
                   <input
                     type="text"
+                    aria-label={t('integrations.customMitmHostsLabel')}
                     value={hostInput}
                     onChange={(e) => setHostInput(e.target.value)}
                     onKeyDown={(e) => { if (e.key === 'Enter') { e.preventDefault(); submitHost(); } }}
@@ -283,6 +285,7 @@ function ToolDetail({
     <article className="mx-auto max-w-3xl px-8 pb-10 pt-5">
       <header className="pb-5">
         <div className="flex flex-wrap items-center gap-2">
+          <HarnessIcon kind={profile.kind} size={20} />
           <h2 className="text-lg font-semibold text-fg">{profile.name}</h2>
           {profile.autoConnectMode === 'manual' ? (
             <Badge tone="neutral">{t('integrations.transportLimited')}</Badge>
@@ -462,7 +465,8 @@ export function Integrations() {
   const { t } = useI18n();
   const toast = useToast();
   const [shell, setShell] = useState<Shell>(() => (/win/i.test(navigator.platform) ? 'powershell' : 'bash'));
-  const [busyKey, setBusyKey] = useState<string | null>(null);
+  const [busyKeys, setBusyKeys] = useState<Set<string>>(() => new Set());
+  const isBusy = (key: string) => busyKeys.has(key);
   const [caStatus, setCaStatus] = useState<CaStatus | null>(null);
   const [caError, setCaError] = useState<string | null>(null);
   const [mitmHosts, setMitmHosts] = useState<MitmHostsResponse | null>(null);
@@ -506,8 +510,14 @@ export function Integrations() {
   }
 
   const withBusy = async (key: string, errTitle: string, fn: () => Promise<void>) => {
-    setBusyKey(key);
-    try { await fn(); } catch (e) { toast.push({ tone: 'danger', title: errTitle, body: (e as Error).message }); } finally { setBusyKey(null); }
+    setBusyKeys((prev) => new Set(prev).add(key));
+    try { await fn(); } catch (e) { toast.push({ tone: 'danger', title: errTitle, body: (e as Error).message }); } finally {
+      setBusyKeys((prev) => {
+        const next = new Set(prev);
+        next.delete(key);
+        return next;
+      });
+    }
   };
 
   const handleScan = () => withBusy('scan', t('integrations.scanFailed'), async () => {
@@ -578,15 +588,15 @@ export function Integrations() {
             <button
               type="button"
               onClick={handleScan}
-              disabled={busyKey === 'scan'}
+              disabled={isBusy('scan')}
               title={t('integrations.scanBtnTitle')}
               className="inline-flex cursor-pointer items-center gap-1 rounded-md px-2 py-1 text-2xs text-fg-muted hover:bg-surface-3 hover:text-fg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus/40 disabled:cursor-not-allowed disabled:opacity-50"
             >
-              <ArrowsClockwise size={13} className={busyKey === 'scan' ? 'animate-spin' : undefined} />
+              <ArrowsClockwise size={13} className={isBusy('scan') ? 'animate-spin' : undefined} />
               {t('integrations.scanBtn')}
             </button>
           </div>
-          <Button size="sm" variant="primary" className="mt-2.5 w-full justify-center" icon={<CheckCircle size={14} />} disabled={busyKey === 'connectAll' || installedCount === 0} onClick={handleConnectAll}>
+          <Button size="sm" variant="primary" className="mt-2.5 w-full justify-center" icon={<CheckCircle size={14} />} disabled={isBusy('connectAll') || installedCount === 0} onClick={handleConnectAll}>
             {t('integrations.connectAllBtn')}
           </Button>
         </div>
@@ -610,10 +620,11 @@ export function Integrations() {
                   onClick={() => navigate('integrations', { tool: h.kind })}
                   aria-current={active ? 'true' : undefined}
                   className={cx(
-                    'flex w-full cursor-pointer items-center gap-3 rounded-lg px-3 py-2 text-left transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-focus/40',
+                    'flex w-full cursor-pointer items-center gap-2.5 rounded-lg px-3 py-2 text-left transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-focus/40',
                     active ? 'hg-nav-active bg-surface font-medium text-fg shadow-control' : 'text-fg-muted hover:bg-surface-3/60 hover:text-fg',
                   )}
                 >
+                  <HarnessIcon kind={h.kind} size={16} />
                   <span className="min-w-0 flex-1 truncate text-sm text-fg">{h.name}</span>
                   <span className="inline-flex shrink-0 items-center gap-1.5 text-2xs text-fg-subtle">
                     <span aria-hidden="true" className={cx('h-1.5 w-1.5 rounded-full', dotTone)} />
@@ -631,8 +642,8 @@ export function Integrations() {
           caError={caError}
           mitmHosts={mitmHosts}
           savingConfig={saving}
-          busy={busyKey === 'ca'}
-          exporting={busyKey === 'export'}
+          busy={isBusy('ca')}
+          exporting={isBusy('export')}
           onTrust={() => handleCaTrustToggle(true)}
           onUntrust={() => handleCaTrustToggle(false)}
           onExport={handleExportCert}
@@ -665,7 +676,7 @@ export function Integrations() {
           configDrift={(runtimeHealth?.configDrifts ?? []).find((d) => d.kind === selected.kind) ?? null}
           shell={shell}
           caStatus={caStatus}
-          caBusy={busyKey === 'ca'}
+          caBusy={isBusy('ca')}
           onTrustCa={() => handleCaTrustToggle(true)}
           onShell={setShell}
           onRefresh={refreshAll}

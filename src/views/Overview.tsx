@@ -2,6 +2,7 @@ import { useMemo, type ReactNode } from 'react';
 import { ArrowRight, ArrowsLeftRight, Check, Minus, Plugs } from '@phosphor-icons/react';
 import { useStore } from '../store';
 import { Badge, Button, CopyButton, EmptyState, Panel, Skeleton, cx } from '../components/ui';
+import { HarnessIcon } from '../components/HarnessIcon';
 import {
   HARNESS_ORDER, describeAction, formatCount, formatLatency, getCoverThemeLabel,
   getHarnessLabel, getModeLabel, getPolicyLabel, getPurposeLabel, proxyBase,
@@ -80,7 +81,7 @@ export function Overview() {
 
   const protections: Array<[boolean, string, ReactNode]> = config ? [
     [protecting && config.protectSecretsAndKeys, t('overview.scopeSecrets'), t('overview.scopeSecretsDetail')],
-    [protecting && config.protectProjectPaths, t('overview.scopePaths'), t('overview.scopePathsDetail')],
+    [protecting && (config.protectProjectPaths || config.protectPersonalInfo !== false), t('overview.scopePaths'), t('overview.scopePathsDetail')],
     [protecting && config.protectInternalNetwork, t('overview.scopeNetwork'), t('overview.scopeNetworkDetail')],
     [telemetryBlocked, t('overview.scopeTelemetry'), t('overview.scopeTelemetryDetail')],
     [protecting, t('overview.scopeToolSecrets'), getPolicyLabel(config.toolCallSecretPolicy, locale)],
@@ -130,8 +131,11 @@ export function Overview() {
                     <tr key={r.id} className="cursor-pointer transition-colors hover:bg-surface-2" onClick={() => navigate('traffic', { id: r.id })}>
                       <td className="tabular px-4 py-2 font-mono text-fg-muted">{r.timestamp.slice(0, 8)}</td>
                       <td className="truncate px-2 py-2 text-fg">
-                        {getHarnessLabel(r.harness, locale)}
-                        {r.simulated && <span className="ml-1.5 text-2xs text-info">{t('overview.simulatedTag')}</span>}
+                        <span className="inline-flex max-w-full items-center gap-1.5 align-middle">
+                          <HarnessIcon kind={r.harness} size={14} />
+                          <span className="truncate">{getHarnessLabel(r.harness, locale)}</span>
+                          {r.simulated && <span className="shrink-0 text-2xs text-info">{t('overview.simulatedTag')}</span>}
+                        </span>
                       </td>
                       <td className="truncate px-2 py-2 font-mono text-fg-muted">
                         <button type="button" className="max-w-full truncate text-left hover:text-fg" onClick={(e) => { e.stopPropagation(); navigate('traffic', { id: r.id }); }}>
@@ -185,8 +189,9 @@ export function Overview() {
                     className="block w-full cursor-pointer rounded-lg border border-line/80 bg-surface-2/50 px-3.5 py-3 text-left transition-all hover:border-line-strong hover:bg-surface-2"
                   >
                     <div className="flex items-center gap-2">
-                      <span aria-hidden="true" className={cx('h-1.5 w-1.5 rounded-full', hasRisk ? 'bg-warn' : count ? 'bg-ok' : 'bg-line-strong')} />
-                      <span className="truncate text-xs font-medium text-fg">{getHarnessLabel(kind, locale)}</span>
+                      <HarnessIcon kind={kind} size={15} />
+                      <span className="min-w-0 flex-1 truncate text-xs font-medium text-fg">{getHarnessLabel(kind, locale)}</span>
+                      <span aria-hidden="true" className={cx('h-1.5 w-1.5 shrink-0 rounded-full', hasRisk ? 'bg-warn' : count ? 'bg-ok' : 'bg-line-strong')} />
                     </div>
                     <p className="tabular mt-1.5 font-mono text-lg font-semibold text-fg">{count}</p>
                     <p className="mt-0.5 truncate text-2xs text-fg-subtle">
