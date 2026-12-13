@@ -97,12 +97,17 @@ fn write_atomic_secure(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
     let tmp_path = parent.join(format!(".{file_name}.hidego.tmp.{}.{seq}", std::process::id()));
     let write_res = (|| -> Result<(), String> {
+        #[cfg(unix)]
+        let existing_mode = std::fs::metadata(path).ok().map(|m| {
+            use std::os::unix::fs::PermissionsExt;
+            m.permissions().mode()
+        });
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
+            opts.mode(existing_mode.unwrap_or(0o600));
         }
         let mut f = opts
             .open(&tmp_path)
@@ -115,7 +120,10 @@ fn write_atomic_secure(path: &Path, bytes: &[u8]) -> Result<(), String> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600));
+            let _ = std::fs::set_permissions(
+                &tmp_path,
+                std::fs::Permissions::from_mode(existing_mode.unwrap_or(0o600)),
+            );
         }
         std::fs::rename(&tmp_path, path).map_err(|e| format!("原子替换 {} 失败: {e}", path.display()))
     })();
@@ -242,6 +250,8 @@ struct HarnessBackup {
     added_loopback_targets: Vec<String>,
     #[serde(default)]
     enabled_system_proxy_chain: bool,
+    #[serde(default)]
+    active_port: Option<u16>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -343,13 +353,20 @@ const SPECS: &[HarnessSpec] = &[
         binaries: &["cursor"],
         home_paths: &[
             ".cursor",
+            ".config/Grok Build/User/settings.json",
             ".config/Cursor/User/settings.json",
+            "Library/Application Support/Grok Build/User/settings.json",
             "Library/Application Support/Cursor/User/settings.json",
         ],
-        appdata_paths: &["Cursor/User/settings.json"],
-        local_appdata_paths: &["Programs/cursor/Cursor.exe", "Programs/Cursor"],
-        mac_apps: &["/Applications/Cursor.app"],
-        registry_keywords: &["cursor"],
+        appdata_paths: &["Grok Build/User/settings.json", "Cursor/User/settings.json"],
+        local_appdata_paths: &[
+            "Programs/Grok Build/Grok Build.exe",
+            "Programs/Grok Build",
+            "Programs/cursor/Cursor.exe",
+            "Programs/Cursor",
+        ],
+        mac_apps: &["/Applications/Grok Build.app", "/Applications/Cursor.app"],
+        registry_keywords: &["cursor", "grok build"],
         requires_ca_trust: true,
     },
     HarnessSpec {
@@ -446,7 +463,9 @@ pub fn parse_harness_slug(slug: &str) -> Option<HarnessKind> {
         "zcode" => Some(HarnessKind::Zcode),
         "qoder" => Some(HarnessKind::Qoder),
         "cursor" => Some(HarnessKind::Cursor),
-        "grok-build" | "grok_build" | "grokbuild" => Some(HarnessKind::GrokBuild),
+        "grok-build" | "grok_build" | "grokbuild" | "grok-build-cli" | "grok_build_cli" | "grokbuildcli" => {
+            Some(HarnessKind::GrokBuild)
+        }
         "pi" | "pi-coding-agent" | "pi-agent" => Some(HarnessKind::Pi),
         "openkodo" | "open-kodo" | "open_kodo" => Some(HarnessKind::OpenKodo),
         _ => None,
@@ -604,20 +623,29 @@ fn managed_env_cmd_path(home: &Path) -> PathBuf {
 
 fn strip_marker_block(existing: &str, start: &str, end: &str) -> String {
     let mut kept = Vec::new();
+    let mut pending = Vec::new();
     let mut skipping = false;
     for line in existing.lines() {
         let t = line.trim();
-        if t == start {
+        if !skipping && t == start {
             skipping = true;
+            pending.clear();
+            pending.push(line);
             continue;
         }
         if skipping {
             if t == end {
                 skipping = false;
+                pending.clear();
+            } else {
+                pending.push(line);
             }
             continue;
         }
         kept.push(line);
+    }
+    if skipping {
+        kept.extend(pending);
     }
     let mut out = kept.join("\n");
     if !out.is_empty() && !out.ends_with('\n') {
@@ -626,18 +654,70 @@ fn strip_marker_block(existing: &str, start: &str, end: &str) -> String {
     out
 }
 
+#[cfg(windows)]
+fn windows_documents_dir() -> Option<PathBuf> {
+    use core::ffi::c_void;
+    #[repr(C)]
+    struct Guid(u32, u16, u16, [u8; 8]);
+    // FOLDERID_Documents {FDD39AD0-238F-46AF-ADB4-6C85480369C7}
+    const FOLDERID_DOCUMENTS: Guid = Guid(
+        0xFDD3_9AD0,
+        0x238F,
+        0x46AF,
+        [0xAD, 0xB4, 0x6C, 0x85, 0x48, 0x03, 0x69, 0xC7],
+    );
+    #[link(name = "shell32")]
+    extern "system" {
+        fn SHGetKnownFolderPath(rfid: *const Guid, flags: u32, token: *mut c_void, path: *mut *mut u16) -> i32;
+    }
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoTaskMemFree(pv: *mut c_void);
+    }
+    let mut ptr: *mut u16 = std::ptr::null_mut();
+    let hr = unsafe { SHGetKnownFolderPath(&FOLDERID_DOCUMENTS, 0, std::ptr::null_mut(), &mut ptr) };
+    if hr != 0 || ptr.is_null() {
+        return None;
+    }
+    let mut len = 0usize;
+    while unsafe { *ptr.add(len) } != 0 {
+        len += 1;
+    }
+    let s = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(ptr, len) });
+    unsafe { CoTaskMemFree(ptr as *mut c_void) };
+    (!s.trim().is_empty()).then(|| PathBuf::from(s))
+}
+
 #[cfg(any(windows, test))]
 fn candidate_powershell_profiles(home: &Path) -> Vec<PathBuf> {
-    let docs = home.join("Documents");
-    let mut out: Vec<PathBuf> = [docs.join("PowerShell"), docs.join("WindowsPowerShell")]
-        .into_iter()
-        .filter_map(|dir| {
+    let mut doc_roots = Vec::new();
+    #[cfg(windows)]
+    if let Some(known) = windows_documents_dir() {
+        if known.starts_with(home) || std::env::var_os("USERPROFILE").is_some_and(|up| home == Path::new(&up)) {
+            doc_roots.push(known);
+        }
+    }
+    let default_docs = home.join("Documents");
+    if !doc_roots.iter().any(|d| d == &default_docs) {
+        doc_roots.push(default_docs.clone());
+    }
+    let mut out = Vec::new();
+    for docs in &doc_roots {
+        for sub in ["PowerShell", "WindowsPowerShell"] {
+            let dir = docs.join(sub);
             let prof = dir.join("Microsoft.PowerShell_profile.ps1");
-            (dir.exists() || prof.exists()).then_some(prof)
-        })
-        .collect();
+            if (dir.exists() || prof.exists()) && !out.contains(&prof) {
+                out.push(prof);
+            }
+        }
+    }
     if out.is_empty() {
-        out.push(docs.join("WindowsPowerShell").join("Microsoft.PowerShell_profile.ps1"));
+        let primary_docs = doc_roots.first().unwrap_or(&default_docs);
+        out.push(
+            primary_docs
+                .join("WindowsPowerShell")
+                .join("Microsoft.PowerShell_profile.ps1"),
+        );
     }
     out
 }
@@ -817,18 +897,26 @@ fn query_windows_uninstall_entries() -> Vec<UninstallEntry> {
 }
 
 #[cfg(any(not(windows), test))]
-fn candidate_shell_rcs(home: &Path) -> Vec<PathBuf> {
+fn is_symlink_file(p: &Path) -> bool {
+    std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink())
+}
+
+#[cfg(any(not(windows), test))]
+fn candidate_shell_rcs(home: &Path, for_write: bool) -> Vec<PathBuf> {
     let mut files: Vec<PathBuf> = [".zshrc", ".bashrc", ".bash_profile", ".profile"]
         .iter()
         .map(|f| home.join(f))
-        .filter(|p| p.exists())
+        .filter(|p| p.exists() && !is_symlink_file(p))
         .collect();
-    if files.is_empty() {
-        files.push(home.join(if cfg!(target_os = "macos") {
+    if files.is_empty() && for_write {
+        let default_rc = home.join(if cfg!(target_os = "macos") {
             ".zshrc"
         } else {
             ".profile"
-        }));
+        });
+        if !is_symlink_file(&default_rc) {
+            files.push(default_rc);
+        }
     }
     files
 }
@@ -855,7 +943,7 @@ fn read_shell_rc_var(home: &Path, name: &str) -> Option<String> {
         format!("# <<< hide-go {name} <<<"),
         format!("export {name}="),
     );
-    for path in candidate_shell_rcs(home) {
+    for path in candidate_shell_rcs(home, false) {
         let Ok(content) = std::fs::read_to_string(&path) else {
             continue;
         };
@@ -879,7 +967,14 @@ fn read_shell_rc_var(home: &Path, name: &str) -> Option<String> {
 fn write_shell_rc_var(home: &Path, name: &str, value: Option<&str>) -> Result<(), String> {
     validate_env_assignment(name, value)?;
     let (start, end) = (format!("# >>> hide-go {name} >>>"), format!("# <<< hide-go {name} <<<"));
-    for path in candidate_shell_rcs(home) {
+    let targets = candidate_shell_rcs(home, value.is_some());
+    if value.is_some() && targets.is_empty() {
+        return Err("所有候选 Shell 配置文件均为符号链接，已跳过写入以保护外部 dotfiles 管理".to_string());
+    }
+    for path in targets {
+        if value.is_none() && !path.exists() {
+            continue;
+        }
         let existing = std::fs::read_to_string(&path).unwrap_or_default();
         let mut next = strip_marker_block(&existing, &start, &end);
         if let Some(v) = value {
@@ -891,6 +986,9 @@ fn write_shell_rc_var(home: &Path, name: &str, value: Option<&str>) -> Result<()
             } else {
                 next.push_str(&format!("{start}\nexport {name}='{escaped}'\n{end}\n"));
             }
+        }
+        if next == existing && path.exists() {
+            continue;
         }
         write_atomic_secure(&path, next.as_bytes())?;
     }
@@ -1567,7 +1665,12 @@ fn qoder_settings_candidates(host: &dyn HostAdapter) -> Vec<PathBuf> {
 }
 
 fn cursor_settings_path(host: &dyn HostAdapter) -> Option<PathBuf> {
-    appdata_vscode_candidates(host, &["Cursor"]).into_iter().next()
+    let candidates = appdata_vscode_candidates(host, &["Grok Build", "Cursor"]);
+    candidates
+        .iter()
+        .find(|p| p.is_file() || p.parent().is_some_and(|dir| dir.is_dir()))
+        .cloned()
+        .or_else(|| candidates.into_iter().last())
 }
 
 fn antigravity_gateway_candidates(host: &dyn HostAdapter) -> Vec<PathBuf> {
@@ -2081,11 +2184,8 @@ fn acquire_shared_env_vars(
     let mut leases = load_shared_leases(&bdir);
     let (mut applied, mut added) = (Vec::new(), Vec::new());
     for &(name, val) in vars {
-        let had_others = leases
-            .vars
-            .get(name)
-            .is_some_and(|e| e.owners.iter().any(|o| o != slug));
-        let prev_before = if had_others {
+        let has_existing_lease = leases.vars.get(name).is_some_and(|e| !e.owners.is_empty());
+        let prev_before = if has_existing_lease {
             leases.vars.get(name).and_then(|e| e.prev_value.clone())
         } else {
             host.user_env_get(name)
@@ -2097,10 +2197,9 @@ fn acquire_shared_env_vars(
                 prev_value: prev_before.clone(),
                 owners: BTreeSet::new(),
             });
-        if !had_others {
+        if !has_existing_lease {
             entry.prev_value = prev_before.clone();
         }
-        let was_owner = entry.owners.contains(slug);
         let eff = if name == "NO_PROXY" {
             merge_no_proxy(entry.prev_value.as_deref())
         } else {
@@ -2111,7 +2210,7 @@ fn acquire_shared_env_vars(
             return Err(err);
         }
         entry.owners.insert(slug.to_string());
-        applied.push((name.to_string(), !had_others && !was_owner, prev_before));
+        applied.push((name.to_string(), !has_existing_lease, prev_before));
         if !backup.shared_env_vars.iter().any(|v| v == name) {
             backup.shared_env_vars.push(name.to_string());
             added.push(name.to_string());
@@ -2129,6 +2228,7 @@ fn release_shared_env_vars(host: &dyn HostAdapter, slug: &str, vars: &[String]) 
         return Ok(());
     };
     let mut leases = load_shared_leases(&bdir);
+    let mut first_err: Option<String> = None;
     for name in vars {
         let Some(entry) = leases.vars.get_mut(name) else {
             continue;
@@ -2136,11 +2236,24 @@ fn release_shared_env_vars(host: &dyn HostAdapter, slug: &str, vars: &[String]) 
         entry.owners.remove(slug);
         if entry.owners.is_empty() {
             let prev = entry.prev_value.clone();
-            leases.vars.remove(name);
-            restore_env_var_opt(host, name, prev.as_deref())?;
+            match restore_env_var_opt(host, name, prev.as_deref()) {
+                Ok(()) => {
+                    leases.vars.remove(name);
+                }
+                Err(err) => {
+                    entry.owners.insert(slug.to_string());
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+            }
         }
     }
-    save_shared_leases(&bdir, &leases)
+    let save_res = save_shared_leases(&bdir, &leases);
+    if let Some(err) = first_err {
+        return Err(err);
+    }
+    save_res
 }
 
 #[derive(Default)]
@@ -2260,9 +2373,8 @@ fn sync_single_config_upstream(
     match clean {
         Some(upstream) => {
             if let Some(target) = extract_loopback_authority(&upstream, proxy_port) {
-                if push_unique_ci(&mut cfg.allowed_loopback_proxy_targets, target.clone()) {
-                    push_unique_ci(&mut backup.added_loopback_targets, target);
-                }
+                push_unique_ci(&mut cfg.allowed_loopback_proxy_targets, target.clone());
+                push_unique_ci(&mut backup.added_loopback_targets, target);
             }
             let prev = cfg.harness_upstreams.insert(slug.to_string(), upstream);
             if !backup.wrote_config_upstream {
@@ -2280,7 +2392,27 @@ fn sync_single_config_upstream(
 
 fn upsert_backup_file_entry(files: &mut Vec<FileBackupEntry>, entry: FileBackupEntry) {
     if let Some(existing) = files.iter_mut().find(|f| Path::new(&f.path) == Path::new(&entry.path)) {
-        *existing = entry;
+        if existing.raw_snapshot_rel.is_none() {
+            existing.raw_snapshot_rel = entry.raw_snapshot_rel;
+        }
+        for (k, v) in entry.prev_keys {
+            match (existing.prev_keys.get_mut(&k), v) {
+                (Some(Some(Value::Array(cur_arr))), Some(Value::Array(new_arr))) => {
+                    for item in new_arr {
+                        if !cur_arr.contains(&item) {
+                            cur_arr.push(item);
+                        }
+                    }
+                }
+                (None, val) => {
+                    existing.prev_keys.insert(k, val);
+                }
+                _ => {}
+            }
+        }
+        for (k, v) in entry.prev_terminal_env_keys {
+            existing.prev_terminal_env_keys.entry(k).or_insert(v);
+        }
     } else {
         files.push(entry);
     }
@@ -2328,14 +2460,9 @@ fn restore_config_upstream(config_path: Option<&Path>, slug: &str, backup: &Harn
             }
         }
     }
-    for target in backup
-        .added_loopback_target
-        .iter()
-        .chain(&backup.added_loopback_targets)
-    {
-        cfg.allowed_loopback_proxy_targets
-            .retain(|e| !e.eq_ignore_ascii_case(target));
-    }
+    let mut backup_copy = backup.clone();
+    let proxy_port = cfg.proxy_port;
+    prune_unused_loopback_targets(&mut cfg, &mut backup_copy, proxy_port);
     if backup.enabled_system_proxy_chain {
         cfg.system_proxy_chain = false;
     }
@@ -2365,13 +2492,11 @@ const fn vscode_terminal_env_key() -> &'static str {
     }
 }
 
-fn restore_absent_file(entry: &FileBackupEntry, backup_dir: Option<&Path>) -> Result<(), String> {
-    let path = Path::new(&entry.path);
-    if path.exists() {
+fn remove_file_if_empty_on_absent(path: &Path, had_file: bool, is_empty: bool) -> Result<(), String> {
+    if !had_file && is_empty && path.exists() {
         ensure_not_symlink(path)?;
         std::fs::remove_file(path).map_err(|e| format!("移除 {} 失败: {e}", path.display()))?;
     }
-    entry.remove_snapshot(backup_dir);
     Ok(())
 }
 
@@ -2394,7 +2519,6 @@ fn try_restore_jsonc_snapshot(
     if let Ok(Value::Object(snap_map)) = parse_jsonc_value(&snap_str) {
         if matches_unmodified(&snap_map) {
             write_atomic_secure(path, &snap_bytes).map_err(|e| format!("恢复 {} 失败: {e}", path.display()))?;
-            let _ = std::fs::remove_file(snap_path);
             return Ok(true);
         }
     }
@@ -2496,7 +2620,7 @@ fn save_json_backup(
 
 fn restore_json_entry(
     entry: &FileBackupEntry,
-    backup_dir: Option<&Path>,
+    _backup_dir: Option<&Path>,
     mut edit: impl FnMut(&mut Value) -> Result<(), String>,
 ) -> Result<(), String> {
     let path = Path::new(&entry.path);
@@ -2505,8 +2629,10 @@ fn restore_json_entry(
     }
     let (_, mut root) = read_jsonc_file(path)?;
     edit(&mut root)?;
+    if !entry.had_file && root.as_object().is_some_and(Map::is_empty) {
+        return remove_file_if_empty_on_absent(path, false, true);
+    }
     write_json_file(path, &root)?;
-    entry.remove_snapshot(backup_dir);
     Ok(())
 }
 
@@ -2526,9 +2652,6 @@ fn filtered_nested_map<'a>(
 }
 
 fn restore_vscode_settings_file(entry: &FileBackupEntry, backup_dir: Option<&Path>) -> Result<(), String> {
-    if !entry.had_file {
-        return restore_absent_file(entry, backup_dir);
-    }
     let path = Path::new(&entry.path);
     if !path.exists() {
         return Ok(());
@@ -2539,16 +2662,18 @@ fn restore_vscode_settings_file(entry: &FileBackupEntry, backup_dir: Option<&Pat
         .ok_or_else(|| format!("{} 根节点不是 JSON 对象", path.display()))?;
     let term_key = vscode_terminal_env_key();
 
-    if try_restore_jsonc_snapshot(path, entry, backup_dir, |snap_map| {
-        let mut managed: BTreeSet<&str> = entry.prev_keys.keys().map(String::as_str).collect();
-        if !entry.prev_terminal_env_keys.is_empty() {
-            managed.insert(term_key);
-        }
-        filtered_map(cur_map, |k| managed.contains(k)) == filtered_map(snap_map, |k| managed.contains(k))
-            && (entry.prev_terminal_env_keys.is_empty()
-                || filtered_nested_map(cur_map, term_key, |k| entry.prev_terminal_env_keys.contains_key(k))
-                    == filtered_nested_map(snap_map, term_key, |k| entry.prev_terminal_env_keys.contains_key(k)))
-    })? {
+    if entry.had_file
+        && try_restore_jsonc_snapshot(path, entry, backup_dir, |snap_map| {
+            let mut managed: BTreeSet<&str> = entry.prev_keys.keys().map(String::as_str).collect();
+            if !entry.prev_terminal_env_keys.is_empty() {
+                managed.insert(term_key);
+            }
+            filtered_map(cur_map, |k| managed.contains(k)) == filtered_map(snap_map, |k| managed.contains(k))
+                && (entry.prev_terminal_env_keys.is_empty()
+                    || filtered_nested_map(cur_map, term_key, |k| entry.prev_terminal_env_keys.contains_key(k))
+                        == filtered_nested_map(snap_map, term_key, |k| entry.prev_terminal_env_keys.contains_key(k)))
+        })?
+    {
         return Ok(());
     }
 
@@ -2561,8 +2686,10 @@ fn restore_vscode_settings_file(entry: &FileBackupEntry, backup_dir: Option<&Pat
             }
         }
     }
+    if !entry.had_file && cur_map.is_empty() {
+        return remove_file_if_empty_on_absent(path, false, true);
+    }
     write_json_file(path, &current_val)?;
-    entry.remove_snapshot(backup_dir);
     Ok(())
 }
 
@@ -2611,6 +2738,7 @@ struct ConnectCtx<'a> {
     route_prefix: String,
     proxy_url: String,
     proxy_port: u16,
+    prev_port: Option<u16>,
     is_fresh_connect: bool,
     ca_cert_path: Option<String>,
     ca_bundle_path: Option<String>,
@@ -2618,14 +2746,61 @@ struct ConnectCtx<'a> {
 }
 
 impl<'a> ConnectCtx<'a> {
+    fn is_own_gateway_url(&self, url: &str, route_prefix: &str) -> bool {
+        if points_to_hidego_gateway(url, route_prefix, self.proxy_port) {
+            return true;
+        }
+        if let Some(p) = self.prev_port {
+            return points_to_hidego_gateway(url, route_prefix, p);
+        }
+        if !self.is_fresh_connect && !route_prefix.is_empty() {
+            let lower = url.trim().to_ascii_lowercase();
+            let rest = lower
+                .strip_prefix("http://127.0.0.1:")
+                .or_else(|| lower.strip_prefix("http://localhost:"));
+            if let Some(after_host) = rest {
+                let digits = after_host.bytes().take_while(u8::is_ascii_digit).count();
+                if digits > 0 {
+                    let path = &after_host[digits..];
+                    let prefix_lower = route_prefix.to_ascii_lowercase();
+                    if let Some(tail) = path.strip_prefix(&prefix_lower) {
+                        return tail.is_empty() || tail.starts_with(['/', '?', '#']);
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    fn retarget_own_port(&self, url: &str) -> Option<String> {
+        let lower = url.trim().to_ascii_lowercase();
+        let after_scheme = lower
+            .strip_prefix("http://127.0.0.1:")
+            .map(|_| "http://127.0.0.1:".len())
+            .or_else(|| {
+                lower
+                    .strip_prefix("http://localhost:")
+                    .map(|_| "http://localhost:".len())
+            })?;
+        let trimmed = url.trim();
+        let rest = &trimmed[after_scheme..];
+        let port_end = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+        if port_end == 0 {
+            return None;
+        }
+        let suffix = &rest[port_end..];
+        Some(format!("{}{suffix}", self.proxy_url))
+    }
+
     fn sync_upstream(&self, backup: &mut HarnessBackup, upstream: Option<String>) -> Result<(), String> {
+        let filtered = upstream.filter(|u| !self.is_own_gateway_url(u, &self.route_prefix));
         sync_single_config_upstream(
             backup,
             self.config_path,
             self.slug,
             &self.route_prefix,
             self.proxy_port,
-            upstream,
+            filtered,
         )
     }
 
@@ -2697,14 +2872,13 @@ impl<'a> ConnectCtx<'a> {
         let mut cfg = HideConfig::load_or_create(path);
         let mut modified = false;
         for (pid, up) in upstreams {
-            if up.is_empty() || points_to_hidego_gateway(&up, route_prefix, self.proxy_port) {
+            if up.is_empty() || self.is_own_gateway_url(&up, route_prefix) {
                 continue;
             }
             let up_key = format!("{scope_prefix}:{pid}");
             if let Some(lb) = extract_loopback_authority(&up, self.proxy_port) {
-                if push_unique_ci(&mut cfg.allowed_loopback_proxy_targets, lb.clone()) {
-                    push_unique_ci(&mut backup.added_loopback_targets, lb);
-                }
+                push_unique_ci(&mut cfg.allowed_loopback_proxy_targets, lb.clone());
+                push_unique_ci(&mut backup.added_loopback_targets, lb);
             }
             let prev = cfg.harness_upstreams.insert(up_key.clone(), up);
             backup.prev_provider_upstreams.entry(up_key).or_insert(prev);
@@ -2799,6 +2973,7 @@ pub fn connect_harness_with_deps(
         route_prefix: format!("/{slug}"),
         proxy_url,
         proxy_port,
+        prev_port: backup.active_port,
         is_fresh_connect,
         ca_cert_path: ca_info.cert_path,
         ca_bundle_path: ca_info.bundle_path,
@@ -2808,6 +2983,7 @@ pub fn connect_harness_with_deps(
     let mut targets_summary = Vec::new();
     let mut extra_warnings = Vec::new();
     let res = connect_kind(&ctx, kind, &mut backup, &mut targets_summary, &mut extra_warnings).and_then(|()| {
+        backup.active_port = Some(proxy_port);
         if let Some(bp) = &backup_path {
             save_backup(bp, &backup)?;
         }
@@ -2898,9 +3074,9 @@ fn connect_claude_code(
     let managed_env_anthropic = ctx.host.user_env_get("ANTHROPIC_BASE_URL");
     let live_already_hidego = prev_anthropic
         .as_deref()
-        .is_some_and(|u| points_to_hidego_gateway(u, &ctx.route_prefix, ctx.proxy_port));
+        .is_some_and(|u| ctx.is_own_gateway_url(u, &ctx.route_prefix));
     let non_hidego = |opt: Option<&str>| {
-        opt.filter(|u| !u.trim().is_empty() && !points_to_hidego_gateway(u, &ctx.route_prefix, ctx.proxy_port))
+        opt.filter(|u| !u.trim().is_empty() && !ctx.is_own_gateway_url(u, &ctx.route_prefix))
             .map(str::to_string)
     };
     let effective_prev = non_hidego(prev_anthropic.as_deref()).or_else(|| non_hidego(managed_env_anthropic.as_deref()));
@@ -2930,7 +3106,7 @@ fn connect_claude_code(
             prev_anthropic.clone().map(Value::String),
         )]);
         if has_proxy_env {
-            prev_keys.insert("NO_PROXY".to_string(), prev_no_proxy);
+            prev_keys.insert("NO_PROXY".to_string(), prev_no_proxy.clone());
         }
         let raw_snapshot_rel = maybe_save_snapshot(ctx.backup_dir, true, ctx.slug, 0, raw_original.as_deref())?;
         backup.files.push(FileBackupEntry {
@@ -2944,23 +3120,30 @@ fn connect_claude_code(
         if effective_prev.is_some() {
             ctx.sync_upstream(backup, effective_prev)?;
         }
-    } else if !live_already_hidego {
-        backup.prev_value = prev_anthropic.clone();
-        if let Some(entry) = backup.files.first_mut() {
-            entry.prev_keys.insert(
-                "ANTHROPIC_BASE_URL".to_string(),
-                prev_anthropic.clone().map(Value::String),
-            );
-            if let (Some(bdir), Some(raw)) = (ctx.backup_dir, &raw_original) {
-                let rel = entry
-                    .raw_snapshot_rel
-                    .clone()
-                    .unwrap_or_else(|| format!("snapshots/{}__0.raw", ctx.slug));
-                write_raw_snapshot(bdir, &rel, raw.as_bytes())?;
-                entry.raw_snapshot_rel = Some(rel);
+    } else {
+        if !live_already_hidego {
+            backup.prev_value = prev_anthropic.clone();
+            if let Some(entry) = backup.files.first_mut() {
+                entry.prev_keys.insert(
+                    "ANTHROPIC_BASE_URL".to_string(),
+                    prev_anthropic.clone().map(Value::String),
+                );
+                if let (Some(bdir), Some(raw)) = (ctx.backup_dir, &raw_original) {
+                    let rel = entry
+                        .raw_snapshot_rel
+                        .clone()
+                        .unwrap_or_else(|| format!("snapshots/{}__0.raw", ctx.slug));
+                    write_raw_snapshot(bdir, &rel, raw.as_bytes())?;
+                    entry.raw_snapshot_rel = Some(rel);
+                }
+            }
+            ctx.sync_upstream(backup, effective_prev)?;
+        }
+        if has_proxy_env {
+            if let Some(entry) = backup.files.first_mut() {
+                entry.prev_keys.entry("NO_PROXY".to_string()).or_insert(prev_no_proxy);
             }
         }
-        ctx.sync_upstream(backup, effective_prev)?;
     }
 
     if managed_env_anthropic.is_some() {
@@ -3009,21 +3192,38 @@ fn connect_codex(ctx: &ConnectCtx<'_>, backup: &mut HarnessBackup, targets: &mut
 
     let live_already_hidego = orig_toml_url
         .as_deref()
-        .is_some_and(|u| points_to_hidego_gateway(u, &ctx.route_prefix, ctx.proxy_port));
+        .is_some_and(|u| ctx.is_own_gateway_url(u, &ctx.route_prefix));
     let orig_env_url = ctx.host.user_env_get("OPENAI_BASE_URL");
     let effective_orig = orig_toml_url
         .as_deref()
-        .filter(|u| !u.trim().is_empty() && !points_to_hidego_gateway(u, &ctx.route_prefix, ctx.proxy_port))
+        .filter(|u| !u.trim().is_empty() && !ctx.is_own_gateway_url(u, &ctx.route_prefix))
         .or_else(|| {
             orig_env_url
                 .as_deref()
-                .filter(|u| !u.trim().is_empty() && !points_to_hidego_gateway(u, &ctx.route_prefix, ctx.proxy_port))
+                .filter(|u| !u.trim().is_empty() && !ctx.is_own_gateway_url(u, &ctx.route_prefix))
         });
 
     let (codex_local_url, upstream_to_save) = match effective_orig {
         Some(orig) => {
             let (base, suffix) = normalize_codex_upstream(orig);
             (format!("{}/codex{suffix}", ctx.proxy_url), Some(base))
+        }
+        None if live_already_hidego => {
+            let preserved = orig_toml_url
+                .as_deref()
+                .and_then(|u| ctx.retarget_own_port(u))
+                .or_else(|| {
+                    backup
+                        .files
+                        .first()
+                        .and_then(|f| f.prev_str("toml_prev_url"))
+                        .map(|orig| {
+                            let (_, suffix) = normalize_codex_upstream(orig);
+                            format!("{}/codex{suffix}", ctx.proxy_url)
+                        })
+                })
+                .unwrap_or_else(|| format!("{}/codex/v1", ctx.proxy_url));
+            (preserved, None)
         }
         None => (format!("{}/codex/v1", ctx.proxy_url), None),
     };
@@ -3056,19 +3256,31 @@ fn connect_codex(ctx: &ConnectCtx<'_>, backup: &mut HarnessBackup, targets: &mut
         } else {
             backup.files.first().map_or(had_toml, |f| f.had_file)
         };
-        upsert_backup_file_entry(
-            &mut backup.files,
-            FileBackupEntry {
+        if let Some(existing) = backup
+            .files
+            .iter_mut()
+            .find(|f| Path::new(&f.path) == toml_path.as_path())
+        {
+            existing.had_file = had_original;
+            existing.raw_snapshot_rel = snap_rel;
+            existing.prev_keys = prev_keys;
+        } else {
+            backup.files.push(FileBackupEntry {
                 path: toml_path.to_string_lossy().into_owned(),
                 had_file: had_original,
                 raw_snapshot_rel: snap_rel,
                 prev_keys,
                 ..Default::default()
-            },
-        );
+            });
+        }
         if !ctx.is_fresh_connect || upstream_to_save.is_some() {
             ctx.sync_upstream(backup, upstream_to_save)?;
         }
+    } else if let Some(entry) = backup.files.first_mut() {
+        entry.prev_keys.insert(
+            "toml_written_url".to_string(),
+            Some(Value::String(codex_local_url.clone())),
+        );
     }
 
     let updated_toml = match provider.as_deref() {
@@ -3076,7 +3288,7 @@ fn connect_codex(ctx: &ConnectCtx<'_>, backup: &mut HarnessBackup, targets: &mut
             let mut next = set_toml_string_key(&raw_toml, &["model_providers", p], "base_url", &codex_local_url);
             if read_toml_string_key(&next, &[], "openai_base_url")
                 .as_deref()
-                .is_some_and(|u| points_to_hidego_gateway(u, &ctx.route_prefix, ctx.proxy_port))
+                .is_some_and(|u| ctx.is_own_gateway_url(u, &ctx.route_prefix))
             {
                 next = remove_toml_key(&next, &[], "openai_base_url");
             }
@@ -3201,7 +3413,8 @@ fn connect_qoder(ctx: &ConnectCtx<'_>, backup: &mut HarnessBackup, targets: &mut
 }
 
 fn connect_cursor(ctx: &ConnectCtx<'_>, backup: &mut HarnessBackup, targets: &mut Vec<String>) -> Result<(), String> {
-    let settings_path = cursor_settings_path(ctx.host).ok_or_else(|| "无法定位 Cursor 配置目录".to_string())?;
+    let settings_path =
+        cursor_settings_path(ctx.host).ok_or_else(|| "无法定位 Grok Build / Cursor 配置目录".to_string())?;
     let updates = [
         ("http.proxy", Value::String(ctx.proxy_url.clone())),
         ("http.proxySupport", Value::String("override".to_string())),
@@ -3212,14 +3425,17 @@ fn connect_cursor(ctx: &ConnectCtx<'_>, backup: &mut HarnessBackup, targets: &mu
         .host
         .user_env_get("CURSOR_LOCAL_AGENT_BASE_URL")
         .or_else(|| ctx.host.process_env("CURSOR_LOCAL_AGENT_BASE_URL"))
-        .filter(|u| !u.trim().is_empty() && !points_to_hidego_gateway(u, &ctx.route_prefix, ctx.proxy_port))
+        .filter(|u| !u.trim().is_empty())
     {
-        let (upstream_base, local_url) = normalize_provider_upstream(&orig_local_agent, "/cursor", &ctx.proxy_url);
-        ctx.sync_upstream(backup, Some(upstream_base))?;
-        backup
-            .prev_env_vars
-            .insert("CURSOR_LOCAL_AGENT_BASE_URL".to_string(), Some(orig_local_agent));
-        ctx.host.user_env_set("CURSOR_LOCAL_AGENT_BASE_URL", &local_url)?;
+        if ctx.is_own_gateway_url(&orig_local_agent, &ctx.route_prefix) {
+            if let Some(retargeted) = ctx.retarget_own_port(&orig_local_agent) {
+                set_harness_env_var(ctx.host, backup, "CURSOR_LOCAL_AGENT_BASE_URL", &retargeted)?;
+            }
+        } else {
+            let (upstream_base, local_url) = normalize_provider_upstream(&orig_local_agent, "/cursor", &ctx.proxy_url);
+            ctx.sync_upstream(backup, Some(upstream_base))?;
+            set_harness_env_var(ctx.host, backup, "CURSOR_LOCAL_AGENT_BASE_URL", &local_url)?;
+        }
     }
     ctx.apply_shared_leases(backup)?;
     targets.push("Managed Env (HTTPS_PROXY, NODE_EXTRA_CA_CERTS)".to_string());
@@ -3278,9 +3494,7 @@ fn connect_pi(ctx: &ConnectCtx<'_>, backup: &mut HarnessBackup, targets: &mut Ve
     let mut prev_keys = HashMap::from([("had_providers".to_string(), Some(Value::Bool(had_providers)))]);
     let mut prev_urls = Vec::with_capacity(PI_MANAGED_PROVIDERS.len());
     let mut custom_routes = Vec::new();
-    let is_pi_hidego = |u: &str| {
-        points_to_hidego_gateway(u, "/pi", ctx.proxy_port) || points_to_hidego_gateway(u, "/codex", ctx.proxy_port)
-    };
+    let is_pi_hidego = |u: &str| ctx.is_own_gateway_url(u, "/pi") || ctx.is_own_gateway_url(u, "/codex");
 
     for &(pk, _) in PI_MANAGED_PROVIDERS {
         let p_obj = root_map
@@ -3401,6 +3615,22 @@ fn connect_pi(ctx: &ConnectCtx<'_>, backup: &mut HarnessBackup, targets: &mut Ve
             p_map.insert("baseUrl".to_string(), Value::String(local_url.clone()));
         }
     }
+    if !ctx.is_fresh_connect {
+        for (pk, entry) in providers_map.iter_mut() {
+            if PI_MANAGED_PROVIDERS.iter().any(|(b, _)| b.eq_ignore_ascii_case(pk)) {
+                continue;
+            }
+            if let Some(p_map) = entry.as_object_mut() {
+                if let Some(cur_u) = p_map.get("baseUrl").and_then(Value::as_str).map(str::to_string) {
+                    if is_pi_hidego(&cur_u) && !points_to_hidego_gateway(&cur_u, "/pi", ctx.proxy_port) {
+                        if let Some(retargeted) = ctx.retarget_own_port(&cur_u) {
+                            p_map.insert("baseUrl".to_string(), Value::String(retargeted));
+                        }
+                    }
+                }
+            }
+        }
+    }
     write_json_file(&models_path, &root)?;
     targets.push(models_path.to_string_lossy().into_owned());
     ctx.apply_shared_leases(backup)?;
@@ -3412,7 +3642,7 @@ fn connect_openkodo(ctx: &ConnectCtx<'_>, backup: &mut HarnessBackup, targets: &
     if let Some(opencode_path) = openkodo_opencode_config_path(ctx.host).filter(|p| p.is_file()) {
         if let Some((entry, upstream_base)) = apply_openkodo_opencode_file(ctx, &opencode_path, backup.files.len())? {
             upsert_backup_file_entry(&mut backup.files, entry);
-            if upstream_base.is_some() {
+            if !ctx.is_fresh_connect || upstream_base.is_some() {
                 ctx.sync_upstream(backup, upstream_base)?;
             }
             targets.push(opencode_path.to_string_lossy().into_owned());
@@ -3486,6 +3716,7 @@ fn apply_provider_map_file(
         return Ok(None);
     };
     let (mut prev_keys, mut changed_names, mut upstreams) = (HashMap::new(), Vec::new(), Vec::new());
+    let mut retargeted = false;
     for (pid, pval) in provs.iter_mut() {
         if !is_valid_provider_slug(pid) {
             continue;
@@ -3506,9 +3737,16 @@ fn apply_provider_map_file(
         else {
             continue;
         };
-        if is_local_inference_provider(pid, &orig_url)
-            || points_to_hidego_gateway(&orig_url, spec.route_base, ctx.proxy_port)
-        {
+        if is_local_inference_provider(pid, &orig_url) {
+            continue;
+        }
+        if ctx.is_own_gateway_url(&orig_url, spec.route_base) {
+            if !points_to_hidego_gateway(&orig_url, spec.route_base, ctx.proxy_port) {
+                if let Some(new_url) = ctx.retarget_own_port(&orig_url) {
+                    tmap.insert(spec.url_key.to_string(), Value::String(new_url));
+                    retargeted = true;
+                }
+            }
             continue;
         }
         let pid_slug = pid.to_ascii_lowercase();
@@ -3520,6 +3758,9 @@ fn apply_provider_map_file(
         upstreams.push((pid_slug, upstream_base));
     }
     if changed_names.is_empty() {
+        if retargeted {
+            write_json_file(path, &root)?;
+        }
         return Ok(None);
     }
     prev_keys.insert("file_kind".to_string(), Some(Value::String(spec.file_kind.to_string())));
@@ -3577,7 +3818,15 @@ fn apply_antigravity_gateway_file(
     else {
         return Ok(None);
     };
-    if points_to_hidego_gateway(&orig_url, "/antigravity", ctx.proxy_port) {
+    if ctx.is_own_gateway_url(&orig_url, "/antigravity") {
+        if !points_to_hidego_gateway(&orig_url, "/antigravity", ctx.proxy_port) {
+            if let Some(retargeted) = ctx.retarget_own_port(&orig_url) {
+                if let Some(gw_map) = root_map.get_mut("gateway").and_then(Value::as_object_mut) {
+                    gw_map.insert("url".to_string(), Value::String(retargeted));
+                }
+                write_json_file(path, &root)?;
+            }
+        }
         return Ok(None);
     }
     let (upstream_base, local_url) = normalize_provider_upstream(&orig_url, "/antigravity", &ctx.proxy_url);
@@ -3652,6 +3901,7 @@ fn apply_zcode_provider_config_file(
         return Ok(None);
     };
     let (mut prev_keys, mut changed_ids, mut upstreams) = (HashMap::new(), Vec::new(), Vec::new());
+    let mut retargeted = false;
     for rule in rules.iter_mut() {
         let Some(pid) = rule
             .get("providerId")
@@ -3673,8 +3923,16 @@ fn apply_zcode_provider_config_file(
         else {
             continue;
         };
-        if is_local_inference_provider(&pid, &orig_url) || points_to_hidego_gateway(&orig_url, "/zcode", ctx.proxy_port)
-        {
+        if is_local_inference_provider(&pid, &orig_url) {
+            continue;
+        }
+        if ctx.is_own_gateway_url(&orig_url, "/zcode") {
+            if !points_to_hidego_gateway(&orig_url, "/zcode", ctx.proxy_port) {
+                if let Some(new_url) = ctx.retarget_own_port(&orig_url) {
+                    api_map.insert("baseUrl".to_string(), Value::String(new_url));
+                    retargeted = true;
+                }
+            }
             continue;
         }
         let pid_slug = pid.to_ascii_lowercase();
@@ -3686,6 +3944,9 @@ fn apply_zcode_provider_config_file(
         upstreams.push((pid_slug, upstream_base));
     }
     if changed_ids.is_empty() {
+        if retargeted {
+            write_json_file(path, &root)?;
+        }
         return Ok(None);
     }
     prev_keys.insert(
@@ -3728,7 +3989,19 @@ fn apply_grok_config_toml_file(
     let Some(active_url) = read_grok_active_base_url(&raw) else {
         return Ok(None);
     };
-    if points_to_hidego_gateway(&active_url, "/grok-build", ctx.proxy_port) {
+    if ctx.is_own_gateway_url(&active_url, "/grok-build") {
+        if !points_to_hidego_gateway(&active_url, "/grok-build", ctx.proxy_port) {
+            if let Some(retargeted) = ctx.retarget_own_port(&active_url) {
+                let mut updated = raw.clone();
+                for (name, url) in list_toml_section_base_urls(&raw, "model") {
+                    if ctx.is_own_gateway_url(&url, "/grok-build") {
+                        updated = set_toml_string_key(&updated, &["model", &name], "base_url", &retargeted);
+                    }
+                }
+                write_atomic_secure(path, updated.as_bytes())
+                    .map_err(|e| format!("写入 {} 失败: {e}", path.display()))?;
+            }
+        }
         return Ok(None);
     }
     let (upstream_base, local_url) = normalize_provider_upstream(&active_url, "/grok-build", &ctx.proxy_url);
@@ -3793,7 +4066,6 @@ fn restore_grok_toml_file(entry: &FileBackupEntry, backup_dir: Option<&Path>) ->
         }
     }
     write_atomic_secure(path, restored.as_bytes()).map_err(|e| format!("恢复 {} 失败: {e}", path.display()))?;
-    entry.remove_snapshot(backup_dir);
     Ok(())
 }
 
@@ -3822,9 +4094,16 @@ fn apply_openkodo_opencode_file(
         .map(str::to_string);
     let (upstream_base, local_url, prev_val) = match orig_url {
         Some(orig) => {
-            if is_local_inference_provider("openkodo", &orig)
-                || points_to_hidego_gateway(&orig, "/openkodo", ctx.proxy_port)
-            {
+            if is_local_inference_provider("openkodo", &orig) {
+                return Ok(None);
+            }
+            if ctx.is_own_gateway_url(&orig, "/openkodo") {
+                if !points_to_hidego_gateway(&orig, "/openkodo", ctx.proxy_port) {
+                    if let Some(retargeted) = ctx.retarget_own_port(&orig) {
+                        opts_map.insert("baseURL".to_string(), Value::String(retargeted));
+                        write_json_file(path, &root)?;
+                    }
+                }
                 return Ok(None);
             }
             let (up, local) = normalize_provider_upstream(&orig, "/openkodo", &ctx.proxy_url);
@@ -4023,6 +4302,9 @@ pub fn disconnect_harness_with_deps(
             backup_path: backup_str,
         };
     }
+    for entry in &backup.files {
+        entry.remove_snapshot(backup_dir.as_deref());
+    }
     if let Some(bp) = &backup_path {
         let _ = std::fs::remove_file(bp);
     }
@@ -4048,23 +4330,22 @@ fn restore_claude_code_settings(
     let file_entry = backup.files.first();
     let had_file = file_entry.is_none_or(|f| f.had_file);
 
-    if !had_file {
-        if settings_path.exists() {
-            ensure_not_symlink(&settings_path)?;
-            std::fs::remove_file(&settings_path).map_err(|e| format!("移除 {} 失败: {e}", settings_path.display()))?;
-        }
-    } else if settings_path.exists() {
+    if settings_path.exists() {
         let (_, mut root) = read_jsonc_file(&settings_path)?;
         let root_map = root
             .as_object_mut()
             .ok_or_else(|| "Claude settings.json 根节点不是 JSON 对象".to_string())?;
-        let restored_snap = if let Some(entry) = file_entry {
-            try_restore_jsonc_snapshot(&settings_path, entry, backup_dir, |snap_map| {
-                let managed: BTreeSet<&str> = entry.prev_keys.keys().map(String::as_str).collect();
-                filtered_map(root_map, |k| k == "env") == filtered_map(snap_map, |k| k == "env")
-                    && filtered_nested_map(root_map, "env", |k| managed.contains(k))
-                        == filtered_nested_map(snap_map, "env", |k| managed.contains(k))
-            })?
+        let restored_snap = if had_file {
+            if let Some(entry) = file_entry {
+                try_restore_jsonc_snapshot(&settings_path, entry, backup_dir, |snap_map| {
+                    let managed: BTreeSet<&str> = entry.prev_keys.keys().map(String::as_str).collect();
+                    filtered_map(root_map, |k| k == "env") == filtered_map(snap_map, |k| k == "env")
+                        && filtered_nested_map(root_map, "env", |k| managed.contains(k))
+                            == filtered_nested_map(snap_map, "env", |k| managed.contains(k))
+                })?
+            } else {
+                false
+            }
         } else {
             false
         };
@@ -4099,20 +4380,20 @@ fn restore_claude_code_settings(
                     root_map.remove("env");
                 }
             }
+            if !had_file && root_map.is_empty() {
+                return remove_file_if_empty_on_absent(&settings_path, false, true);
+            }
             write_json_file(&settings_path, &root)?;
         }
-    }
-    if let Some(entry) = file_entry {
-        entry.remove_snapshot(backup_dir);
     }
     Ok(())
 }
 
 fn restore_codex_file_from_entry(entry: &FileBackupEntry, backup_dir: Option<&Path>) -> Result<(), String> {
-    if !entry.had_file {
-        return restore_absent_file(entry, backup_dir);
-    }
     let toml_path = Path::new(&entry.path);
+    if !toml_path.exists() {
+        return Ok(());
+    }
     let provider = entry.prev_str("toml_provider");
     let key = entry.prev_str("toml_key").unwrap_or(if provider.is_some() {
         "base_url"
@@ -4122,35 +4403,33 @@ fn restore_codex_file_from_entry(entry: &FileBackupEntry, backup_dir: Option<&Pa
     let section: Vec<&str> = provider.map(|p| vec!["model_providers", p]).unwrap_or_default();
     let current_raw = std::fs::read_to_string(toml_path).unwrap_or_default();
 
-    if let Some(snap_path) = entry.snapshot_path(backup_dir).filter(|p| p.exists()) {
-        let snap_bytes = std::fs::read(&snap_path).map_err(|e| format!("读取备份快照失败: {e}"))?;
-        let snap_str = String::from_utf8_lossy(&snap_bytes);
-        let untouched = entry
-            .prev_str("toml_written_url")
-            .is_some_and(|w| set_toml_string_key(&snap_str, &section, key, w) == current_raw);
-        if untouched || current_raw.is_empty() {
-            write_atomic_secure(toml_path, &snap_bytes)
-                .map_err(|e| format!("恢复 {} 失败: {e}", toml_path.display()))?;
-            let _ = std::fs::remove_file(snap_path);
-            return Ok(());
+    if entry.had_file {
+        if let Some(snap_path) = entry.snapshot_path(backup_dir).filter(|p| p.exists()) {
+            let snap_bytes = std::fs::read(&snap_path).map_err(|e| format!("读取备份快照失败: {e}"))?;
+            let snap_str = String::from_utf8_lossy(&snap_bytes);
+            let untouched = entry
+                .prev_str("toml_written_url")
+                .is_some_and(|w| set_toml_string_key(&snap_str, &section, key, w) == current_raw);
+            if untouched || current_raw.is_empty() {
+                write_atomic_secure(toml_path, &snap_bytes)
+                    .map_err(|e| format!("恢复 {} 失败: {e}", toml_path.display()))?;
+                return Ok(());
+            }
         }
     }
-    if toml_path.exists() {
-        let restored = match entry.prev_str("toml_prev_url") {
-            Some(prev) => set_toml_string_key(&current_raw, &section, key, prev),
-            None => remove_toml_key(&current_raw, &section, key),
-        };
-        write_atomic_secure(toml_path, restored.as_bytes())
-            .map_err(|e| format!("外科恢复 {} 失败: {e}", toml_path.display()))?;
+    let restored = match entry.prev_str("toml_prev_url") {
+        Some(prev) => set_toml_string_key(&current_raw, &section, key, prev),
+        None => remove_toml_key(&current_raw, &section, key),
+    };
+    if !entry.had_file && restored.trim().is_empty() {
+        return remove_file_if_empty_on_absent(toml_path, false, true);
     }
-    entry.remove_snapshot(backup_dir);
+    write_atomic_secure(toml_path, restored.as_bytes())
+        .map_err(|e| format!("外科恢复 {} 失败: {e}", toml_path.display()))?;
     Ok(())
 }
 
 fn restore_pi_models_file(entry: &FileBackupEntry, backup_dir: Option<&Path>) -> Result<(), String> {
-    if !entry.had_file {
-        return restore_absent_file(entry, backup_dir);
-    }
     let path = Path::new(&entry.path);
     if !path.exists() {
         return Ok(());
@@ -4167,26 +4446,28 @@ fn restore_pi_models_file(entry: &FileBackupEntry, backup_dir: Option<&Path>) ->
         }
     }
 
-    if try_restore_jsonc_snapshot(path, entry, backup_dir, |snap_map| {
-        let normalize = |obj: &Map<String, Value>| -> Map<String, Value> {
-            let mut stripped = obj.clone();
-            if let Some(provs) = stripped.get_mut("providers").and_then(Value::as_object_mut) {
-                for pk in &all_managed {
-                    if let Some(pm) = provs.get_mut(pk).and_then(Value::as_object_mut) {
-                        pm.remove("baseUrl");
-                        if pm.is_empty() {
-                            provs.remove(pk);
+    if entry.had_file
+        && try_restore_jsonc_snapshot(path, entry, backup_dir, |snap_map| {
+            let normalize = |obj: &Map<String, Value>| -> Map<String, Value> {
+                let mut stripped = obj.clone();
+                if let Some(provs) = stripped.get_mut("providers").and_then(Value::as_object_mut) {
+                    for pk in &all_managed {
+                        if let Some(pm) = provs.get_mut(pk).and_then(Value::as_object_mut) {
+                            pm.remove("baseUrl");
+                            if pm.is_empty() {
+                                provs.remove(pk);
+                            }
                         }
                     }
+                    if provs.is_empty() {
+                        stripped.remove("providers");
+                    }
                 }
-                if provs.is_empty() {
-                    stripped.remove("providers");
-                }
-            }
-            stripped
-        };
-        normalize(root_map) == normalize(snap_map)
-    })? {
+                stripped
+            };
+            normalize(root_map) == normalize(snap_map)
+        })?
+    {
         return Ok(());
     }
 
@@ -4212,8 +4493,10 @@ fn restore_pi_models_file(entry: &FileBackupEntry, backup_dir: Option<&Path>) ->
             root_map.remove("providers");
         }
     }
+    if !entry.had_file && root_map.is_empty() {
+        return remove_file_if_empty_on_absent(path, false, true);
+    }
     write_json_file(path, &root)?;
-    entry.remove_snapshot(backup_dir);
     Ok(())
 }
 
@@ -5550,5 +5833,53 @@ mod tests {
         );
         assert!(env.env("HTTPS_PROXY").is_none());
         assert!(env.upstream("openkodo").is_none());
+    }
+
+    #[test]
+    fn reconnect_preserves_shared_env_port_retarget_and_user_added_keys() {
+        let env = TestEnv::new();
+        // Existing corporate proxy before connecting a single harness
+        env.host.user_env_set("HTTPS_PROXY", "http://corp.proxy:8080").unwrap();
+        env.write(
+            ".config/opencode/opencode.json",
+            r#"{"provider":{"openkodo":{"options":{"baseURL":"https://api.openkodo.dev/v1"}}}}"#,
+        );
+        env.connect_ok(HarnessKind::OpenKodo);
+        assert_eq!(env.env("HTTPS_PROXY").as_deref(), Some("http://127.0.0.1:18787"));
+
+        // Reconnect on a new port must preserve original HTTPS_PROXY backup and retarget baseURL
+        assert!(env.connect(HarnessKind::OpenKodo, 19999).ok);
+        assert_eq!(
+            env.json_ptr(".config/opencode/opencode.json", "/provider/openkodo/options/baseURL"),
+            Some(Value::String("http://127.0.0.1:19999/openkodo/v1".into()))
+        );
+        assert_eq!(env.upstream("openkodo").as_deref(), Some("https://api.openkodo.dev"));
+
+        // Disconnect restores original corporate HTTPS_PROXY
+        env.disconnect_ok(HarnessKind::OpenKodo);
+        assert_eq!(env.env("HTTPS_PROXY").as_deref(), Some("http://corp.proxy:8080"));
+        assert_eq!(
+            env.json_ptr(".config/opencode/opencode.json", "/provider/openkodo/options/baseURL"),
+            Some(Value::String("https://api.openkodo.dev/v1".into()))
+        );
+
+        // Unterminated marker block preserves trailing shell profile lines
+        let profile = "export A=1\n# >>> Hide-Go >>>\nexport HTTPS_PROXY=http://127.0.0.1:18787\nexport B=2\n";
+        let stripped = strip_marker_block(profile, "# >>> Hide-Go >>>", "# <<< Hide-Go <<<");
+        assert!(stripped.contains("export B=2"), "{stripped}");
+
+        // File created by connect (!had_file) preserves user-added keys on disconnect
+        env.connect_ok(HarnessKind::ClaudeCode);
+        let mut settings = env.read_json(".claude/settings.json");
+        settings
+            .as_object_mut()
+            .unwrap()
+            .insert("userPreference".to_string(), Value::Bool(true));
+        env.write(".claude/settings.json", &serde_json::to_string(&settings).unwrap());
+        env.disconnect_ok(HarnessKind::ClaudeCode);
+        assert_eq!(
+            env.read_json(".claude/settings.json")["userPreference"],
+            Value::Bool(true)
+        );
     }
 }
