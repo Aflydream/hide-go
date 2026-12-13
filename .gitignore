@@ -41,3 +41,5 @@ pnpm-debug.log*
 Thumbs.db
 Desktop.ini
 
+# GitHub Pages copies the repository docs at deploy time.
+/website/content/

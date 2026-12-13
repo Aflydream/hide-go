@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Hide-Go 是面向 AI 编程工具的开源本地隐私防火墙，支持代码和密钥脱敏、流式还原及流量审计。">
+  <title>Hide-Go — AI 编程的本地隐私防火墙</title>
+  <link rel="icon" href="assets/hide-go.png">
+  <link rel="preload" as="image" imagesrcset="assets/forest.webp 2560w, assets/forest-5k.webp 5120w" imagesizes="max(102vw, 166svh)">
+  <link rel="preload" href="assets/geist.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="site.css">
+  <link rel="stylesheet" href="reader.css">
+  <script defer src="site.js"></script>
+  <script defer src="flight.js"></script>
+  <script defer src="vendor/marked.js"></script>
+  <script defer src="vendor/purify.js"></script>
+  <script defer src="reader.js"></script>
+</head>
+<body>
+  <svg xmlns="http://www.w3.org/2000/svg" aria-hidden="true" class="symbols">
+    <symbol id="diagonal" viewBox="0 0 24 24"><path d="M5 19 19 5M6 5h13v13"/></symbol>
+    <symbol id="down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+    <symbol id="globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.5"/><ellipse cx="12" cy="12" rx="4.2" ry="9.5"/><path d="M2.5 12h19"/></symbol>
+    <symbol id="windows" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M1 3.9 10 2.65v8.55H1zm10.5-1.46L23 .84V11.2H11.5zM1 12.7h9v8.6L1 20zm10.5 0H23v10.46l-11.5-1.65z"/></symbol>
+    <symbol id="download" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v5h16v-5"/></symbol>
+    <symbol id="terminal" viewBox="0 0 24 24"><path d="m4 6 6 6-6 6m9 0h7"/></symbol>
+    <symbol id="menu" viewBox="0 0 24 24"><path d="M3 8h18M3 16h18"/></symbol>
+    <symbol id="close" viewBox="0 0 24 24"><path d="m5 5 14 14M19 5 5 19"/></symbol>
+    <symbol id="sun" viewBox="0 0 24 24">
+      <circle cx="12" cy="12" r="4.5"/><path d="M12 1.5v2M12 20.5v2M1.5 12h2M20.5 12h2M4.6 4.6 6 6m12 12 1.4 1.4m0-14.8L18 6M6 18l-1.4 1.4"/>
+    </symbol>
+    <symbol id="sunset" viewBox="0 0 24 24">
+      <path d="M6 16a6 6 0 1 1 12 0M12 3v3m-8 1.8 2 2M20 7.8l-2 2M1.5 16h21M5 20h14"/>
+    </symbol>
+    <symbol id="moon" viewBox="0 0 24 24">
+      <path d="M21 14A9.5 9.5 0 0 1 10 3a9.2 9.2 0 1 0 11 11Z"/>
+    </symbol>
+    <symbol id="refresh" viewBox="0 0 24 24"><path d="M20 10a8 8 0 1 0-1.6 7M20 4v6h-6"/></symbol>
+  </svg>
+
+  <div class="view" aria-hidden="true">
+    <div class="landscape">
+      <img class="mountains" alt="" fetchpriority="high" src="assets/forest.webp" srcset="assets/forest.webp 2560w, assets/forest-5k.webp 5120w" sizes="max(102vw, 166svh)">
+      <div class="light amber"><img class="mountains" alt="" src="assets/amber.webp" srcset="assets/amber.webp 2560w, assets/amber-5k.webp 5120w" sizes="max(102vw, 166svh)" fetchpriority="low"></div>
+      <div class="light night"><img class="mountains" alt="" src="assets/night.webp" srcset="assets/night.webp 2560w, assets/night-5k.webp 5120w" sizes="max(102vw, 166svh)" fetchpriority="low"></div>
+      <div class="mist"></div>
+      <svg class="flock" aria-hidden="true"></svg>
+    </div>
+  </div>
+
+  <header>
+    <a class="brand" href="./" aria-label="Hide-Go"><img src="assets/hide-go.png" alt="" width="38" height="29"></a>
+    <nav id="nav">
+      <a href="#docs" aria-haspopup="dialog"><span data-en="Docs">使用文档</span></a>
+      <a href="#changelog" aria-haspopup="dialog"><span data-en="Changelog">更新日志</span></a>
+      <a href="https://github.com/Aflydream/hide-go/issues" target="_blank" rel="noopener"><span data-en="Feedback">问题反馈</span><svg><use href="#diagonal"/></svg></a>
+    </nav>
+    <button class="language" aria-label="Switch to English"><svg><use href="#globe"/></svg><span data-en="简体中文">English</span></button>
+    <button class="mobile" aria-controls="nav" aria-expanded="false" aria-label="菜单"><svg><use href="#menu"/></svg></button>
+  </header>
+
+  <main>
+    <h1 aria-label="Hide-Go"><span>Hide</span><span class="dash">-</span><span>Go</span></h1>
+    <p data-en="A local privacy firewall for AI coding">AI 编程的本地隐私防火墙</p>
+    <div class="actions">
+      <div class="download">
+        <a class="primary" href="https://github.com/Aflydream/hide-go/releases/latest"><svg><use href="#download"/></svg>下载桌面版</a>
+        <button class="choose" aria-expanded="false" aria-controls="platforms" aria-label="选择操作系统"><svg><use href="#down"/></svg></button>
+        <div id="platforms" hidden>
+          <a href="https://github.com/Aflydream/hide-go/releases/latest/download/Hide-Go-Setup-windows-x64.exe"><svg><use href="#windows"/></svg>Windows <small>x64</small><svg><use href="#download"/></svg></a>
+          <a href="https://github.com/Aflydream/hide-go/releases/latest/download/Hide-Go-Setup-macos-arm64.tar.gz"><img src="assets/apple.svg" alt="">macOS <small>Apple Silicon</small><svg><use href="#download"/></svg></a>
+          <a href="https://github.com/Aflydream/hide-go/releases/latest/download/Hide-Go-Setup-linux-x86_64.tar.gz"><svg><use href="#terminal"/></svg>Linux <small>x86_64</small><svg><use href="#download"/></svg></a>
+          <a class="all" href="https://github.com/Aflydream/hide-go/releases" target="_blank" rel="noopener"><span data-en="All releases and checksums">所有版本与校验文件</span><svg><use href="#diagonal"/></svg></a>
+        </div>
+      </div>
+      <a class="github" href="https://github.com/Aflydream/hide-go" target="_blank" rel="noopener"><img src="assets/github.svg" alt="">GitHub<svg><use href="#diagonal"/></svg></a>
+    </div>
+  </main>
+
+  <footer>
+    <div class="credits"><span>© 2026 Hide-Go</span><a href="https://github.com/Aflydream/hide-go/blob/main/LICENSE" target="_blank" rel="noopener">MIT License</a></div>
+    <div class="scenes" role="group" aria-label="山景">
+        <button data-scene="day" aria-label="晨雾" aria-pressed="true"><svg><use href="#sun"/></svg></button>
+        <button data-scene="amber" aria-label="日落" aria-pressed="false"><svg><use href="#sunset"/></svg></button>
+        <button data-scene="night" aria-label="月夜" aria-pressed="false"><svg><use href="#moon"/></svg></button>
+    </div>
+  </footer>
+
+  <dialog class="reader" aria-labelledby="reader-title">
+    <div class="reader-bar">
+      <img src="assets/hide-go.png" width="27" alt="Hide-Go">
+      <div class="reader-tabs">
+        <a href="#docs" data-en="Docs">使用文档</a>
+        <a href="#changelog" data-en="Changelog">更新日志</a>
+      </div>
+      <button class="reader-language" data-en="中文">EN</button>
+      <button class="reader-close" aria-label="关闭" autofocus><svg><use href="#close"/></svg></button>
+    </div>
+    <div class="reader-layout">
+      <aside>
+        <div class="toc-title"></div>
+        <div class="toc"></div>
+        <select class="toc-mobile" aria-label="章节"></select>
+      </aside>
+      <div class="reader-scroll" tabindex="0">
+        <h2 id="reader-title"></h2>
+        <div class="sync">
+          <span role="status"></span>
+          <button class="reload" aria-label="同步"><svg><use href="#refresh"/></svg></button>
+          <a class="source" href="https://github.com/Aflydream/hide-go" target="_blank" rel="noopener"><span data-en="View source">查看原文</span><svg><use href="#diagonal"/></svg></a>
+        </div>
+        <article></article>
+      </div>
+    </div>
+  </dialog>
+</body>
+</html>

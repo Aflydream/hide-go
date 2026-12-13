@@ -1,0 +1,229 @@
+@font-face {
+  font-family: Geist;
+  src: url(assets/geist.woff2) format('woff2');
+  font-weight: 100 900;
+  font-display: swap;
+}
+@font-face {
+  font-family: SiteSC;
+  src: url(assets/site-sc.woff2) format('woff2');
+  font-weight: 100 900;
+  font-display: swap;
+}
+:root {
+  --ink: #111e1c;
+  --gutter: clamp(24px, 5.2vw, 96px);
+  --ease: cubic-bezier(.22,1,.36,1);
+  --change: 800ms cubic-bezier(.4,0,.2,1);
+  font: 500 16px/1.5 Geist, SiteSC, 'PingFang SC', 'Microsoft YaHei', sans-serif;
+  color: var(--ink);
+  background: #f9faf7;
+  -webkit-text-size-adjust: 100%;
+  -webkit-font-smoothing: antialiased;
+}
+:root[data-scene=amber] {--ink: #2b1c1e}
+:root[data-scene=night] {--ink: #f6fafc}
+* {box-sizing: border-box}
+body,h1,p {margin: 0}
+body {
+  position: relative;
+  isolation: isolate;
+  display: grid;
+  grid-template-rows: auto 1fr auto;
+  min-height: max(600px, 100svh);
+  padding-inline: var(--gutter);
+  transition: color var(--change);
+}
+a,button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 44px;
+  border: 0;
+  padding: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-decoration: none;
+  white-space: nowrap;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+  transition: transform .5s var(--ease), opacity .3s, background-color .3s, box-shadow .3s;
+}
+button:active,a:active {transform: scale(.97)}
+:focus-visible {outline: 2px solid #118668; outline-offset: 3px; border-radius: 4px}
+::selection {background: #b7e7d6; color: #12211e}
+svg {width: 20px; height: 20px; flex-shrink: 0; fill: none; stroke: currentColor; stroke-width: 1.65; stroke-linecap: round; stroke-linejoin: round}
+.symbols,[hidden] {display: none}
+
+/* The three exposures share a horizon. Only opacity changes between them. */
+.view {position: absolute; inset: 0; overflow: hidden; z-index: -1; pointer-events: none}
+.landscape,.light,.mountains {position: absolute; inset: 0}
+.mountains {width: 100%; height: 100%}
+.landscape {
+  inset: -10px;
+  translate: var(--pan-x,0) var(--pan-y,0);
+  transition: translate 1.8s var(--ease);
+}
+.light {opacity: 0; transition: opacity var(--change)}
+[data-scene=amber] .amber,[data-scene=night] .night {opacity: 1}
+.light::after {
+  content: ''; position: absolute; border-radius: 50%; aspect-ratio: 1; left: 80%; translate: -50% -50%;
+  transform: translateY(2svh); transition: transform 1.6s var(--ease);
+}
+.amber::after {top: 29.7%; width: 7svh; background: #fff8d9; box-shadow: 0 0 6svh #ffebafcc}
+.night::after {top: 20.6%; width: 5.4svh; background: #e4f4f7; box-shadow: 0 0 5svh #c1e0ff77}
+[data-scene=night] .night::after,[data-scene=amber] .amber::after {transform: none}
+.mist {
+  position: absolute;
+  width: 155%; height: 34%; top: 52%; left: -24%;
+  background: url(assets/fog.webp) center / 100% 100% no-repeat;
+  opacity: .59;
+  translate: calc(var(--pan-x,0px) * -3) calc(var(--pan-y,0px) * -1.5);
+  animation: drift 33s ease-in-out infinite alternate;
+  transition: opacity var(--change), translate 1.2s var(--ease);
+}
+[data-scene=amber] .mist {opacity: .47}
+[data-scene=night] .mist {opacity: .18}
+@keyframes drift {from {transform: translate(-12%, 2%)} to {transform: translate(12%, -4%)}}
+.flock {
+  position: absolute; inset: 0; width: 100%; height: 100%;
+  stroke: none; fill: #203a37; transition: opacity var(--change);
+}
+[data-scene=amber] .flock {fill: #4c352a}
+[data-scene=night] .flock {opacity: 0}
+:root:has(.reader[open]) .mist {animation-play-state: paused}
+
+/* Navigation */
+header,footer,nav,.actions,.scenes,.credits {display: flex; align-items: center}
+header {height: clamp(80px,10svh,112px); gap: 32px; z-index: 2; font-size: 14px}
+.brand {margin-right: auto; justify-content: start; min-width: 44px}
+.brand img {transition: filter var(--change); object-fit: contain}
+[data-scene=night] .brand img {filter: brightness(0) invert(1)}
+nav {gap: 36px}
+nav a,.credits a {position: relative; gap: 4px}
+nav a::after,.credits a::after {
+  content: ''; position: absolute; inset: auto 0 8px; height: 1px; background: currentColor;
+  transform-origin: left; transform: scaleX(0); transition: transform .5s var(--ease);
+}
+nav svg,.github svg,#platforms .all svg {width: 14px; height: 14px; transition: transform .5s var(--ease)}
+.language::before,.credits a::before {content: ''; height: 14px; width: 1px; background: currentColor; opacity: .26}
+.language::before {margin-right: 24px}
+.language svg {width: 18px; height: 18px}
+.mobile {display: none}
+
+/* Logotype and primary actions */
+main {align-self: start; justify-self: center; padding-top: clamp(56px,10svh,160px); text-align: center; min-width: 0}
+h1 {font-size: clamp(96px, min(10.6vw,16svh),172px); font-weight: 585; letter-spacing: -.066em; line-height: 1; padding-right: .066em}
+.dash {display: inline-block; vertical-align: middle; width: .32em; height: .088em; margin: 0 .048em .085em .09em; overflow: hidden; color: transparent; background: #009e86; clip-path: polygon(27% 0,100% 0,100% 100%,0 100%); transition: background-color var(--change)}
+[data-scene=amber] .dash {background: #c55a2b}
+[data-scene=night] .dash {background: #82cbd0}
+main p {margin-top: 20px; font-size: clamp(20px,1.6vw,26px); line-height: 1.5; letter-spacing: .075em; font-weight: 470; text-wrap: balance}
+html:lang(en) main p {letter-spacing: -.025em}
+.actions {justify-content: center; gap: 12px; margin-top: 36px; font-size: 16px; font-weight: 560}
+.download,.github {height: 52px; border-radius: 12px; box-shadow: 0 2px 4px #1726220a,0 6px 16px #1726220a}
+.download {display: flex; position: relative; background: #131a19; color: white; transition: box-shadow .3s, background-color var(--change), color var(--change)}
+.primary {padding: 0 20px 0 24px; gap: 10px; border-radius: 12px 0 0 12px}
+.primary img,.github img,#platforms img {width: 20px}
+.primary img {filter: brightness(0) invert(1)}
+.choose {position: relative; width: 44px; border-radius: 0 12px 12px 0}
+.choose::before {content: ''; position: absolute; left: 0; height: 18px; width: 1px; background: currentColor; opacity: .28}
+.choose svg {width: 17px; transition: transform .5s var(--ease)}
+.choose[aria-expanded=true] svg {transform: rotate(-180deg)}
+.github {background: #ffffffdb; color: #151c1b; padding-inline: 20px; border: 1px solid #25383429}
+.github svg {margin-left: 3px}
+[data-scene=night] .download {background: #f6f8f7; color: #152238}
+[data-scene=night] .primary img {filter: none}
+[data-scene=night] .github {background: #12263eaf; color: #fff; border-color: #ffffff66}
+[data-scene=night] .github img {filter: brightness(0) invert(1)}
+#platforms {
+  position: absolute; top: calc(100% + 8px); left: 0; z-index: 1;
+  width: 276px; padding: 6px; border: 1px solid #14252328; border-radius: 14px;
+  background: #fff; color: #17221f; box-shadow: 0 14px 44px #14292126,0 2px 6px #14292109;
+  transform-origin: center top; animation: open .32s var(--ease);
+}
+#platforms a {display: flex; justify-content: flex-start; font-size: 14px; padding-inline: 12px; border-radius: 8px; gap: 10px}
+#platforms small {font-size: 12px; font-weight: 420; color: #59635f}
+#platforms svg:last-child {margin-left: auto; width: 17px}
+#platforms .all {font-size: 13px; border-top: 1px solid #e5eae7; font-weight: 470; border-radius: 0 0 8px 8px; margin-top: 4px}
+@keyframes open {from {opacity: 0; transform: translateY(-4px) scale(.96)}}
+
+/* Scene selector */
+footer {justify-content: space-between; color: #fff; padding-block: 20px max(24px,env(safe-area-inset-bottom)); font-size: 13px; font-weight: 440}
+.credits {opacity: .9; gap: 16px}
+.credits a::before {margin-right: 12px; height: 12px; opacity: .55}
+.credits a::after {left: 17px}
+.scenes button {width: 44px; height: 44px; position: relative; opacity: .72}
+.scenes button[aria-pressed=true] {opacity: 1}
+.scenes {position: relative; gap: 8px}
+.scenes::after {pointer-events: none; content: ''; position: absolute; bottom: 1px; left: 13px; background: #fff; height: 2px; width: 18px; border-radius: 1px; transform: translateX(var(--offset,0)); transition: transform .5s var(--ease)}
+[data-scene=amber] .scenes {--offset: 52px}
+[data-scene=night] .scenes {--offset: 104px}
+.scenes button::after {
+  content: attr(aria-label); pointer-events: none; position: absolute; bottom: 100%; font-size: 12px;
+  opacity: 0; transform: translateY(5px); transition: opacity .25s, transform .35s var(--ease); white-space: nowrap;
+}
+.scenes button:focus-visible::after {opacity: 1; transform: none}
+footer :focus-visible {outline-color: white}
+
+@media (hover:hover) {
+  nav a:hover::after,.credits a:hover::after {transform: scaleX(1)}
+  .brand:hover,.language:hover {opacity: .72}
+  .github:hover svg,nav a:hover svg {transform: translate(2px,-2px)}
+  .download:hover,.github:hover {box-shadow: 0 5px 20px #11262021,0 1px 4px #11262019}
+  .primary:hover,.choose:hover {background-color: #88979224}
+  #platforms a:hover {background: #eef3f1}
+  .scenes button:hover,.scenes button:hover::after {opacity: 1; transform: none}
+}
+@media (prefers-reduced-motion:no-preference) {
+  main h1, main p, .actions {animation: enter .72s var(--ease) backwards}
+  main p {animation-delay: .09s}
+  .actions {animation-delay: .17s}
+  @keyframes enter {from {opacity: 0; transform: translateY(12px); filter: blur(2px)}}
+}
+@media (prefers-reduced-motion:reduce) {
+  *,*::before,*::after {transition: none !important}
+  #platforms,nav,.mist {animation: none}
+}
+@media (max-aspect-ratio: 5/4) {
+  .mountains {object-fit: cover}
+  .light::after {left: 84%; top: 18%}
+  .amber::after {width: min(7svh, 9vw)}
+  .night::after {width: min(5.4svh, 8vw)}
+  main {padding-top: 14svh}
+}
+@media (max-width: 720px) {
+  :root {--gutter: 24px}
+  header {height: 72px; gap: 12px}
+  .brand img {width: 34px; height: auto}
+  .language::before {display: none}
+  .mobile {display: inline-flex; width: 44px; height: 44px; margin-right: -10px}
+  .mobile svg {width: 24px; height: 24px}
+  nav {display: none; position: absolute; right: var(--gutter); top: 64px; width: 196px; padding: 6px; color: #182220; border: 1px solid #16251c1a; border-radius: 14px; background: #fff; box-shadow: 0 10px 32px #1429211c; animation: open .32s var(--ease)}
+  nav.open {display: grid; gap: 0}
+  nav a {justify-content: space-between; padding-inline: 14px}
+  main {padding-top: clamp(68px,15svh,164px)}
+  h1 {font-size: clamp(67px,21vw,104px)}
+  main p {font-size: 18px; letter-spacing: .045em; margin-top: 16px}
+  .actions {margin-top: 28px; gap: 10px; font-size: 14px}
+  .download,.github {height: 48px}
+  .primary {padding-inline: 14px; gap: 7px}
+  .github {padding-inline: 14px; gap: 6px}
+  .primary svg,.primary img,.github img {width: 17px}
+  .github svg {display: none}
+  .light::after {top: 17%}
+  footer {flex-direction: column-reverse; gap: 8px; padding-block: 8px max(12px,env(safe-area-inset-bottom)); font-size: 12px}
+  #platforms {width: min(276px,82vw)}
+}
+@media (max-width: 370px) {
+  :root {--gutter: 16px}
+  .primary,.github {padding-inline: 10px}
+  .actions {gap: 8px; font-size: 13px}
+}
+@media (max-height: 640px) {
+  header {height: 64px}
+  .light::after {top: 14%}
+  main {padding-top: 40px}
+  #platforms {max-height: 206px; overflow-y: auto}
+}
