@@ -376,13 +376,17 @@ pub fn windows_system_executable(relative: &str) -> PathBuf {
 }
 
 pub fn hidden_command_path(program: &Path) -> Command {
-    let mut cmd = Command::new(program);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
+        let mut cmd = Command::new(program);
         cmd.creation_flags(0x0800_0000);
+        cmd
     }
-    cmd
+    #[cfg(not(windows))]
+    {
+        Command::new(program)
+    }
 }
 
 fn existing_initial_dir(initial_dir: Option<&Path>) -> Option<PathBuf> {
