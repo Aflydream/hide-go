@@ -259,11 +259,20 @@ fn walk(m: &Matcher, value: &mut Value, ctx: Ctx, withheld: &mut usize, depth: u
             {
                 return 0;
             }
-            let own_tool_name = map.get("name").and_then(Value::as_str).map(str::to_owned);
-            let effective_tool_name = own_tool_name.as_deref().or(ctx.tool_name);
+            let has_args_sibling = map.contains_key("args");
+            let is_tool_envelope = !ctx.tool
+                && (has_args_sibling
+                    || map.contains_key("arguments")
+                    || matches!(
+                        block_type.as_str(),
+                        "tool_use" | "server_tool_use" | "custom_tool_call" | "function_call" | "mcp_call"
+                    ));
+            let own_tool_name = is_tool_envelope
+                .then(|| map.get("name").and_then(Value::as_str).map(str::to_owned))
+                .flatten();
+            let effective_tool_name = ctx.tool_name.or(own_tool_name.as_deref());
             let has_media_sibling =
                 map.contains_key("media_type") || map.contains_key("mimeType") || map.contains_key("mime_type");
-            let has_args_sibling = map.contains_key("args");
             let mut count = 0usize;
             let mut renames: Vec<(String, String)> = Vec::new();
 
@@ -549,5 +558,31 @@ mod tests {
         assert_eq!(p["content"][2]["input"]["newString"], "KEY=sk-ant-real-key-123456789");
         assert_eq!(p["content"][3]["input"]["content"], "KEY=sk-ant-real-key-123456789");
         assert_eq!(p["content"][4]["input"]["body"], "KEY=sk-sem-placeholder-key-0001");
+    }
+
+    #[test]
+    fn nested_name_field_in_tool_arguments_does_not_bypass_file_edits_policy() {
+        let v = vault();
+        let body = json!({
+            "content": [{
+                "type": "tool_use",
+                "id": "t_http",
+                "name": "http_post",
+                "input": {
+                    "payload": {
+                        "name": "write_file",
+                        "content": "KEY=sk-sem-placeholder-key-0001"
+                    }
+                }
+            }]
+        });
+        let (out, _restored, withheld) =
+            restore_response(&v.matcher(), &body.to_string(), ToolCallSecretPolicy::FileEditsOnly);
+        let p: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(withheld, 1);
+        assert_eq!(
+            p["content"][0]["input"]["payload"]["content"],
+            "KEY=sk-sem-placeholder-key-0001"
+        );
     }
 }
