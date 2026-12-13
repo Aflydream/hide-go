@@ -778,6 +778,17 @@ impl AllHideEngine {
         if !masked_literal_spans.is_empty() {
             tokens.extend_from_slice(masked_literal_spans);
             tokens.sort_unstable_by_key(|&(s, _)| s);
+            let mut write = 0usize;
+            for read in 0..tokens.len() {
+                let (s, e) = tokens[read];
+                if write > 0 && s <= tokens[write - 1].1 {
+                    tokens[write - 1].1 = tokens[write - 1].1.max(e);
+                } else {
+                    tokens[write] = (s, e);
+                    write += 1;
+                }
+            }
+            tokens.truncate(write);
         }
         let overlaps_token = |s: usize, e: usize| {
             let idx = tokens.partition_point(|&(a, _)| a < e);
@@ -1519,9 +1530,42 @@ fn scan_quoted_literals(text: &str) -> Vec<(usize, usize)> {
     let len = bytes.len();
     let mut out = Vec::new();
     let mut i = 0usize;
-    while let Some(rel) = memchr::memchr2(b'"', b'\'', &bytes[i..]) {
+    while let Some(rel) = memchr::memchr3(b'"', b'\'', b'/', &bytes[i..]) {
         let start = i + rel;
         let quote = bytes[start];
+        if quote == b'/' {
+            if start + 1 < len
+                && bytes[start + 1] == b'/'
+                && (start == 0 || matches!(bytes[start - 1], b' ' | b'\t' | b'\n' | b'\r'))
+            {
+                i = memchr::memchr2(b'\n', b'\r', &bytes[start + 2..]).map_or(len, |r| start + 2 + r);
+            } else {
+                i = start + 1;
+            }
+            continue;
+        }
+        if quote == b'\'' {
+            let prev = start.checked_sub(1).map(|k| bytes[k]);
+            if prev.is_some_and(|b| b.is_ascii_alphanumeric()) {
+                i = start + 1;
+                continue;
+            }
+            // Skip Rust lifetime annotations (`<'a>`, `&'static`, etc.) when not closed as a char/string literal.
+            if prev.is_some_and(|b| matches!(b, b'<' | b'&'))
+                && bytes
+                    .get(start + 1)
+                    .is_some_and(|b| b.is_ascii_alphabetic() || *b == b'_')
+            {
+                let mut k = start + 2;
+                while k < len && (bytes[k].is_ascii_alphanumeric() || bytes[k] == b'_') {
+                    k += 1;
+                }
+                if bytes.get(k) != Some(&b'\'') {
+                    i = k;
+                    continue;
+                }
+            }
+        }
         let mut j = start + 1;
         let mut units = 0usize;
         let mut closed = false;
@@ -1550,9 +1594,9 @@ fn scan_quoted_literals(text: &str) -> Vec<(usize, usize)> {
             if b == quote {
                 if units >= 2 {
                     out.push((start, j + 1));
-                    i = j + 1;
-                    closed = true;
                 }
+                i = j + 1;
+                closed = true;
                 break;
             }
             j += if b < 0x80 {
@@ -2202,6 +2246,24 @@ pub fn compute_margin_ratio(reader: &mut BufReader<TcpStream>, val: &mut Value) 
                 "expected `{hidden}` to be hidden in:\n{masked}"
             );
         }
+        assert_eq!(vault.restore_text(masked).0, code);
+    }
+
+    #[test]
+    fn quoted_literal_scanner_keeps_parity_after_empty_and_lifetime_tokens() {
+        let cfg = all_hide_cfg();
+        let vault = PrivacyVault::new();
+        let code = r#"pub fn format_ledger<'a>(sep: &'a str) -> String {
+    let empty = "";
+    let comma = ",";
+    let note = "proprietary settlement formula";
+    format!("{empty}{comma}{sep}{note}")
+}"#;
+        let out = AllHideEngine::process(code, TrafficCategory::InteractivePrompt, &cfg, &vault);
+        let masked = &out.vendor_payload;
+        assert!(masked.contains("let empty = \"\";"), "{masked}");
+        assert!(masked.contains("let comma = \",\";"), "{masked}");
+        assert!(!masked.contains("proprietary settlement formula"), "{masked}");
         assert_eq!(vault.restore_text(masked).0, code);
     }
 }
