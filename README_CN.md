@@ -119,10 +119,10 @@ pub fn compost_magnolia_canopy(
 | **Claude Code** | Base URL 反代（`/claude-code`，无需根证书） | `~/.claude/settings.json`（保留已有上游网关链路） | `CLAUDE.md` 注入、目录读取回传、`/api/event_logging` 遥测 |
 | **OpenAI Codex** | Base URL 反代（`/codex/v1`，无需根证书） | `~/.codex/config.toml`（修改实际生效的 `[model_providers.*].base_url` 或 `openai_base_url`，串接含本地中转端口的原上游）+ `OPENAI_BASE_URL` | 沙箱环境上下文、终端执行日志中的密钥 |
 | **OpenAI / Anthropic 兼容客户端** | Base URL 反代（`/codex/v1`、`/claude-code`，无需根证书） | 将客户端自定义 Base URL 指向 `http://127.0.0.1:18787/...` | 各类 HTTP/JSON 对话与工具调用中的密钥、内网地址与路径 |
-| **Cursor** | 选择性 HTTPS MITM + ConnectRPC/Protobuf（需安装信任根证书） | `Cursor/User/settings.json` + 托管环境脚本（`http.proxy` / 禁用 HTTP/2 回退） | Composer 多文件上下文、`repo-service` 分块上传 |
+| **Grok Build** | 选择性 HTTPS MITM + ConnectRPC/Protobuf（需安装信任根证书） | `Grok Build` / `Cursor` `User/settings.json` + 托管环境脚本（`http.proxy` / 禁用 HTTP/2 回退） | Composer 多文件上下文、`repo-service` 分块上传 |
 | **Qoder** | 选择性 HTTPS MITM + Protobuf/gRPC（需安装信任根证书） | `Qoder` / `QoderCN` `User/settings.json` + 托管环境脚本 | 后台全量代码库向量索引上传（Codebase Indexing） |
 | **ZCode** | 选择性 HTTPS MITM（需安装信任根证书） | 托管环境脚本（`ZCODE_HTTP_PROXY` / `ZCODE_AGENT_CA_CERT` / `HTTPS_PROXY`） | 打开文件快照、自动补全上下文 |
-| **Grok Build** | `/grok-build` + 选择性 HTTPS MITM（需安装信任根证书） | 托管环境脚本（`GROK_XAI_API_BASE_URL` / `GROK_CLI_CHAT_PROXY_BASE_URL` / `HTTPS_PROXY`） | 构建源码打包传输、构建报错日志中的内网地址 |
+| **Grok Build CLI** | `/grok-build` + 选择性 HTTPS MITM（需安装信任根证书） | 托管环境脚本（`GROK_XAI_API_BASE_URL` / `GROK_CLI_CHAT_PROXY_BASE_URL` / `HTTPS_PROXY`） | 构建源码打包传输、构建报错日志中的内网地址 |
 | **Antigravity** | 选择性 HTTPS MITM + gRPC/Protobuf + 可逆系统代理链（需安装信任根证书） | 可逆系统代理链（自动串接现有代理，退出/断开自动恢复）+ `Antigravity` `User/settings.json` + 托管环境脚本 | 多步规划与子智能体源码上传、gRPC/Protobuf 及 Gemini REST 载荷 |
 | **Pi** | 多提供商 Base URL 反代（`/pi/<provider>`）+ 选择性 HTTPS MITM | `~/.pi/agent/models.json`（支持 `PI_CODING_AGENT_DIR`，保留原有自定义上游）+ 托管环境脚本 | 多提供商代理对话、工具调用输出与工程代码文件 |
 | **OpenKodo** | `/openkodo` Base URL 反代 + 选择性 HTTPS MITM（`api.openkodo.dev`） | `~/.config/opencode/opencode.json`（更新 `provider.openkodo.options.baseURL`，保留原有上游串联）+ 托管代理与根证书环境变量 | OpenKodo 代理对话、`ok_live_` API 密钥与工具调用输出 |
@@ -141,7 +141,7 @@ export OPENAI_BASE_URL="http://127.0.0.1:18787/codex/v1"
 export HTTPS_PROXY="http://127.0.0.1:18787"
 export NO_PROXY="localhost,127.0.0.1,::1"
 
-# Grok Build
+# Grok Build CLI
 export GROK_XAI_API_BASE_URL="http://127.0.0.1:18787/grok-build/v1"
 export HTTPS_PROXY="http://127.0.0.1:18787"
 export NO_PROXY="localhost,127.0.0.1,::1"

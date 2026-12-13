@@ -119,10 +119,10 @@ Hide-Go scans your machine for installed AI coding tools (`PATH` binaries, stand
 | **Claude Code** | Base URL reverse proxy (`/claude-code`, no Root CA) | `~/.claude/settings.json` (chains existing upstream gateways) | `CLAUDE.md` context injection, `Read`/`Bash` tool outputs, `/api/event_logging` telemetry |
 | **OpenAI Codex** | Base URL reverse proxy (`/codex/v1`, no Root CA) | `~/.codex/config.toml` (`[model_providers.*].base_url` / `openai_base_url`, chains local/custom upstreams) + `OPENAI_BASE_URL` | Sandbox file trees, shell execution logs containing secrets |
 | **OpenAI / Anthropic Compatible Clients** | Base URL reverse proxy (`/codex/v1`, `/claude-code`, no Root CA) | Point client Base URL to `http://127.0.0.1:18787/...` | API keys, DB URLs, private IPs, and paths across HTTP/JSON API calls |
-| **Cursor** | Selective HTTPS MITM + ConnectRPC/Protobuf (requires Root CA trust) | `Cursor/User/settings.json` + managed env script (`http.proxy`, `http.proxySupport`) | Composer multi-file context, `repo-service` chunk uploads |
+| **Grok Build** | Selective HTTPS MITM + ConnectRPC/Protobuf (requires Root CA trust) | `Grok Build` / `Cursor` `User/settings.json` + managed env script (`http.proxy`, `http.proxySupport`) | Composer multi-file context, `repo-service` chunk uploads |
 | **Qoder** | Selective HTTPS MITM + Protobuf/gRPC (requires Root CA trust) | `Qoder` / `QoderCN` `User/settings.json` + managed env script | Background codebase vector indexing uploads |
 | **ZCode** | Selective HTTPS MITM (requires Root CA trust) | Managed env script (`ZCODE_HTTP_PROXY`, `ZCODE_AGENT_CA_CERT`, `HTTPS_PROXY`) | Open buffer snapshots, completion context |
-| **Grok Build** | `/grok-build` + selective HTTPS MITM (requires Root CA trust) | Managed env script (`GROK_XAI_API_BASE_URL`, `GROK_CLI_CHAT_PROXY_BASE_URL`, `HTTPS_PROXY`) | Build context bundles, internal hostnames in compiler logs |
+| **Grok Build CLI** | `/grok-build` + selective HTTPS MITM (requires Root CA trust) | Managed env script (`GROK_XAI_API_BASE_URL`, `GROK_CLI_CHAT_PROXY_BASE_URL`, `HTTPS_PROXY`) | Build context bundles, internal hostnames in compiler logs |
 | **Antigravity** | Selective HTTPS MITM + gRPC/Protobuf + reversible system proxy chain (requires Root CA trust) | Reversible Windows system proxy chain (chains existing proxy & restores on exit) + `Antigravity` `User/settings.json` + managed env script | Multi-step sub-agent workspace files, gRPC/Protobuf & Gemini REST prompts |
 | **Pi** | Multi-provider Base URL reverse proxy (`/pi/<provider>`) + selective HTTPS MITM | `~/.pi/agent/models.json` (`PI_CODING_AGENT_DIR` respected, chains custom provider upstreams) + managed env script | Multi-provider coding agent prompts, tool outputs, and repository files |
 | **OpenKodo** | `/openkodo` Base URL reverse proxy + selective HTTPS MITM (`api.openkodo.dev`) | `~/.config/opencode/opencode.json` (`provider.openkodo.options.baseURL`, chains custom upstreams) + managed proxy/CA env | OpenKodo chat/agent prompts, `ok_live_` API keys, and repository tool outputs |
@@ -141,7 +141,7 @@ export OPENAI_BASE_URL="http://127.0.0.1:18787/codex/v1"
 export HTTPS_PROXY="http://127.0.0.1:18787"
 export NO_PROXY="localhost,127.0.0.1,::1"
 
-# Grok Build
+# Grok Build CLI
 export GROK_XAI_API_BASE_URL="http://127.0.0.1:18787/grok-build/v1"
 export HTTPS_PROXY="http://127.0.0.1:18787"
 export NO_PROXY="localhost,127.0.0.1,::1"
